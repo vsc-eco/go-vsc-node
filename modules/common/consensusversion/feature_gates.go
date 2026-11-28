@@ -1240,6 +1240,20 @@ func WithdrawRefundActive(active Version) bool {
 	return Version0_17_0Active(active)
 }
 
+// DelegatedUnstakeHoldActive (0.17.0, SC-09 / DELEG-HOLD-1) reports whether a
+// consensus_unstake payout's release-time holds (the bond-locked retiring
+// member hold and the POA exit-halt) apply to the BONDED NODE of a
+// delegated-era record. Delegated-era unstake records (0.5.0 on, every
+// unstake on mainnet today, self-unstakes included) carry Params {epoch,
+// node} and no "from", and the holds read only "from", so at release time
+// nothing was ever held: the request-time refusal alone (POA-5) could be
+// beaten by unstaking while comfortably seated, the ordering the hold exists
+// to close. It changes which payouts are released at a slot, so it is
+// consensus; resolve `active` at the slot's end height.
+func DelegatedUnstakeHoldActive(active Version) bool {
+	return Version0_17_0Active(active)
+}
+
 // TssContentSessionIdsActive (0.17.0, TSS-SESSION-IDX-SHIFT-1) reports whether
 // a TSS session is named by its CONTENT instead of its position in this node's
 // action list: sign-{bh}-m{sha256(msg)[:8] hex}-{keyId}, keygen-{bh}-{keyId},

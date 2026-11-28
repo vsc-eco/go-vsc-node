@@ -3076,6 +3076,23 @@ func isGuardedAccount(account string) bool {
 	return strings.HasPrefix(account, "hive:")
 }
 
+// unstakeBondedAccount is the account whose bond a matured consensus_unstake
+// draws on, for the release-time holds below: the legacy record's "from" (the
+// signer unstaking its own bond) or, from 0.17.0 (delegatedHold), a
+// delegated-era record's "node" (the node whose bond the delegator's stake is
+// part of; delegated records carry no "from"). "" = nothing to check.
+func unstakeBondedAccount(record ledgerDb.ActionRecord, delegatedHold bool) string {
+	if from, ok := record.Params["from"].(string); ok && from != "" {
+		return from
+	}
+	if delegatedHold {
+		if node, ok := record.Params["node"].(string); ok && node != "" {
+			return node
+		}
+	}
+	return ""
+}
+
 func (se *StateEngine) UpdateBalances(startBlock, endBlock uint64) {
 	stopUpdateBalances := se.profiler.Start(PhaseUpdateBalances)
 	defer stopUpdateBalances()
@@ -3110,6 +3127,10 @@ func (se *StateEngine) UpdateBalances(startBlock, endBlock uint64) {
 
 	completeIds := make([]string, 0)
 	ledgerRecords := make([]ledgerDb.LedgerRecord, 0)
+	// SC-09 / DELEG-HOLD-1 (0.17.0): resolve the bonded account of a
+	// delegated-era record too (see unstakeBondedAccount).
+	delegatedHold := len(records) > 0 &&
+		consensusversion.DelegatedUnstakeHoldActive(se.ActiveConsensusVersion(endBlock))
 	for _, record := range records {
 		// #11 F4 (front-run hold-release): a matured consensus_unstake whose BONDED
 		// account is still a bond-locked retiring committee member is HELD — not paid
@@ -3125,8 +3146,8 @@ func (se *StateEngine) UpdateBalances(startBlock, endBlock uint64) {
 		// false → normal release). The bonded account is From (carried in Params by
 		// the unstake action); the record's To is only the payout destination. A
 		// pre-this-change record has no "from" → treated as not-locked (inert).
-		if from, ok := record.Params["from"].(string); ok && from != "" &&
-			se.IsBondLockedRetiringMember(from, endBlock) {
+		bonded := unstakeBondedAccount(record, delegatedHold)
+		if bonded != "" && se.IsBondLockedRetiringMember(bonded, endBlock) {
 			continue
 		}
 
@@ -3146,8 +3167,8 @@ func (se *StateEngine) UpdateBalances(startBlock, endBlock uint64) {
 		// consensus 0.7.0 and for accounts with no seat.
 		// POA-10: blocking reads, so a read error cannot hold the payout on one
 		// node while its peers pay it.
-		if from, ok := record.Params["from"].(string); ok && from != "" {
-			if halted, _, _ := se.PoaExitHaltOrBlock(from, endBlock); halted {
+		if bonded != "" {
+			if halted, _, _ := se.PoaExitHaltOrBlock(bonded, endBlock); halted {
 				continue
 			}
 		}
