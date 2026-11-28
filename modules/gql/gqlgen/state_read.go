@@ -120,7 +120,7 @@ func (r *queryResolver) getStateByKeysOn(ctx context.Context, contractID string,
 
 // simulateContractCallsOn is simulateContractCalls reading from local.
 func (r *queryResolver) simulateContractCallsOn(ctx context.Context, input SimulateContractCallsInput, local *datalayer.DataLayer) ([]SimulateContractCallResult, error) {
-	if !simulateRateLimiter.Allow() {
+	if !simulateRateLimiter.Allow(ctx) {
 		return nil, fmt.Errorf("rate limit exceeded: max %d simulation requests per minute", simulateRateLimit)
 	}
 
