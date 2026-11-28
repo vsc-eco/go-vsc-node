@@ -1145,3 +1145,18 @@ func Version0_17_0Active(active Version) bool {
 func FailedTxDepositRefundActive(active Version) bool {
 	return Version0_17_0Active(active)
 }
+
+// PullRequiresCallerActiveAuthActive (0.17.0, NEW-GW-3 POSTING-AUTH-DRAW)
+// reports whether a contract may pull a user account's balance (hive.draw /
+// transfer.allow intents) only when that account itself signed the
+// transaction with ACTIVE authority. Below the line PullBalance asked only that
+// SOME active signer be present, so a transaction carrying an unrelated active
+// key plus the victim's POSTING authority, with the victim as caller, moved the
+// victim's funds. Hive's own rule is that posting authority never moves funds,
+// and Magi's native vsc.transfer already requires the debited account in
+// required_auths. Pulls from a contract's own balance (nested calls, caller
+// "contract:...") are unchanged. It changes which calls succeed, so it is
+// consensus. Resolve `active` at the transaction's block height.
+func PullRequiresCallerActiveAuthActive(active Version) bool {
+	return Version0_17_0Active(active)
+}

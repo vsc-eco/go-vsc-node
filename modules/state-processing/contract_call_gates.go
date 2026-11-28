@@ -40,7 +40,10 @@ import (
 //     (params.MAX_STATE_VALUE_BYTES, MAX_STATE_KEY_BYTES), so the dry run
 //     fails a write the chain refuses;
 //   - 0.16.0: a contract reached through contracts.call is held to the
-//     caller's TSS key allowlist (TssKeyAllowlistNestedActive).
+//     caller's TSS key allowlist (TssKeyAllowlistNestedActive);
+//   - 0.17.0 NEW-GW-3: a pull from a user account needs that account's own
+//     active signature (PullRequiresCallerActiveAuthActive), so the dry run
+//     refuses the posting-only pull the chain refuses.
 //
 // A nil sconf (a state engine without a system config) leaves the two
 // config-dependent gates off and the allowlist nil, as before.
@@ -65,6 +68,7 @@ func ContractCallGatesFor(haveConf bool, cp params.ConsensusParams, tssKeyAllowl
 		contract_execution_context.WithIoWriteRcCost(params.WriteIoGasRcCost(activeVersion)),
 		contract_execution_context.WithStateSizeBound(consensusversion.SlotObjectSizeBoundActive(activeVersion)),
 		contract_execution_context.WithTssKeyAllowlistNested(consensusversion.TssKeyAllowlistNestedActive(activeVersion)),
+		contract_execution_context.WithPullRequiresCallerActive(consensusversion.PullRequiresCallerActiveAuthActive(activeVersion)),
 	}
 }
 

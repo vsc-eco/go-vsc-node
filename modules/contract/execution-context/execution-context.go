@@ -64,6 +64,9 @@ type contractExecutionContext struct {
 	// per tx like ioWriteRcCost and carried into nested calls; off, a context
 	// stores values and keys of any size, as before.
 	stateSizeBound bool
+	// pullRequiresCallerActive: 0.17.0 NEW-GW-3, a pull from a user account
+	// needs that account in RequiredAuths (WithPullRequiresCallerActive).
+	pullRequiresCallerActive bool
 
 	tokenLimits map[string]*int64
 
@@ -305,6 +308,13 @@ func WithIoWriteRcCost(cost int) Option {
 			ctx.ioWriteRcCost = cost
 		}
 	}
+}
+
+// WithPullRequiresCallerActive turns on 0.17.0's rule that a pull from a user
+// account needs that account's own ACTIVE signature
+// (consensusversion.PullRequiresCallerActiveAuthActive, NEW-GW-3).
+func WithPullRequiresCallerActive(active bool) Option {
+	return func(ctx *contractExecutionContext) { ctx.pullRequiresCallerActive = active }
 }
 
 // WithStateSizeBound turns on consensus 0.16.0's bound on one stored value
@@ -606,6 +616,20 @@ func (ctx *contractExecutionContext) PullBalance(from string, amount int64, asse
 	}
 	switch from {
 	case ctx.env.Caller, "":
+		// NEW-GW-3 (0.17.0): the account being debited must itself have signed
+		// with ACTIVE authority. Checking only that some active signer was
+		// present let a dApp holding the user's posting key, plus any active key
+		// of its own, drain the user. A contract pulling its own balance in a
+		// nested call (caller "contract:...") is governed by the intents of the
+		// call that reached it, as before. Runs before the token limit is
+		// touched, so a refused pull never lowers it.
+		if ctx.pullRequiresCallerActive && !strings.HasPrefix(ctx.env.Caller, "contract:") &&
+			!slices.Contains(ctx.env.RequiredAuths, ctx.env.Caller) {
+			return result.Err[struct{}](errors.Join(
+				fmt.Errorf(contracts.MISSING_REQ_AUTH),
+				fmt.Errorf("active authority of %s required to pull its funds (posting authority cannot move funds)", ctx.env.Caller),
+			))
+		}
 		tokenLimit, ok := ctx.tokenLimits[asset]
 		if !ok {
 			return result.Err[struct{}](
@@ -849,7 +873,10 @@ func (ctx *contractExecutionContext) ContractCall(
 				// From 0.16.0 the nested contract may create a TSS key only if
 				// it is on the caller's allowlist; before, it ran unrestricted.
 				WithTssKeyAllowlist(ctx.nestedTssKeyAllowlist()),
-				WithTssKeyAllowlistNested(ctx.tssKeyAllowlistNested))
+				WithTssKeyAllowlistNested(ctx.tssKeyAllowlistNested),
+				// NEW-GW-3: the nested context's caller is "contract:...", which
+				// the rule exempts, but carry the flag so depth never changes it.
+				WithPullRequiresCallerActive(ctx.pullRequiresCallerActive))
 
 			callPayload := payload
 			json.Unmarshal([]byte(payloadJson), &callPayload)
