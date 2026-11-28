@@ -288,10 +288,14 @@ func (se *StateEngine) validatePendulumSettlement(rec pendulumsettlement.Settlem
 	if se.electionDb == nil {
 		return nil
 	}
-	election, err := se.electionDb.GetElectionByHeight(rec.SnapshotRangeTo)
-	if err != nil {
-		log.Warn("pendulum settlement: election lookup failed during validation; membership check skipped",
-			"epoch", rec.Epoch, "snapshot_to", rec.SnapshotRangeTo, "err", err)
+	// SETTLE-VALIDATE-FAILOPEN-1 (H12, row 86): a transient read used to
+	// skip the membership check (and, below, the re-derivation) on that node
+	// only. Fail-stop; only a deterministic miss (the same on every node)
+	// still skips it.
+	election, ok := se.electionByHeightOrBlock(rec.SnapshotRangeTo, "settlement validation")
+	if !ok {
+		log.Warn("pendulum settlement: no election at snapshot height during validation; membership check skipped",
+			"epoch", rec.Epoch, "snapshot_to", rec.SnapshotRangeTo)
 		return nil
 	}
 	if len(election.Members) == 0 {
@@ -370,8 +374,8 @@ func (se *StateEngine) rederivePendulumSettlement(rec pendulumsettlement.Settlem
 	if se == nil || se.electionDb == nil || se.balanceDb == nil || se.LedgerSystem == nil {
 		return nil, false
 	}
-	election, err := se.electionDb.GetElectionByHeight(rec.SnapshotRangeTo)
-	if err != nil || len(election.Members) == 0 {
+	election, ok := se.electionByHeightOrBlock(rec.SnapshotRangeTo, "settlement re-derivation") // row 86
+	if !ok || len(election.Members) == 0 {
 		return nil, false
 	}
 
