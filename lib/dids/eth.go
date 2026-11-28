@@ -196,10 +196,18 @@ func convertPathMapToMessage(pathMap []struct {
 	for _, pathInfo := range pathMap {
 		keys[pathInfo.path[0]] = append(keys[pathInfo.path[0]], pathInfo.path[1:])
 	}
-	isArray := false
+	// EIP712-ARRAYKEY-1 (H43, row 62): this used to look at ONE key, the first
+	// the Go map yields (random order), so a map mixing array-index keys and
+	// named keys was an array on one run and an object on the next: a verdict
+	// that could differ per node. It is an array only when EVERY key is an
+	// array index (the shapes the canonical re-encode produces are uniform, so
+	// their result is unchanged).
+	isArray := len(keys) > 0
 	for key := range keys {
-		isArray = isValidArr(key)
-		break
+		if !isValidArr(key) {
+			isArray = false
+			break
+		}
 	}
 	isObjArray := false
 	if isArray {
@@ -211,11 +219,15 @@ func convertPathMapToMessage(pathMap []struct {
 		}
 	}
 	if isArray && !isObjArray {
-		res := make([]interface{}, len(keys))
 		if len(keys) != len(pathMap) {
+			// A repeated index: not a list. Built as an object below (no panic:
+			// the input is the signed payload, i.e. attacker-shaped).
 			log.Error("buildJsonFromPaths: key/pathMap length mismatch", "keys", keys, "pathMap", pathMap)
-			panic("BUG")
+			isArray = false
 		}
+	}
+	if isArray && !isObjArray {
+		res := make([]interface{}, len(keys))
 		for i, pathInfo := range pathMap {
 			res[i] = pathInfo.val
 		}
@@ -498,7 +510,13 @@ func ConvertCBORToEIP712TypedData(domainName string, data []byte, primaryTypeNam
 	}
 
 	typedData.Data.Types = types
-	typedData.Data.Message = convertPathMapToMessage(pathMap).(map[string]interface{})
+	msg, isObj := convertPathMapToMessage(pathMap).(map[string]interface{})
+	if !isObj {
+		// H43: a top-level list (e.g. a payload whose only key is "_0_")
+		// panicked on this assertion. It is not a typed-data message.
+		return typedData, fmt.Errorf("eip712: the message is not an object")
+	}
+	typedData.Data.Message = msg
 
 	err = runDebug(func() error {
 		for key, tv := range typedData.Data.Message {
