@@ -3759,6 +3759,9 @@ func (se *StateEngine) LastProcessedHeight() uint64 {
 	return se.lastProcessedHeight.Load()
 }
 
+// SetLastProcessedHeightForTest sets the processed height (tests only).
+func (se *StateEngine) SetLastProcessedHeightForTest(h uint64) { se.lastProcessedHeight.Store(h) }
+
 // WaitForProcessedHeight blocks until LastProcessedHeight >= height, the
 // context is canceled, or the deadline elapses. Polls every 25ms; the
 // caller's context bounds the overall wait.

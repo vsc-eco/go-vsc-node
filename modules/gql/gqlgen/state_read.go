@@ -149,10 +149,23 @@ func (r *queryResolver) simulateContractCallsOn(ctx context.Context, input Simul
 		}
 	}
 
-	// Get latest block info
-	highestBlock, err := r.HiveBlocks.GetHighestBlock()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get highest block: %w", err)
+	// Block context: the newest block the state engine has PROCESSED, the same
+	// state the ledger and contract sessions below read (H26, row 53). It used
+	// to be the newest STORED Hive block, which runs ahead of the processed state
+	// whenever the node is catching up, so a height- or time-sensitive call
+	// previewed against a block whose effects the state did not contain yet.
+	// Falls back to the newest stored block only when nothing is processed yet
+	// (a node at start-up).
+	highestBlock := uint64(0)
+	if r.StateEngine != nil {
+		highestBlock = r.StateEngine.LastProcessedHeight()
+	}
+	if highestBlock == 0 {
+		h, err := r.HiveBlocks.GetHighestBlock()
+		if err != nil {
+			return nil, fmt.Errorf("failed to get highest block: %w", err)
+		}
+		highestBlock = h
 	}
 	block, err := r.HiveBlocks.GetBlock(highestBlock)
 	if err != nil {
