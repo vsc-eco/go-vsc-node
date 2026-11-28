@@ -112,7 +112,7 @@ type LedgerRecord struct {
 
 type BridgeActions interface {
 	aggregate.Plugin
-	StoreAction(withdraw ActionRecord)
+	StoreAction(withdraw ActionRecord) error
 	// ExecuteComplete marks actions settled. The error is load-bearing: see the
 	// implementation comment -- a dropped completion re-pays the withdrawal
 	// every action tick. Callers must fail-stop on it, not log and continue.

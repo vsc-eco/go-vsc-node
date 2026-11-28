@@ -1510,8 +1510,12 @@ func (ls *ledgerSystem) IngestOplog(oplog []OpLogEvent, options OplogInjestOptio
 	}
 
 	// Reached only once every debit above landed.
+	// STOREACTION-NOFAILSTOP-1 (row 21): fail-stop, an upsert by id.
 	for _, v := range actionRecords {
-		ls.ActionsDb.StoreAction(v)
+		rec := v
+		blockingRetry("ActionsDb.StoreAction("+rec.Id+")", func() error {
+			return ls.ActionsDb.StoreAction(rec)
+		})
 	}
 
 }

@@ -2,6 +2,7 @@ package ledger_db
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -548,13 +549,22 @@ func (e *actionsDb) Init() error {
 	return nil
 }
 
-func (actionsDb *actionsDb) StoreAction(withdraw ActionRecord) {
+// StoreAction upserts a pending action and RETURNS the write error
+// (STOREACTION-NOFAILSTOP-1: it used to be dropped, so one failed write left
+// this node without a withdrawal / stake its peers hold, detector-blind).
+// With upsert and ReturnDocument(Before) a fresh insert reports
+// ErrNoDocuments: the success path.
+func (actionsDb *actionsDb) StoreAction(withdraw ActionRecord) error {
 	findUpdateOpts := options.FindOneAndUpdate().SetUpsert(true)
-	actionsDb.FindOneAndUpdate(context.Background(), bson.M{
+	res := actionsDb.FindOneAndUpdate(context.Background(), bson.M{
 		"id": withdraw.Id,
 	}, bson.M{
 		"$set": withdraw,
 	}, findUpdateOpts)
+	if err := res.Err(); err != nil && !errors.Is(err, mongo.ErrNoDocuments) {
+		return err
+	}
+	return nil
 }
 
 // ExecuteComplete marks the given actions settled, and RETURNS AN ERROR because

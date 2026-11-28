@@ -132,6 +132,12 @@ func (c *countingOutputs) GetLastOutput(id string, _ uint64) (contracts.Contract
 	return contracts.ContractOutput{}, mongo.ErrNoDocuments
 }
 
+// GetLastOutputStrict: the registry reader uses the strict read since H13
+// (solvency_gate.go contractStateReaderAtStrict); same "no output" answer.
+func (c *countingOutputs) GetLastOutputStrict(id string, h uint64) (contracts.ContractOutput, error) {
+	return c.GetLastOutput(id, h)
+}
+
 func evmOnlyManager(t *testing.T, version consensusversion.Version, bridges map[string]string) (*TssManager, *countingOutputs) {
 	t.Helper()
 	mgr := newTestTssManager(t, "observer")

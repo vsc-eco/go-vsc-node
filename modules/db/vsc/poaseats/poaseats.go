@@ -116,12 +116,19 @@ func (p *poaSeats) GetSeatByUbo(uboId string) (Seat, bool, error) {
 	}
 
 	seat := Seat{}
-	err := p.FindOne(context.Background(), bson.M{"ubo_id": uboId}).Decode(&seat)
+	res := p.FindOne(context.Background(), bson.M{"ubo_id": uboId})
+	err := res.Err()
 	if errors.Is(err, mongo.ErrNoDocuments) {
 		return Seat{}, false, nil
 	}
 	if err != nil {
 		return Seat{}, false, fmt.Errorf("poa_seats: get by ubo: %w", err)
+	}
+	// A document that is there but does not decode is the same on every
+	// node: tagged db.ErrDecode (as GetSeat does) so consensus callers can
+	// tell it from a failed query and not retry it for ever.
+	if derr := res.Decode(&seat); derr != nil {
+		return Seat{}, false, fmt.Errorf("poa_seats: get by ubo: %w: %w", db.ErrDecode, derr)
 	}
 	return seat, true, nil
 }

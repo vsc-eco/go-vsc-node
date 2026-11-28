@@ -78,6 +78,8 @@ func TestSimulateRunsWithTheChainsGates(t *testing.T) {
 		size bool
 		// nested: contracts.call carries the TSS key allowlist.
 		nested bool
+		// pullActive: a pull from a user needs that user's active auth (NEW-GW-3).
+		pullActive bool
 	}
 	const listed, unlisted = "vsc1TheBridge", "vsc1SomeoneElse"
 	for _, tc := range []struct {
@@ -92,12 +94,13 @@ func TestSimulateRunsWithTheChainsGates(t *testing.T) {
 		{"0.14.0: a new byte still costs 19 RC", v(14), gates{try: true, sp1: true, big: true, write: 19}},
 		{"0.15.0: a new byte costs 1 RC; values and keys not yet bounded", v(15), gates{try: true, sp1: true, big: true, write: 1}},
 		{"0.16.0: values and keys are bounded, nested calls keep the allowlist", v(16), gates{try: true, sp1: true, big: true, write: 1, size: true, nested: true}},
+		{"0.17.0: a pull needs the debited account's active auth", v(17), gates{try: true, sp1: true, big: true, write: 1, size: true, nested: true, pullActive: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			opts := stateEngine.ContractCallGatesFor(true, params.ConsensusParams{}, nil, 2000, tc.active)
 			ctx := contract_execution_context.New(contract_execution_context.Environment{ContractId: unlisted}, 1000, 100000, 100000, nil,
 				contract_session.NewCallSession(nil, nil, nil, &test_utils.MockTssKeysDb{Keys: map[string]tss_db.TssKey{}}, &test_utils.MockTssCommitmentsDb{}, 0, nil), 0, opts...)
-			got := gates{try: ctx.TryCatchActive(), sp1: ctx.Sp1WorkPricingActive(), big: ctx.BigSwapAmountsActive(), write: ctx.IoWriteRcCost(), size: ctx.StateSizeBoundActive(), nested: ctx.TssKeyAllowlistNestedActive()}
+			got := gates{try: ctx.TryCatchActive(), sp1: ctx.Sp1WorkPricingActive(), big: ctx.BigSwapAmountsActive(), write: ctx.IoWriteRcCost(), size: ctx.StateSizeBoundActive(), nested: ctx.TssKeyAllowlistNestedActive(), pullActive: ctx.PullRequiresCallerActive()}
 			if got != tc.want {
 				t.Fatalf("gates %+v, want %+v", got, tc.want)
 			}

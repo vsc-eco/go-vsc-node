@@ -335,8 +335,9 @@ type MockActionsDb struct {
 	CompleteErrs []error
 }
 
-func (m *MockActionsDb) StoreAction(action ledgerDb.ActionRecord) {
+func (m *MockActionsDb) StoreAction(action ledgerDb.ActionRecord) error {
 	m.Actions[action.Id] = action
+	return nil
 }
 
 // CompleteErrs lets a test inject transient ExecuteComplete failures: each call

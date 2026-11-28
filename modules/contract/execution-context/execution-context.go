@@ -317,6 +317,12 @@ func WithPullRequiresCallerActive(active bool) Option {
 	return func(ctx *contractExecutionContext) { ctx.pullRequiresCallerActive = active }
 }
 
+// PullRequiresCallerActive reports whether this execution applies 0.17.0's
+// active-auth rule to pulls (NEW-GW-3).
+func (ctx *contractExecutionContext) PullRequiresCallerActive() bool {
+	return ctx.pullRequiresCallerActive
+}
+
 // WithStateSizeBound turns on consensus 0.16.0's bound on one stored value
 // (params.MAX_STATE_VALUE_BYTES) and one key (params.MAX_STATE_KEY_BYTES):
 // a write over either fails. A stored value or a directory shard is one block,

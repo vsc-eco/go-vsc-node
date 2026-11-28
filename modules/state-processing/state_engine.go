@@ -506,9 +506,11 @@ func (se *StateEngine) memoElectionIsCurrent() bool {
 }
 
 func (se *StateEngine) computeSchedule(slotHeight uint64) ([]WitnessSlot, elections.ElectionResult) {
-	lastElection, err := se.electionDb.GetElectionByHeight(slotHeight)
-
-	if err != nil {
+	// SCHEDULE-READERR-1 (row 41): a transient election read used to give an
+	// EMPTY schedule, and the node dropped that L2 block for good. Fail-stop;
+	// "no election yet" (deterministic) still returns no schedule.
+	lastElection, ok := se.electionByHeightOrBlock(slotHeight, "computeSchedule")
+	if !ok {
 		return nil, elections.ElectionResult{}
 	}
 
@@ -527,7 +529,21 @@ func (se *StateEngine) computeSchedule(slotHeight uint64) ([]WitnessSlot, electi
 
 	randBlock := roundInfo.StartHeight - 1
 
-	hiveBlock, err := se.hiveBlocks.GetBlock(randBlock)
+	// SCHEDULE-SEED-READERR-1 (row 27, executed: 105 of 120 slots differ): a
+	// transient read of the round-start block used to fall back to the fixed
+	// genesis seed on this node only. Fail-stop on it; a block that is not
+	// stored (ErrNoDocuments: a chain younger than one round, as the comment
+	// below says) keeps the default seed. The other source of a missing block,
+	// a provider hole, is closed in the streamer (H18 contiguity check).
+	var hiveBlock hive_blocks.HiveBlock
+	var err error
+	blockingRetry(fmt.Sprintf("hiveBlocks.GetBlock(%d) [schedule seed]", randBlock), func() error {
+		hiveBlock, err = se.hiveBlocks.GetBlock(randBlock)
+		if err != nil && !isDeterministicReadMiss(err) {
+			return err
+		}
+		return nil
+	})
 
 	hash := crypto.SHA256.New()
 	if err != nil {
