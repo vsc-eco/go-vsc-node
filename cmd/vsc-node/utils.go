@@ -10,7 +10,12 @@ import (
 var MAINNET_CLAIM_START = uint64(95900000)
 var filter = func(op hivego.Operation, blockParams *streamer.BlockParams) bool {
 	if op.Type == "custom_json" {
-		if strings.HasPrefix(op.Value["id"].(string), "vsc.") {
+		// STREAMER-FILTER-PANIC-1 / STREAMER-BARE-ASSERT-1 (rows 75, 119): a
+		// provider answer whose field is not a string used to panic the whole
+		// ingest (magid exits, the same block re-panics after restart). Hive's
+		// schema makes these strings, so only a lying or broken API sends
+		// anything else; such an op is simply not ours.
+		if id, ok := op.Value["id"].(string); ok && strings.HasPrefix(id, "vsc.") {
 			return true
 		}
 	}
@@ -27,7 +32,9 @@ var filter = func(op hivego.Operation, blockParams *streamer.BlockParams) bool {
 	}
 
 	if op.Type == "transfer" || op.Type == "transfer_to_savings" || op.Type == "transfer_from_savings" {
-		if strings.HasPrefix(op.Value["to"].(string), "vsc.") {
+		to, _ := op.Value["to"].(string)
+		from, _ := op.Value["from"].(string)
+		if strings.HasPrefix(to, "vsc.") {
 			if blockParams.BlockHeight > MAINNET_CLAIM_START {
 				if op.Type == "transfer_to_savings" || op.Type == "transfer_from_savings" {
 					blockParams.NeedsVirtualOps = true
@@ -36,7 +43,7 @@ var filter = func(op hivego.Operation, blockParams *streamer.BlockParams) bool {
 			return true
 		}
 
-		if strings.HasPrefix(op.Value["from"].(string), "vsc.") {
+		if strings.HasPrefix(from, "vsc.") {
 			if blockParams.BlockHeight > MAINNET_CLAIM_START {
 				if op.Type == "transfer_to_savings" || op.Type == "transfer_from_savings" {
 					blockParams.NeedsVirtualOps = true

@@ -53,7 +53,17 @@ var (
 	//
 	// we need this because if we call it too often, this route seems
 	// to get rate limited very, very easily
-	HeadBlockCheckPollIntervalOnceUpdated = time.Minute * 1
+	//
+	// FIX-E-INCOMPLETE-1 (H5, row 16): this was 1 minute, and between polls the
+	// streamer GUESSED one new block per 3 s and processed up to the guess, so
+	// an API-mode node ingested blocks above the last irreversible block (a Hive
+	// fork then left it with deposits that never finalized; with a rogue
+	// scheduled witness, a forged-signature transfer in its block, row 121).
+	// Processing now stops at the POLLED LIB, polled every block (3 s). hivego
+	// rotates the provider on every call (rpcExec starts at currentIndex+1), so
+	// each of the configured providers sees one poll per node every ~15 s. The
+	// error backoff below still applies.
+	HeadBlockCheckPollIntervalOnceUpdated = 3 * time.Second
 	// maximum backoff interval for fetching the head block number
 	HeadBlockMaxBackoffInterval = time.Minute * 5
 	// even if all predicate funcs say we should keep pulling the next batch of
@@ -65,7 +75,9 @@ var (
 	// how long the stream loop waits when its cursor is past the head it knows
 	// (the head guess below ran ahead of the last poll)
 	StreamAheadSleep = time.Second
-	// between head polls the streamer assumes one new block per this interval
+	// HeadGuessInterval is no longer used to advance the processing head (H5,
+	// see HeadBlockCheckPollIntervalOnceUpdated); kept so existing overrides
+	// (devnet VSC_DEVNET_STREAM_SLEEP) still compile and are harmless.
 	HeadGuessInterval = 3 * time.Second
 	// how often the stream reader persists its last processed block (the
 	// restart point readers see in hive_blocks metadata)
@@ -468,18 +480,10 @@ func (s *Streamer) trackHeadHeight() {
 	var updateLock sync.Mutex
 	backoff := HeadBlockCheckPollIntervalBeforeFirstUpdate
 
-	threeSecTicker := time.NewTicker(HeadGuessInterval)
-
 	for {
 		select {
 		case <-s.ctx.Done():
 			return
-		case <-threeSecTicker.C:
-			s.mtx.Lock()
-			if s.hasFetchedHead {
-				s.headHeight++
-			}
-			s.mtx.Unlock()
 		case <-ticker.C:
 			if updateLock.TryLock() {
 				// unlock immediately since we're not in a nested goroutine
@@ -566,6 +570,22 @@ func (s *Streamer) streamBlocks() {
 				vlog.Warn("no blocks fetched")
 				time.Sleep(MinTimeBetweenBlockBatchFetches + 3*time.Second)
 
+				continue
+			}
+
+			// H18 HIVE-BLOCK-GAP-1 / STREAMER-TXIDS-INDEX-1 / H4 linkage: refuse a
+			// batch that is not exactly the next contiguous, linked run of blocks.
+			// A provider that leaves a block out used to make this node skip it
+			// for good (its deposits never credited here), and a short
+			// transaction_ids list panicked storeBlocks. The retry goes to the
+			// next provider (hivego rotates on every call).
+			if err := s.validateBatch(startBlock, blocks); err != nil {
+				vlog.Error("refusing block batch from the provider; retrying from the next one", "startBlock", startBlock, "err", err)
+				select {
+				case <-s.ctx.Done():
+					return
+				case <-time.After(MinTimeBetweenBlockBatchFetches + 3*time.Second):
+				}
 				continue
 			}
 
@@ -840,4 +860,39 @@ func (s *Streamer) StartBlock() uint64 {
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
 	return *s.startBlock
+}
+
+// validateBatch checks that blocks is exactly the contiguous, linked run that
+// starts at startBlock: block numbers startBlock, startBlock+1, ... with no
+// hole; each block's `previous` is the id of the one before it, and the first
+// one's `previous` is the stored id of startBlock-1 when that block is stored
+// (skipped when a provider leaves `previous` empty: the contiguity check is
+// the one that cannot be bypassed); and every block carries one transaction
+// id per transaction.
+//
+// It cannot detect a provider that forges a whole consistent chain of its own
+// (that needs the witness signature or a second provider, design 10c option
+// 2/3, owner decision); it does make one omitted, reordered or altered block
+// fail instead of being silently skipped or crash-looping the node.
+func (s *Streamer) validateBatch(startBlock uint64, blocks []hivego.Block) error {
+	prevId := ""
+	if startBlock > 0 && s.hiveBlocks != nil {
+		if prev, err := s.hiveBlocks.GetBlock(startBlock - 1); err == nil {
+			prevId = prev.BlockID
+		}
+	}
+	for i, b := range blocks {
+		want := startBlock + uint64(i)
+		if uint64(b.BlockNumber) != want {
+			return fmt.Errorf("block %d of the batch is #%d, want #%d (a hole or a reorder)", i, b.BlockNumber, want)
+		}
+		if prevId != "" && b.Previous != "" && b.Previous != prevId {
+			return fmt.Errorf("block #%d previous=%s, but block #%d is %s (not linked)", want, b.Previous, want-1, prevId)
+		}
+		if len(b.TransactionIds) != len(b.Transactions) {
+			return fmt.Errorf("block #%d has %d transactions but %d transaction ids", want, len(b.Transactions), len(b.TransactionIds))
+		}
+		prevId = b.BlockID
+	}
+	return nil
 }
