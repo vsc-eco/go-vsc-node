@@ -1064,6 +1064,9 @@ func (tssMgr *TssManager) BlockTick(bh uint64, headHeight *uint64) {
 	// for (held_shares.go). Read only, off the tick's path.
 	if bh%rotateInterval == 0 {
 		go tssMgr.reportMissingShares(bh)
+		// Row 46c: erase this node's shares of live keys older than the newest
+		// two accepted epochs (prune_shares.go). Local only, off the tick's path.
+		go tssMgr.pruneOldEpochShares(bh)
 	}
 
 	// Collect upcoming target blocks that need readiness gossip.
