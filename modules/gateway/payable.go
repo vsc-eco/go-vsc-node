@@ -7,6 +7,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"vsc-node/modules/common"
 	ledgerDb "vsc-node/modules/db/vsc/ledger"
 
 	"github.com/vsc-eco/hivego"
@@ -18,7 +19,7 @@ import (
 const (
 	// hiveMaxMemoSize: mainnet HIVE_MAX_MEMO_SIZE (2048); hived takes a memo of
 	// at most 2047 bytes ("String is too large. Size: 2048, Max: 2047").
-	hiveMaxMemoSize = 2048
+	hiveMaxMemoSize = common.HiveMaxMemoSize
 	// maxBatchTransferBytes bounds the transfers in one payout transaction.
 	// Mainnet refuses a transaction over 64 KiB (HIVE_MAX_TRANSACTION_SIZE and
 	// the witnesses' maximum_block_size are both 65536); the rest of it is the
@@ -27,32 +28,9 @@ const (
 	maxBatchTransferBytes = 48 * 1024
 )
 
-// isValidHiveAccountName is hived's account-name rule, as measured on a real
-// hived (2026-11-10): 3 to 16 characters in dot-separated segments of at least
-// 3, each starting with a letter, ending with a letter or digit, holding only
-// letters, digits and hyphens ("a--bc" passes; "ab.cde", "abc.de", "abc-.def"
-// are refused). Magi's HIVE_REGEX admits 2-character segments, so a destination
-// it admits can still be one Hive refuses. Never stricter than hived: a name it
-// accepts is looked up, so an existing account is always paid.
-func isValidHiveAccountName(name string) bool {
-	if len(name) < 3 || len(name) > 16 {
-		return false
-	}
-	for _, seg := range strings.Split(name, ".") {
-		if len(seg) < 3 || seg[0] < 'a' || seg[0] > 'z' {
-			return false
-		}
-		if last := seg[len(seg)-1]; !(last >= 'a' && last <= 'z' || last >= '0' && last <= '9') {
-			return false
-		}
-		for i := 1; i < len(seg)-1; i++ {
-			if c := seg[i]; !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
-				return false
-			}
-		}
-	}
-	return true
-}
+// isValidHiveAccountName is hived's account-name rule (common.IsValidHiveAccountName,
+// shared with the 0.17.0 vsc.withdraw admission check).
+func isValidHiveAccountName(name string) bool { return common.IsValidHiveAccountName(name) }
 
 // hiveTransferUnpayable says why Hive would refuse a transfer to to with memo,
 // or "" when it would accept it. exists holds the destinations Hive returned;

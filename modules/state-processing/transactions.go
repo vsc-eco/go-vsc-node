@@ -433,6 +433,21 @@ func (t *TxVSCWithdraw) ExecuteTx(
 		}
 	}
 
+	// NEW-GW-2 at admission (0.17.0): refuse a Hive-side withdrawal Hive could
+	// never pay, before the user is debited (it used to freeze every payout).
+	if (t.Asset == "hive" || t.Asset == "hbd") &&
+		consensusversion.WithdrawHivePayableActive(se.ActiveConsensusVersion(t.Self.BlockHeight)) {
+		dest := strings.TrimPrefix(t.To, "hive:")
+		switch {
+		case strings.Contains(dest, ":") || !common.IsValidHiveAccountName(dest):
+			return TxResult{Success: false, Ret: "Invalid to: not a Hive account name", RcUsed: 50}
+		case len(t.Memo) >= common.HiveMaxMemoSize:
+			return TxResult{Success: false, Ret: "Invalid memo: Hive takes at most 2047 bytes", RcUsed: 50}
+		case !utf8.ValidString(t.Memo):
+			return TxResult{Success: false, Ret: "Invalid memo: not valid UTF-8", RcUsed: 50}
+		}
+	}
+
 	amount, err := common.ParseAssetAmount(t.Amount, t.Asset)
 
 	if err != nil {

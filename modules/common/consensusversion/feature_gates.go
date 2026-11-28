@@ -1212,3 +1212,16 @@ func ApplyCanonicalDedupActive(active Version) bool {
 func NestedCallOverheadActive(active Version) bool {
 	return Version0_17_0Active(active)
 }
+
+// WithdrawHivePayableActive (0.17.0, NEW-GW-2 at admission) reports whether
+// vsc.withdraw refuses, up front, a HIVE/HBD withdrawal Hive could never pay: a
+// destination that fails hived's account-name rule, or a memo of 2048+ bytes or
+// not valid UTF-8. Below the line such a withdrawal was accepted (Magi's
+// HIVE_REGEX admits 2-character segments, and the memo was not checked), the
+// user's balance was debited, and the gateway's whole payout batch failed on
+// Hive. Refused here the user keeps the funds and gets an error. It changes
+// which withdrawals succeed, so it is consensus. Resolve `active` at the
+// withdrawal's block height.
+func WithdrawHivePayableActive(active Version) bool {
+	return Version0_17_0Active(active)
+}
