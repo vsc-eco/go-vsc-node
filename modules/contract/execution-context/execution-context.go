@@ -385,6 +385,12 @@ func (ctx *contractExecutionContext) NestedCallOverheadGas() uint {
 	return ctx.nestedCallOverhead
 }
 
+// StateKeySlashRefusedActive reports whether a state key with "/" is refused
+// (WithStateKeySlashRefused, NESTED-KEY-1).
+func (ctx *contractExecutionContext) StateKeySlashRefusedActive() bool {
+	return ctx.stateKeyNoSlash
+}
+
 // PullRequiresCallerActive reports whether this execution applies 0.17.0's
 // active-auth rule to pulls (NEW-GW-3).
 func (ctx *contractExecutionContext) PullRequiresCallerActive() bool {
