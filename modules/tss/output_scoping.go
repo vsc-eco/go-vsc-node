@@ -167,6 +167,7 @@ const (
 	scopeSuccessorSweep                     // retiring-gen sign PROVEN to pay only the successor (V-8: exempt from the halt)
 	scopeCheckSig                           // pending-gen sign PROVEN to be the canonical BRK-2 check-signature M (halt-exempt; moves no funds)
 	scopeOwnWithdrawal                      // EVM (A01): retiring-gen sign PROVEN to be one of its own withdrawals issued before its cut-over
+	scopeOwnRoll                            // EVM (row 46d): as scopeOwnWithdrawal, and the tx is the contract's roll (0-value self-transfer, no calldata): pays nothing out (halt-exempt)
 )
 
 // evaluateScope applies S3 output scoping for a BTC-vault keyId whose sign

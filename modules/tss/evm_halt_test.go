@@ -37,7 +37,9 @@ func TestN2_EvmSignGateDecision(t *testing.T) {
 		{"checksig, no halt", scopeCheckSig, false, false},
 		{"checksig, halt -> exempt (moves no funds)", scopeCheckSig, true, false},
 		{"own in-flight withdrawal, no halt", scopeOwnWithdrawal, false, false},
-		{"own in-flight withdrawal, halt -> exempt (its nonces precede the sweep)", scopeOwnWithdrawal, true, false},
+		{"own in-flight withdrawal, halt -> held (row 46d: the halt stops payouts)", scopeOwnWithdrawal, true, true},
+		{"own roll, no halt", scopeOwnRoll, false, false},
+		{"own roll, halt -> exempt (clears the nonce before the sweep, pays nothing)", scopeOwnRoll, true, false},
 	}
 	for _, tc := range cases {
 		if got := evmSignGateDecision(tc.verdict, tc.halted); got != tc.refuse {
