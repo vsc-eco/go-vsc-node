@@ -718,6 +718,28 @@ func (ms *MultiSig) executeActions(bh uint64) (signingPackage, error) {
 	// anything credits eth or usdc in the core ledger.
 	settlementParity := ms.settlementParity(bh)
 
+	// NEW-GW-2 (F04, row 11): Hive applies a transaction all or nothing, so one
+	// transfer it refuses (a destination that does not exist or that Hive's
+	// name rule rejects, a memo over its limit) failed the WHOLE batch, and
+	// because the same oldest actions are selected every tick, every later
+	// payout with it (devnet-proven 11-10: one 0.001 HBD withdrawal froze all
+	// Hive payouts). Each withdrawal is now checked against what Hive accepts.
+	// One that can NEVER be paid is settled in the header without a transfer
+	// (its amount stays in the gateway wallet; the WARN names it for a manual
+	// refund), so it can never hold the queue. That is today's settlement of a
+	// skipped withdrawal, so it needs no gate, and on a batch with nothing
+	// unpayable the header and the transfers are byte-identical to before.
+	destinationExists := ms.hiveDestinationsExist(actions)
+	transferBytes := 0
+	deferWithdrawals := false
+	// settleUnpaid lists a withdrawal that will never be paid. Pre-parity every
+	// id is already listed (appended at the top of the loop, as before).
+	settleUnpaid := func(id string) {
+		if settlementParity {
+			executedOps = append(executedOps, id)
+		}
+	}
+
 	for _, action := range actions {
 		// ops = append(ops, ms.createWithdrawOps(action)...)
 
@@ -725,22 +747,26 @@ func (ms *MultiSig) executeActions(bh uint64) (signingPackage, error) {
 			executedOps = append(executedOps, action.Id)
 		}
 		if action.Type == "withdraw" {
-			splitTo := strings.Split(action.To, ":")
-			net := splitTo[0]
-			// A destination with no ":" would panic on splitTo[1] and take the
-			// whole gateway tick (and this node's block processing) down.
+			// A destination with no ":" used to panic on splitTo[1] and take
+			// the whole gateway tick (and this node's block processing) down.
 			// Unreachable today -- every destination Withdraw mints is prefixed
 			// -- and ungated because a node that panics produces nothing, so
 			// refusing to panic cannot diverge from a node that never did.
-			if len(splitTo) < 2 {
+			net, to, hasNet := strings.Cut(action.To, ":")
+			if !hasNet {
 				log.Error("skipping withdraw action: destination has no network prefix",
 					"action", action.Id, "to", action.To)
 				continue
 			}
-			to := splitTo[1]
 
 			//Safety protection against bad inputs if other protections fail
 			if net != "hive" {
+				// #329 C, kept as its author designed and tested it: under parity
+				// this action is NOT settled, stays pending and is reported by
+				// reconcilePendingActions. Open review point PR329-C-QUEUE (11-28):
+				// each such action holds one of the oldest-100 batch slots every
+				// tick, and 100 of them would freeze every payout; latent until
+				// eth/usdc are credited in the core ledger.
 				log.Error("skipping withdraw action: destination is not a hive account; it will NOT be paid",
 					"action", action.Id, "to", action.To, "settled", !settlementParity)
 				continue
@@ -759,6 +785,25 @@ func (ms *MultiSig) executeActions(bh uint64) (signingPackage, error) {
 					err,
 				)
 				continue
+			}
+			if why := hiveTransferUnpayable(to, action.Memo, destinationExists); why != "" {
+				log.Warn("withdrawal cannot be paid on Hive: settled without a transfer, its amount stays in the gateway wallet",
+					"action", action.Id, "to", to, "amount", amtStr, "asset", action.Asset, "reason", why)
+				settleUnpaid(action.Id)
+				continue
+			}
+			// Size budget (parity only): a withdrawal that does not fit this
+			// batch waits for the next tick, in order, and is NOT listed, so it
+			// is not settled unpaid (#329 C's purpose). Pre-parity every id is
+			// already listed, so deferring there would settle it unpaid; the
+			// pre-parity batch is built as before.
+			if settlementParity {
+				size := hiveTransferOpSize(ms.sconf.GatewayWallet(), to, action.Memo)
+				if deferWithdrawals || transferBytes+size > maxBatchTransferBytes {
+					deferWithdrawals = true
+					continue
+				}
+				transferBytes += size
 			}
 			op := ms.hiveCreator.Transfer(
 				ms.sconf.GatewayWallet(),
