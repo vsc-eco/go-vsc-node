@@ -119,12 +119,12 @@ func (p2pSpec) ValidateMessage(ctx context.Context, from peer.ID, msg *pubsub.Me
 
 var (
 	// Per author: 4 MiB burst, 64 KiB/s sustained.
-	daAuthorBytes = admission.NewLimiter(64*1024, 4*1024*1024)
+	daAuthorBytes = admission.NewLimiter(64*1024, 4*1024*1024).Named("DA bytes per author")
 	// Per node, all authors together: 16 MiB burst, 4 KiB/s sustained (about
 	// 340 MiB a day under a sustained flood; a 1 MiB deploy refills in ~4 min).
-	daNodeBytes = admission.NewLimiter(4*1024, 16*1024*1024)
+	daNodeBytes = admission.NewLimiter(4*1024, 16*1024*1024).Named("DA bytes per node")
 	// Signature replies per author.
-	daSigCount = admission.NewLimiter(2, 60)
+	daSigCount = admission.NewLimiter(2, 60).Named("DA signatures")
 )
 
 // HandleMessage implements libp2p.PubSubServiceParams.

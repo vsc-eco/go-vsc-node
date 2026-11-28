@@ -28,8 +28,12 @@ import (
 	"sync/atomic"
 	"time"
 
+	"vsc-node/lib/vsclog"
+
 	"github.com/libp2p/go-libp2p/core/peer"
 )
+
+var log = vsclog.Module("admission")
 
 // maxTrackedAuthors bounds the per-author map. Far above the number of
 // witnesses; an author evicted while idle simply starts with a full bucket.
@@ -48,6 +52,32 @@ type Limiter struct {
 	burst   float64 // bucket capacity
 	now     func() time.Time
 	buckets map[peer.ID]*bucket
+	// Name labels the drop log (set by the caller, e.g. "gateway sign_response").
+	Name string
+	// drops counts refusals. Mainnet-conditions check (owner rule 11-28): the
+	// rates were chosen "far above honest" without a mainnet measurement, so
+	// every refusal is counted and the first one and every 1,000th are logged
+	// at INFO with the author: operators can see whether honest bursts (an
+	// overdue election, a catching-up node) ever reach the limit.
+	drops atomic.Uint64
+}
+
+// Named sets the label the drop log uses and returns l.
+func (l *Limiter) Named(name string) *Limiter { l.Name = name; return l }
+
+// Drops is how many messages this limiter has refused.
+func (l *Limiter) Drops() uint64 {
+	if l == nil {
+		return 0
+	}
+	return l.drops.Load()
+}
+
+func (l *Limiter) refused(author peer.ID, cost float64) {
+	n := l.drops.Add(1)
+	if n == 1 || n%1000 == 0 {
+		log.Info("p2p admission: message over the per-author limit dropped", "limiter", l.Name, "author", author.String(), "cost", cost, "drops_total", n)
+	}
 }
 
 // NewLimiter returns a limiter that refills `perSecond` tokens per second up to
@@ -88,6 +118,7 @@ func (l *Limiter) Allow(author peer.ID, cost float64) bool {
 		b.last = now
 	}
 	if cost > b.tokens {
+		l.refused(author, cost)
 		return false
 	}
 	b.tokens -= cost

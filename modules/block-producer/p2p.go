@@ -76,8 +76,8 @@ func (s p2pSpec) ValidateMessage(ctx context.Context, from peer.ID, msg *pubsub.
 // Per-author caps for the block topic (see ValidateMessage). Package-level so
 // every service instance in a process shares one budget per author.
 var (
-	blockMsgLimiter = admission.NewLimiter(0.5, 20)
-	blockSigLimiter = admission.NewLimiter(1, 30)
+	blockMsgLimiter = admission.NewLimiter(0.5, 20).Named("block message")
+	blockSigLimiter = admission.NewLimiter(1, 30).Named("block signature")
 )
 
 func (s p2pSpec) HandleMessage(

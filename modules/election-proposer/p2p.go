@@ -410,7 +410,7 @@ func signCid(conf common.IdentityConfig, cid cid.Cid) (blsu.Signature, error) {
 
 var (
 	// electionMsgLimiter: per-author cap on election sign traffic (H27).
-	electionMsgLimiter = admission.NewLimiter(1, 30)
+	electionMsgLimiter = admission.NewLimiter(1, 30).Named("election message")
 	// electionSigSeen: one sign_response per author per epoch reaches the
 	// collector (ELECTION-SIGRESP-BLOCK-1).
 	electionSigSeen = admission.NewSeen()

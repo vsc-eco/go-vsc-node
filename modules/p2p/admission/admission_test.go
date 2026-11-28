@@ -71,3 +71,22 @@ func TestPeerAccountsUnknownUntilStored(t *testing.T) {
 		t.Fatal("non-member must be known=true member=false")
 	}
 }
+
+// Mainnet-conditions check: refusals are counted (and logged) so real mainnet
+// rates can be observed.
+func TestLimiterCountsDrops(t *testing.T) {
+	l := NewLimiter(1, 2).Named("test")
+	now := time.Unix(1000, 0)
+	l.SetClockForTest(func() time.Time { return now })
+	var a peer.ID = "a"
+	for i := 0; i < 5; i++ {
+		l.Allow(a, 1)
+	}
+	if l.Drops() != 3 {
+		t.Fatalf("drops = %d, want 3 (burst 2 of 5)", l.Drops())
+	}
+	var nilL *Limiter
+	if nilL.Drops() != 0 {
+		t.Fatal("nil limiter drops")
+	}
+}

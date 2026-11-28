@@ -84,8 +84,8 @@ func (s p2pSpec) ValidateMessage(ctx context.Context, from peer.ID, msg *pubsub.
 // sends a sign_request per batch (actions, rotation, fr_sync: a few a minute)
 // and an honest member one sign_response per request.
 var (
-	signRequestLimiter  = admission.NewLimiter(1, 30)
-	signResponseLimiter = admission.NewLimiter(1, 30)
+	signRequestLimiter  = admission.NewLimiter(1, 30).Named("gateway sign_request")
+	signResponseLimiter = admission.NewLimiter(1, 30).Named("gateway sign_response")
 )
 
 func (s p2pSpec) HandleMessage(ctx context.Context, from peer.ID, msg p2pMessage, send libp2p.SendFunc[p2pMessage]) error {
