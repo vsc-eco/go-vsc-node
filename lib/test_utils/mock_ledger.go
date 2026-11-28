@@ -452,10 +452,31 @@ func (m *MockActionsDb) GetPendingActions(bh uint64, t ...string) ([]ledgerDb.Ac
 	return result, nil
 }
 
+// GetPendingActionsByEpoch mirrors the production query (ledger.go:
+// {"status":"pending", "data.epoch": {"$lte": epoch}, "type": {"$in": t}}).
+// It used to ignore status and match the epoch exactly
+// (MOCK-PENDING-EPOCH-NOSTATUS-1, audit row 102), so a completed action was
+// handed back again and tests could not see a re-pay / re-date.
 func (m *MockActionsDb) GetPendingActionsByEpoch(epoch uint64, t ...string) ([]ledgerDb.ActionRecord, error) {
 	result := make([]ledgerDb.ActionRecord, 0)
 	for _, action := range m.Actions {
-		if slices.Contains(t, action.Type) && action.Params != nil && action.Params["epoch"] == epoch {
+		if !slices.Contains(t, action.Type) || action.Params == nil || action.Status != "pending" {
+			continue
+		}
+		var e uint64
+		switch v := action.Params["epoch"].(type) {
+		case uint64:
+			e = v
+		case int:
+			e = uint64(v)
+		case int64:
+			e = uint64(v)
+		case float64:
+			e = uint64(v)
+		default:
+			continue
+		}
+		if e <= epoch {
 			result = append(result, action)
 		}
 	}
