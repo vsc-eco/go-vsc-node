@@ -897,17 +897,7 @@ func (ms *MultiSig) executeActions(bh uint64) (signingPackage, error) {
 		clearedOps = append(clearedOps, action.Id)
 	}
 
-	bs := big.Int{}
-
-	for idx, id := range executedOps {
-		if slices.Contains(clearedOps, id) {
-			bs.SetBit(&bs, idx, 1)
-		}
-	}
-
-	bsBytes := bs.Bytes()
-
-	b64Bytes := base64.RawStdEncoding.EncodeToString(bsBytes)
+	b64Bytes := encodeClearedOps(executedOps, clearedOps)
 
 	actionHeader := ChainAction{
 		Ops:        executedOps,
@@ -1317,3 +1307,24 @@ func New(
 // (NEW-GW-5). Package-level: txIds are unique per batch, and a process runs
 // one gateway.
 var sigRespSeen = admission.NewSeen()
+
+// encodeClearedOps is the vsc.actions header's cleared_ops bitmap: bit idx set
+// when executedOps[idx] is a cleared (instant) unstake. The ingest decodes it
+// with base64.RawURLEncoding (ledger-system IndexActions), so it must be
+// encoded with the same alphabet. It used RawStdEncoding: from 8 adjacent set
+// bits the bitmap contains '/' or '+', the URL decoder fails (its error is
+// discarded) and returns no bytes or only a prefix, and a prefix shifts every
+// bit to a lower position. Unreachable so far: unstake action records carry
+// asset "hbd_savings" (ledger-system utils.go) while the clearing loop above
+// selects asset "hbd", so no bit is ever set and the bitmap is "" in both
+// alphabets. Same bytes on chain today; the trap is gone if clearing ever
+// starts selecting. Pinned by header_roundtrip_test.go.
+func encodeClearedOps(executedOps []string, clearedOps []string) string {
+	bs := big.Int{}
+	for idx, id := range executedOps {
+		if slices.Contains(clearedOps, id) {
+			bs.SetBit(&bs, idx, 1)
+		}
+	}
+	return base64.RawURLEncoding.EncodeToString(bs.Bytes())
+}
