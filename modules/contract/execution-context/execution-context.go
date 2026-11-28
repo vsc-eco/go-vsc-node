@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+	"vsc-node/lib/failstop"
 	"vsc-node/lib/vsclog"
 	"vsc-node/modules/common"
 	"vsc-node/modules/common/params"
@@ -1044,7 +1045,7 @@ func (ctx *contractExecutionContext) TssCreateKey(keyId string, keyType string, 
 	}
 
 	fullKey := ctx.env.ContractId + "-" + keyId
-	_, err := ctx.callSession.TssKeys.FindKey(fullKey)
+	_, err := findTssKeyOrBlock(ctx.callSession.TssKeys, fullKey)
 
 	if err == mongo.ErrNoDocuments {
 		ctx.callSession.AppendTssLog(ctx.env.ContractId, tss_db.TssOp{
@@ -1063,7 +1064,7 @@ func (ctx *contractExecutionContext) TssCreateKey(keyId string, keyType string, 
 
 func (ctx *contractExecutionContext) TssRenewKey(keyId string, additionalEpochs uint64) result.Result[string] {
 	fullKey := ctx.env.ContractId + "-" + keyId
-	key, err := ctx.callSession.TssKeys.FindKey(fullKey)
+	key, err := findTssKeyOrBlock(ctx.callSession.TssKeys, fullKey)
 
 	if err == mongo.ErrNoDocuments {
 		return result.Err[string](errors.New("key not found"))
@@ -1092,7 +1093,7 @@ func (ctx *contractExecutionContext) TssRenewKey(keyId string, additionalEpochs 
 func (ctx *contractExecutionContext) TssGetKey(keyId string) result.Result[string] {
 	fullKey := ctx.env.ContractId + "-" + keyId
 
-	tssKey, err := ctx.callSession.TssKeys.FindKey(fullKey)
+	tssKey, err := findTssKeyOrBlock(ctx.callSession.TssKeys, fullKey)
 
 	var status string
 	if err == mongo.ErrNoDocuments {
@@ -1132,6 +1133,28 @@ func (ctx *contractExecutionContext) TssGetKey(keyId string) result.Result[strin
 	}
 
 	return result.Ok(res)
+}
+
+// findTssKeyOrBlock is FindKey for the TSS host calls (TSSKEY-READERR-1, row
+// 35). A transient read error used to give the contract a different answer on
+// that node only: TssGetKey "" instead of "active,<pub>,...", TssKeySign "fail"
+// with no sign op, TssCreateKey / TssRenewKey "runtime error". It now blocks
+// and retries until the DB answers (the G4 fail-stop rule), so every node
+// returns what the data says. "Not found" (mongo.ErrNoDocuments) and a decode
+// failure are the same on every node and are returned unchanged. A healthy
+// node's answers are byte-identical to before.
+func findTssKeyOrBlock(keys tss_db.TssKeys, fullKey string) (tss_db.TssKey, error) {
+	var key tss_db.TssKey
+	var miss error
+	failstop.Retry("TssKeys.FindKey("+fullKey+")", func() error {
+		k, err := keys.FindKey(fullKey)
+		if err != nil && !failstop.IsDeterministicMiss(err) {
+			return err
+		}
+		key, miss = k, err
+		return nil
+	})
+	return key, miss
 }
 
 // keyResharedSinceKeygen reports whether key's epoch has moved past the keygen
@@ -1179,7 +1202,7 @@ func keyResharedSinceKeygen(commitments tss_db.TssCommitments, keyId string, key
 func (ctx *contractExecutionContext) TssKeySign(keyId string, msg string) result.Result[string] {
 	fullKey := ctx.env.ContractId + "-" + keyId
 
-	keyInfo, err := ctx.callSession.TssKeys.FindKey(fullKey)
+	keyInfo, err := findTssKeyOrBlock(ctx.callSession.TssKeys, fullKey)
 
 	if err == mongo.ErrNoDocuments {
 		tssLog.Verbose("key sign rejected: key not found", "keyId", fullKey)
