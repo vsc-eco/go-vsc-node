@@ -81,7 +81,7 @@ func TestH4Providers_ConfirmationSkipsTheFirstProviderAndBadAnswers(t *testing.T
 	solo := []*countingProvider{{}, {dead: true}, {dead: true}}
 	s2 := &Streamer{client: solo[0], ctx: context.Background(), filters: []FilterFunc{allPass}}
 	s2.SetProviders([]BlockClient{solo[0], solo[1], solo[2]})
-	s2.provNext.Store(uint32(len(solo)) - 1) // next fetch starts at index 0
+	s2.firstIdx = 0 // the first copy comes from provider 0
 	blocks, err := s2.fetchBlockBatch(1001, 2)
 	if err != nil || s2.servedBy != 1 {
 		t.Fatalf("setup: first copy from provider 0, got servedBy=%d err=%v", s2.servedBy, err)
@@ -95,5 +95,31 @@ func TestH4Providers_ConfirmationSkipsTheFirstProviderAndBadAnswers(t *testing.T
 	}
 	if s2.crossCheckUnavailable != 1 {
 		t.Fatalf("unavailable counter %d, want 1", s2.crossCheckUnavailable)
+	}
+}
+
+// Mainnet-conditions check (11-28: one of five providers dead): both fetches
+// stay on a provider that answers, so the dead one is asked about once, not on
+// every batch (each ask of a dead host can cost the 10 s fetch timeout).
+func TestH4Providers_DeadProviderIsNotAskedEveryBatch(t *testing.T) {
+	ps := []*countingProvider{{}, {dead: true}, {}, {}, {}}
+	cl := []BlockClient{}
+	for _, p := range ps {
+		cl = append(cl, p)
+	}
+	s := &Streamer{client: ps[0], ctx: context.Background(), filters: []FilterFunc{allPass}}
+	s.SetProviders(cl)
+	s.firstIdx, s.confirmIdx = 1, 1 // start ON the dead provider, the worst case
+	for batch := 0; batch < 40; batch++ {
+		blocks, err := s.fetchBlockBatch(uint64(1001+batch), 2)
+		if err != nil {
+			t.Fatalf("batch %d: %v", batch, err)
+		}
+		if ok, err := s.crossCheckBatch(uint64(1001+batch), blocks); !ok {
+			t.Fatalf("batch %d not confirmed: %v", batch, err)
+		}
+	}
+	if ps[1].calls > 2 {
+		t.Fatalf("the dead provider was asked %d times over 40 batches, want at most 2", ps[1].calls)
 	}
 }

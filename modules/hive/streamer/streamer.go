@@ -387,7 +387,14 @@ type Streamer struct {
 	// the provider that served the first copy, and a lying provider then
 	// confirmed its own forgery.
 	providers []BlockClient
-	provNext  atomic.Uint32
+	// firstIdx / confirmIdx: the provider each fetch starts at. Both stay on a
+	// provider that answers (like hivego, so a dead or slow provider in the
+	// list is hit once, not on every batch) and move on after a failure, a
+	// refused batch (rotateAfterRefusal) or a disagreement, which moves BOTH,
+	// so a lying provider can neither keep serving every first copy nor keep
+	// vetoing every confirmation.
+	firstIdx   int
+	confirmIdx int
 	// servedBy is the index+1 of the provider that served the last
 	// fetchBlockBatch; 0 = the shared client (no providers set).
 	servedBy int
@@ -595,9 +602,11 @@ func (s *Streamer) streamBlocks() {
 			// A provider that leaves a block out used to make this node skip it
 			// for good (its deposits never credited here), and a short
 			// transaction_ids list panicked storeBlocks. The retry goes to the
-			// next provider (hivego rotates on every call).
+			// next provider (rotateAfterRefusal; through the shared client only
+			// if no providers are set, and hivego moves only on a failure).
 			if err := s.validateBatch(startBlock, blocks); err != nil {
 				vlog.Error("refusing block batch from the provider; retrying from the next one", "startBlock", startBlock, "err", err)
+				s.rotateAfterRefusal()
 				select {
 				case <-s.ctx.Done():
 					return
@@ -695,7 +704,10 @@ func (s *Streamer) SetProviders(providers []BlockClient) {
 func (s *Streamer) fetchBlockBatch(startBlock, batchSize uint64) ([]hivego.Block, error) {
 	vlog.Debug("fetching block range", "startBlock", startBlock, "endBlock", startBlock+batchSize-1)
 	if len(s.providers) >= 2 {
-		blocks, idx, err := s.fetchFromProviders(startBlock, batchSize, -1, 0, len(s.providers))
+		blocks, idx, err := s.fetchFromProviders(s.firstIdx, startBlock, batchSize, -1, 0, len(s.providers))
+		if idx >= 0 {
+			s.firstIdx = idx
+		}
 		s.servedBy = idx + 1
 		return blocks, err
 	}
@@ -703,18 +715,26 @@ func (s *Streamer) fetchBlockBatch(startBlock, batchSize uint64) ([]hivego.Block
 	return s.awaitBlockRange(s.client, startBlock, batchSize)
 }
 
-// fetchFromProviders asks the providers in rotation, starting after the last
-// one asked, skipping index exclude, at most maxTries of them, and returns the
-// first answer that is not empty (and, when want > 0, has exactly want blocks)
-// with the index of the provider that gave it (-1 if none did). Like hivego's
-// failover, only a failed or empty answer moves on to the next provider.
-func (s *Streamer) fetchFromProviders(startBlock, batchSize uint64, exclude int, want int, maxTries int) ([]hivego.Block, int, error) {
-	n := uint32(len(s.providers))
-	begin := s.provNext.Add(1)
+// rotateAfterRefusal moves the first-copy provider on: the batch it served
+// was refused (a hole, a broken link, or a disagreement), so the next attempt
+// asks someone else.
+func (s *Streamer) rotateAfterRefusal() {
+	if n := len(s.providers); n >= 2 {
+		s.firstIdx = (s.firstIdx + 1) % n
+	}
+}
+
+// fetchFromProviders asks the providers in order from index begin, skipping
+// index exclude, at most maxTries of them, and returns the first answer that
+// is not empty (and, when want > 0, has exactly want blocks) with the index of
+// the provider that gave it (-1 if none did). Like hivego's failover, only a
+// failed or unusable answer moves on to the next provider.
+func (s *Streamer) fetchFromProviders(begin int, startBlock, batchSize uint64, exclude int, want int, maxTries int) ([]hivego.Block, int, error) {
+	n := len(s.providers)
 	tries := 0
 	var lastErr error
-	for i := uint32(0); i < n && tries < maxTries; i++ {
-		idx := int((begin + i) % n)
+	for i := 0; i < n && tries < maxTries; i++ {
+		idx := ((begin+i)%n + n) % n
 		if idx == exclude {
 			continue
 		}
@@ -1025,7 +1045,11 @@ func (s *Streamer) crossCheckBatch(startBlock uint64, blocks []hivego.Block) (bo
 	case len(s.providers) >= 2 && s.servedBy > 0:
 		// A DIFFERENT provider than the one that served this copy, chosen here,
 		// not by the shared client's rotation.
-		second, _, err = s.fetchFromProviders(startBlock, uint64(len(blocks)), s.servedBy-1, len(blocks), crossCheckFetchTries)
+		var idx int
+		second, idx, err = s.fetchFromProviders(s.confirmIdx, startBlock, uint64(len(blocks)), s.servedBy-1, len(blocks), crossCheckFetchTries)
+		if idx >= 0 {
+			s.confirmIdx = idx
+		}
 	default:
 		for try := 0; try < crossCheckFetchTries; try++ {
 			second, err = s.awaitBlockRange(s.client, startBlock, uint64(len(blocks)))
@@ -1047,16 +1071,32 @@ func (s *Streamer) crossCheckBatch(startBlock uint64, blocks []hivego.Block) (bo
 		return false, err
 	}
 	s.crossCheckUnavailable = 0
+	if why := s.compareCopies(blocks, second); why != nil {
+		// A disagreement moves BOTH providers on, so the next attempt pairs two
+		// different ones: a liar can neither keep serving the first copy nor
+		// keep vetoing the confirmation of honest copies.
+		s.rotateAfterRefusal()
+		if n := len(s.providers); n >= 2 {
+			s.confirmIdx = (s.confirmIdx + 1) % n
+		}
+		return false, why
+	}
+	return true, nil
+}
+
+// compareCopies reports how two copies of a batch disagree on block ids,
+// transaction ids or Magi operations (nil when they agree).
+func (s *Streamer) compareCopies(blocks, second []hivego.Block) error {
 	for i := range blocks {
 		a, b := blocks[i], second[i]
 		if a.BlockID != b.BlockID {
-			return false, fmt.Errorf("block #%d: providers disagree on the block id (%s vs %s)", a.BlockNumber, a.BlockID, b.BlockID)
+			return fmt.Errorf("block #%d: providers disagree on the block id (%s vs %s)", a.BlockNumber, a.BlockID, b.BlockID)
 		}
 		if strings.Join(a.TransactionIds, ",") != strings.Join(b.TransactionIds, ",") {
-			return false, fmt.Errorf("block #%d: providers disagree on the transaction ids", a.BlockNumber)
+			return fmt.Errorf("block #%d: providers disagree on the transaction ids", a.BlockNumber)
 		}
 		if len(a.Transactions) != len(b.Transactions) {
-			return false, fmt.Errorf("block #%d: providers disagree on the transaction count", a.BlockNumber)
+			return fmt.Errorf("block #%d: providers disagree on the transaction count", a.BlockNumber)
 		}
 		for t := range a.Transactions {
 			if !s.txHasMagiOps(a.Transactions[t], uint64(a.BlockNumber)) && !s.txHasMagiOps(b.Transactions[t], uint64(b.BlockNumber)) {
@@ -1065,11 +1105,11 @@ func (s *Streamer) crossCheckBatch(startBlock uint64, blocks []hivego.Block) (bo
 			ja, _ := json.Marshal(a.Transactions[t].Operations)
 			jb, _ := json.Marshal(b.Transactions[t].Operations)
 			if string(ja) != string(jb) {
-				return false, fmt.Errorf("block #%d tx %d: providers disagree on its operations", a.BlockNumber, t)
+				return fmt.Errorf("block #%d tx %d: providers disagree on its operations", a.BlockNumber, t)
 			}
 		}
 	}
-	return true, nil
+	return nil
 }
 
 func (s *Streamer) batchHasMagiOps(blocks []hivego.Block) bool {
