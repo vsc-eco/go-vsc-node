@@ -81,8 +81,18 @@ func (ls *ledgerSystem) PendulumDistribute(
 	if available < amount {
 		return LedgerResult{Ok: false, Msg: "insufficient pendulum nodes bucket balance"}
 	}
-	if err := ls.LedgerDb.StoreLedger(
-		ledger_db.LedgerRecord{
+	// SETTLE family: fail-stop on the write. Both rows are upserts by a
+	// deterministic id, so a retry after a partial write lands the same two
+	// rows once; returning Ok:false here left the epoch unsettled (wedge).
+	blockingRetry(fmt.Sprintf("PendulumDistribute(%s)", txID), func() error {
+		return ls.LedgerDb.StoreLedger(ledgerDistributeRows(txID, toAccount, amount, blockHeight)...)
+	})
+	return LedgerResult{Ok: true, Msg: "success"}
+}
+
+func ledgerDistributeRows(txID, toAccount string, amount int64, blockHeight uint64) []ledger_db.LedgerRecord {
+	return []ledger_db.LedgerRecord{
+		{
 			Id:          txID + "#distribute_debit#" + toAccount,
 			TxId:        txID,
 			BlockHeight: blockHeight,
@@ -91,7 +101,7 @@ func (ls *ledgerSystem) PendulumDistribute(
 			Owner:       PendulumNodesHBDBucket,
 			Type:        "pendulum_distribute",
 		},
-		ledger_db.LedgerRecord{
+		{
 			Id:          txID + "#distribute_credit#" + toAccount,
 			TxId:        txID,
 			BlockHeight: blockHeight,
@@ -100,22 +110,7 @@ func (ls *ledgerSystem) PendulumDistribute(
 			Owner:       toAccount,
 			Type:        "pendulum_distribute",
 		},
-	); err != nil {
-		log.Error(
-			"PendulumDistribute: ledger write failed",
-			"txId",
-			txID,
-			"account",
-			toAccount,
-			"amount",
-			amount,
-			"err",
-			err,
-		)
-		return LedgerResult{Ok: false, Msg: "ledger write failed"}
 	}
-
-	return LedgerResult{Ok: true, Msg: "success"}
 }
 
 const (
@@ -998,8 +993,16 @@ func (ls *ledgerSystem) PendulumBucketBalance(bucket string, blockHeight uint64)
 	if strings.TrimSpace(bucket) == "" {
 		return 0
 	}
-	records, err := ls.LedgerDb.GetLedgerRange(bucket, 0, blockHeight, "hbd")
-	if err != nil || records == nil {
+	// BUCKET-BAL-NOFAILSTOP-1 (row 40): fail-stop. A read error used to read
+	// as an empty bucket, so PendulumDistribute refused for "insufficient
+	// balance" and the epoch never settled on this node (the H9 wedge).
+	var records *[]ledger_db.LedgerRecord
+	blockingRetry(fmt.Sprintf("PendulumBucketBalance(%s @%d)", bucket, blockHeight), func() error {
+		var err error
+		records, err = ls.LedgerDb.GetLedgerRange(bucket, 0, blockHeight, "hbd")
+		return err
+	})
+	if records == nil {
 		return 0
 	}
 	total := int64(0)
@@ -1599,7 +1602,10 @@ func (ls *ledgerSystem) Deposit(deposit Deposit) string {
 	// 	le.Ls.log.Debug("ledgerExecutor", le.VirtualLedger[decodedParams.To])
 	// }
 
-	if err := ls.LedgerDb.StoreLedger(ledger_db.LedgerRecord{
+	// DEPOSIT-NOFAILSTOP-1 (H14, devnet-proven: one failed write = a real L1
+	// deposit credited on every peer but never on this node, for good):
+	// fail-stop. StoreLedger upserts by the deposit's id, safe to repeat.
+	rec := ledger_db.LedgerRecord{
 		Id:          deposit.Id,
 		BlockHeight: deposit.BlockHeight,
 		Amount:      deposit.Amount,
@@ -1608,9 +1614,10 @@ func (ls *ledgerSystem) Deposit(deposit Deposit) string {
 		Owner:       decodedParams.To,
 		Type:        "deposit",
 		TxId:        deposit.Id,
-	}); err != nil {
-		log.Error("Deposit: ledger write failed", "id", deposit.Id, "owner", decodedParams.To, "err", err)
 	}
+	blockingRetry(fmt.Sprintf("Deposit.StoreLedger(%s)", deposit.Id), func() error {
+		return ls.LedgerDb.StoreLedger(rec)
+	})
 
 	return decodedParams.To
 }

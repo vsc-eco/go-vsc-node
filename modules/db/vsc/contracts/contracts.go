@@ -2,6 +2,7 @@ package contracts
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"vsc-node/modules/db"
 	"vsc-node/modules/db/vsc"
@@ -317,9 +318,9 @@ func (ch *contractState) Init() error {
 	return nil
 }
 
-func (ch *contractState) IngestOutput(output IngestOutputArgs) {
+func (ch *contractState) IngestOutput(output IngestOutputArgs) error {
 	options := options.FindOneAndUpdate().SetUpsert(true)
-	ch.FindOneAndUpdate(context.Background(), bson.M{"id": output.Id}, bson.M{
+	res := ch.FindOneAndUpdate(context.Background(), bson.M{"id": output.Id}, bson.M{
 		"$set": bson.M{
 			"id":           output.Id,
 			"contract_id":  output.ContractId,
@@ -331,7 +332,12 @@ func (ch *contractState) IngestOutput(output IngestOutputArgs) {
 			"results":  output.Results,
 		},
 	}, options)
-
+	// With upsert and ReturnDocument(Before) a fresh insert reports
+	// ErrNoDocuments: the success path.
+	if err := res.Err(); err != nil && !errors.Is(err, mongo.ErrNoDocuments) {
+		return err
+	}
+	return nil
 }
 
 func (ch *contractState) GetLastOutput(contractId string, height uint64) (ContractOutput, error) {

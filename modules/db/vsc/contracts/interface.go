@@ -22,7 +22,9 @@ type Contracts interface {
 
 type ContractState interface {
 	a.Plugin
-	IngestOutput(inputArgs IngestOutputArgs)
+	// IngestOutput upserts a contract output and RETURNS the write error
+	// (CONTRACT-OUTPUT-WRITE-NOFAILSTOP-1): callers on the block path fail-stop.
+	IngestOutput(inputArgs IngestOutputArgs) error
 	GetLastOutput(contractId string, height uint64) (ContractOutput, error)
 	// GetLastOutputStrict is GetLastOutput but SURFACES the FindOne error instead of
 	// swallowing it, so a consensus-critical caller (#11 bond-lock) can fail-STOP on a

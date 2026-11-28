@@ -29,6 +29,7 @@ import (
 	"vsc-node/modules/common/params"
 	systemconfig "vsc-node/modules/common/system-config"
 	contract_session "vsc-node/modules/contract/session"
+	"vsc-node/modules/db"
 	"vsc-node/modules/db/vsc/consensus_state"
 	"vsc-node/modules/db/vsc/contracts"
 	"vsc-node/modules/db/vsc/elections"
@@ -407,7 +408,15 @@ func (se *StateEngine) maybeMarkVaultCheckSig(keyId string, key tss_db.TssKey, m
 		return
 	}
 	if bytes.Equal(msg, m) {
-		se.tssKeys.SetSignatureVerified(keyId)
+		// TSSKEY-WRITE-1 (row 47): fail-stop. A lost BRK-2 check-sig flag made
+		// this node withhold its co-signature at activation.
+		blockingRetry("tssKeys.SetSignatureVerified("+keyId+")", func() error {
+			err := se.tssKeys.SetSignatureVerified(keyId)
+			if isDeterministicReadMiss(err) {
+				return nil
+			}
+			return err
+		})
 	}
 }
 
@@ -597,7 +606,7 @@ func (se *StateEngine) ProcessBlock(block hive_blocks.HiveBlock) {
 					if tss_db.KeyRetirementEnabled {
 						k.DeprecatedHeight = int64(block.BlockNumber)
 					}
-					se.tssKeys.SetKey(k)
+					se.setKeyOrBlock(k, "deprecate/retire")
 					tssLog.Info(
 						"key deprecated",
 						"keyId",
@@ -616,7 +625,7 @@ func (se *StateEngine) ProcessBlock(block hive_blocks.HiveBlock) {
 			if retiring, err := se.tssKeys.FindNewlyRetired(block.BlockNumber); err == nil {
 				for _, k := range retiring {
 					k.Status = tss_db.TssKeyRetired
-					se.tssKeys.SetKey(k)
+					se.setKeyOrBlock(k, "deprecate/retire")
 					tssLog.Info(
 						"key retired",
 						"keyId",
@@ -769,16 +778,21 @@ func (se *StateEngine) ProcessBlock(block hive_blocks.HiveBlock) {
 							"unstake_amt",
 							frSync.UnstakedAmount,
 						)
-					} else if err := se.LedgerState.LedgerDb.StoreLedger(ledgerDb.LedgerRecord{
-						Id:          MakeTxId(tx.TransactionID, 0),
-						Amount:      amt,
-						BlockHeight: blockInfo.BlockHeight + 1,
-						Owner:       params.FR_VIRTUAL_ACCOUNT,
-						//Fractional reserve update
-						Asset: "hbd_savings",
-						Type:  "fr_sync",
-					}); err != nil {
-						log.Error("fr_sync: ledger write failed", "txId", tx.TransactionID, "amount", amt, "err", err)
+					} else {
+						// H12 family: fail-stop (upsert by id). A lost write left
+						// this node's fractional-reserve balance off its peers'.
+						frRec := ledgerDb.LedgerRecord{
+							Id:          MakeTxId(tx.TransactionID, 0),
+							Amount:      amt,
+							BlockHeight: blockInfo.BlockHeight + 1,
+							Owner:       params.FR_VIRTUAL_ACCOUNT,
+							//Fractional reserve update
+							Asset: "hbd_savings",
+							Type:  "fr_sync",
+						}
+						blockingRetry("fr_sync.StoreLedger("+tx.TransactionID+")", func() error {
+							return se.LedgerState.LedgerDb.StoreLedger(frRec)
+						})
 					}
 				}
 
@@ -879,50 +893,66 @@ func (se *StateEngine) ProcessBlock(block hive_blocks.HiveBlock) {
 				if Id == "vsc.tss_halt" && RequiredAuths[0] == se.sconf.GatewayWallet() &&
 					se.btcKeysignHaltActive(blockInfo.BlockHeight) {
 					var h struct {
-						Active bool   `json:"active"`
+						Active *bool  `json:"active"`
 						KeyId  string `json:"keyId"` // "evm" from 0.13.0 (N2); otherwise BTC-global
 					}
-					if err := json.Unmarshal(cj.Json, &h); err != nil {
-						log.Warn("vsc.tss_halt: malformed payload; ignoring", "tx", tx.TransactionID, "err", err)
+					strictHalt := consensusversion.TssHaltStrictActive(se.ActiveConsensusVersion(blockInfo.BlockHeight))
+					decodeErr := json.Unmarshal(cj.Json, &h)
+					haltOn := h.Active != nil && *h.Active // below 0.17.0 a missing field reads as false, as before
+					if decodeErr == nil && strictHalt {
+						// C-13 (0.17.0): refuse an op that does not say what it does.
+						k := strings.ToLower(strings.TrimSpace(h.KeyId))
+						switch {
+						case h.Active == nil:
+							decodeErr = fmt.Errorf("missing \"active\" (refusing rather than reading it as an un-halt)")
+						case k != "" && k != "btc" && k != "evm" && k != "btc_solvency":
+							decodeErr = fmt.Errorf("unknown keyId %q", h.KeyId)
+						default:
+							if k == "btc" {
+								k = ""
+							}
+							h.KeyId = k
+						}
+					}
+					if decodeErr != nil {
+						log.Warn("vsc.tss_halt: malformed payload; ignoring", "tx", tx.TransactionID, "err", decodeErr)
 					} else if se.consensusState == nil {
 						log.Warn("vsc.tss_halt: no consensus state; ignoring", "tx", tx.TransactionID)
 					} else if h.KeyId == "btc_solvency" && se.btcSolvencyWatchActive(blockInfo.BlockHeight) {
 						// N4 escape hatch (THORChain StopSolvencyCheck): active:false turns
 						// the BTC solvency watch off and lifts its halt; active:true turns it
 						// back on. Before 0.13.0 the op is the BTC halt below, as on 0.12.
-						se.setBtcSolvencyWatch(h.Active, tx.TransactionID)
+						se.setBtcSolvencyWatch(haltOn, tx.TransactionID)
 					} else if h.KeyId == "evm" && consensusversion.EvmVaultRotationActive(se.ActiveConsensusVersion(blockInfo.BlockHeight)) {
 						// N2: the EVM bridges' vault keysign halt (modules/tss/evm_halt.go).
 						// Only from 0.13.0, the line whose sign gate reads it; before it
 						// the op keeps its old meaning (the BTC halt below), exactly as
 						// the 0.12 build applies it, so every node agrees on both flags.
 						height := uint64(0)
-						if h.Active {
+						if haltOn {
 							height = blockInfo.BlockHeight
 						}
-						if err := se.consensusState.SetEvmKeysignHalt(context.Background(), h.Active, height); err != nil {
-							log.Error("vsc.tss_halt: SetEvmKeysignHalt FAILED — EVM halt NOT applied on this node; re-broadcast the op", "active", h.Active, "err", err)
-						} else {
-							se.refreshChainConsensusCache()
-							log.Info("vsc.tss_halt applied to the EVM bridges", "active", h.Active,
-								"height", blockInfo.BlockHeight, "tx", tx.TransactionID)
-						}
+						// HALT-FLAG-WRITE-1 (row 46): fail-stop instead of "re-broadcast
+						// the op" (the failed node kept the OLD flag until someone did).
+						// A whole-value set, safe to repeat.
+						blockingRetry("consensusState.SetEvmKeysignHalt", func() error {
+							return se.consensusState.SetEvmKeysignHalt(context.Background(), haltOn, height)
+						})
+						se.refreshChainConsensusCache()
+						log.Info("vsc.tss_halt applied to the EVM bridges", "active", haltOn,
+							"height", blockInfo.BlockHeight, "tx", tx.TransactionID)
 					} else {
 						height := uint64(0)
-						if h.Active {
+						if haltOn {
 							height = blockInfo.BlockHeight
 						}
-						if err := se.consensusState.SetBtcKeysignHalt(context.Background(), h.Active, height); err != nil {
-							// ERROR, not Warn: this node did NOT apply the emergency BTC
-							// keysign halt (write failed) and will keep signing until a
-							// later op succeeds — operators must alert + re-broadcast the
-							// idempotent vsc.tss_halt op (pruned-methodology F1 write-path).
-							log.Error("vsc.tss_halt: SetBtcKeysignHalt FAILED — halt NOT applied on this node; re-broadcast the op", "active", h.Active, "err", err)
-						} else {
-							se.refreshChainConsensusCache()
-							log.Info("vsc.tss_halt applied", "active", h.Active, "keyId", h.KeyId,
-								"height", blockInfo.BlockHeight, "tx", tx.TransactionID)
-						}
+						// HALT-FLAG-WRITE-1: fail-stop (see above).
+						blockingRetry("consensusState.SetBtcKeysignHalt", func() error {
+							return se.consensusState.SetBtcKeysignHalt(context.Background(), haltOn, height)
+						})
+						se.refreshChainConsensusCache()
+						log.Info("vsc.tss_halt applied", "active", haltOn, "keyId", h.KeyId,
+							"height", blockInfo.BlockHeight, "tx", tx.TransactionID)
 					}
 				}
 
@@ -2055,7 +2085,7 @@ func (se *StateEngine) ProcessBlock(block hive_blocks.HiveBlock) {
 									keyInfo.ExpiryEpoch = commitment.Epoch + keyInfo.Epochs
 								}
 								se.tssLogSync(block.BlockNumber, "key activated", "keyId", keyInfo.Id, "epoch", keyInfo.Epoch, "expiryEpoch", keyInfo.ExpiryEpoch, "blockHeight", block.BlockNumber, "pubKey", keyInfo.PublicKey)
-								se.tssKeys.SetKey(keyInfo)
+								se.setKeyOrBlock(keyInfo, "commitment")
 								// BRK-2 (check-SIGNATURE-before-activate, deploy
 								// precondition g): the instant a v2 BTC-vault key becomes
 								// node-active, enqueue its canonical check-signature so the
@@ -2107,7 +2137,7 @@ func (se *StateEngine) ProcessBlock(block hive_blocks.HiveBlock) {
 									keyInfo.ExpiryEpoch = commitment.Epoch + keyInfo.Epochs
 								}
 								se.tssLogSync(block.BlockNumber, "key epoch updated", "keyId", keyInfo.Id, "epoch", keyInfo.Epoch, "expiryEpoch", keyInfo.ExpiryEpoch)
-								se.tssKeys.SetKey(keyInfo)
+								se.setKeyOrBlock(keyInfo, "commitment")
 							}
 						}
 					}
@@ -2521,13 +2551,13 @@ func (se *StateEngine) buildTickInputs(tickHeight uint64) rewards.TickInputs {
 	if se == nil || se.electionDb == nil || tickHeight == 0 {
 		return rewards.TickInputs{}
 	}
-	election, err := se.electionDb.GetElectionByHeight(tickHeight)
-	if err != nil {
-		// Transient electionDb error: skip scoring this tick. The signer
-		// path will retry on the next settlement attempt; logged for
-		// operator visibility into per-node DB outages.
-		log.Warn("pendulum reductions: election lookup failed; tick skipped",
-			"tick_height", tickHeight, "err", err)
+	// TICK-EVIDENCE-SKIP-1 (row 40): fail-stop on a transient read. A skipped
+	// tick gave this node different reductions from its peers, so its
+	// re-derivation of the settlement mismatched, the settlement was refused
+	// and the election deferred (the H9 wedge). Absent / undecodable records
+	// are deterministic (identical on every node) and keep today's result.
+	election, ok := se.electionByHeightOrBlock(tickHeight, "buildTickInputs")
+	if !ok {
 		return rewards.TickInputs{}
 	}
 	if len(election.Members) == 0 {
@@ -2566,7 +2596,12 @@ func (se *StateEngine) buildTickInputs(tickHeight uint64) rewards.TickInputs {
 			closedOnly := consensusversion.SettlementClosedSlotsActive(se.ActiveConsensusVersion(tickHeight))
 			firstSlot, lastSlot := tickSlotRange(fromBlock, tickHeight, slotLen, closedOnly)
 			if lastSlot >= firstSlot {
-				blocks, err := se.vscBlocks.GetBlocksInSlotRange(firstSlot, lastSlot)
+				var blocks []vscBlocks.VscHeaderRecord
+				var err error
+				blockingRetry(fmt.Sprintf("vsc_blocks.GetBlocksInSlotRange(%d..%d)", firstSlot, lastSlot), func() error {
+					blocks, err = se.vscBlocks.GetBlocksInSlotRange(firstSlot, lastSlot)
+					return err
+				})
 				if err != nil {
 					log.Warn(
 						"pendulum reductions: vsc_blocks slot-range lookup failed; block production/attestation skipped this tick",
@@ -2639,15 +2674,20 @@ func (se *StateEngine) buildTickInputs(tickHeight uint64) rewards.TickInputs {
 		if keygenScoringEnabled {
 			commitTypes = append(commitTypes, "keygen")
 		}
-		commits, err := se.tssCommitments.FindCommitments(
-			nil,
-			commitTypes,
-			nil,
-			&from,
-			&to,
-			0,
-			0,
-		)
+		var commits []tss_db.TssCommitment
+		var err error
+		blockingRetry(fmt.Sprintf("tss_commitments.FindCommitments(%d..%d)", from, to), func() error {
+			commits, err = se.tssCommitments.FindCommitments(
+				nil,
+				commitTypes,
+				nil,
+				&from,
+				&to,
+				0,
+				0,
+			)
+			return err
+		})
 		if err != nil {
 			log.Warn("pendulum reductions: tss_commitments lookup failed; TSS reductions skipped this tick",
 				"tick_height", tickHeight, "from_block", from, "to_block", to, "err", err)
@@ -2707,7 +2747,16 @@ func (se *StateEngine) committeeAccountsForEpoch(epoch uint64) []string {
 	if se == nil || se.electionDb == nil {
 		return nil
 	}
-	res := se.electionDb.GetElection(epoch)
+	var res *elections.ElectionResult
+	blockingRetry(fmt.Sprintf("elections.GetElectionStrict(%d)", epoch), func() error {
+		r, err := se.electionDb.GetElectionStrict(epoch)
+		if isDeterministicReadMiss(err) {
+			res = nil
+			return nil
+		}
+		res = r
+		return err
+	})
 	if res == nil || len(res.Members) == 0 {
 		return nil
 	}
@@ -2722,8 +2771,8 @@ func (se *StateEngine) committeeAccountsAtHeight(height uint64) []string {
 	if se == nil || se.electionDb == nil {
 		return nil
 	}
-	res, err := se.electionDb.GetElectionByHeight(height)
-	if err != nil || len(res.Members) == 0 {
+	res, ok := se.electionByHeightOrBlock(height, "committeeAccountsAtHeight")
+	if !ok || len(res.Members) == 0 {
 		return nil
 	}
 	out := make([]string, 0, len(res.Members))
@@ -2888,7 +2937,17 @@ func (se *StateEngine) ExecuteBatch() {
 				if ok {
 					contractId = contractCall.ContractId
 					if lastTmpOut, exist := se.TempOutputs[contractId]; !exist {
-						contractOutput, err := se.contractState.GetLastOutput(contractCall.ContractId, lastBlockBh)
+						// STATE-READERR-1: strict read, fail-stop on a transient error
+						// (see contract_session.go GetContractSession).
+						var contractOutput contracts.ContractOutput
+						var err error
+						blockingRetry("contractState.GetLastOutputStrict("+contractCall.ContractId+")", func() error {
+							contractOutput, err = se.contractState.GetLastOutputStrict(contractCall.ContractId, lastBlockBh)
+							if err != nil && !isDeterministicReadMiss(err) {
+								return err
+							}
+							return nil
+						})
 						if err == nil {
 							lastContractMeta = contractOutput.Metadata
 							lastStateCid = contractOutput.StateMerkle
@@ -3198,19 +3257,24 @@ func (se *StateEngine) UpdateBalances(startBlock, endBlock uint64) {
 	// pass re-attempt them — record IDs are deterministic (record.Id+"#out"),
 	// so the retry is idempotent and cannot double-pay. Completing them on a
 	// failed write would strand the HIVE permanently.
-	if err := se.LedgerState.LedgerDb.StoreLedger(ledgerRecords...); err != nil {
-		log.Error("consensus_unstake: ledger write failed; leaving actions pending for retry",
-			"epoch", epoch, "count", len(ledgerRecords), "err", err)
-	} else {
-		// Fail-stop on the completion write for the same reason the payout
-		// write above is conditional: these actions are now PAID (their
-		// consensus_unstake ledger records landed), and the status flip is the
-		// only thing that stops GetPendingActionsByEpoch re-selecting them.
-		// Losing it re-pays the bond.
-		blockingRetry(fmt.Sprintf("consensus_unstake.ExecuteComplete(epoch %d, %d action(s))", epoch, len(completeIds)), func() error {
-			return se.LedgerState.ActionDb.ExecuteComplete(nil, completeIds...)
-		})
-	}
+	//
+	// CONSENSUS-UNSTAKE-RETRY-REDATE-1 (row 26): the write is retried HERE, at
+	// this endBlock, until it lands (fail-stop). Deferring a failed write to
+	// a later pass re-wrote the same "#out" ids with that later endBlock, so
+	// rows of a partial write that had already landed were re-dated into a
+	// later block and counted a second time by the incremental balance pass
+	// (an unbacked unstake credit). An upsert by id at the SAME height is
+	// idempotent.
+	blockingRetry(fmt.Sprintf("consensus_unstake.StoreLedger(epoch %d, %d record(s))", epoch, len(ledgerRecords)), func() error {
+		return se.LedgerState.LedgerDb.StoreLedger(ledgerRecords...)
+	})
+	// Fail-stop on the completion write for the same reason: these actions
+	// are now PAID (their consensus_unstake ledger records landed), and the
+	// status flip is the only thing that stops GetPendingActionsByEpoch
+	// re-selecting them. Losing it re-pays the bond.
+	blockingRetry(fmt.Sprintf("consensus_unstake.ExecuteComplete(epoch %d, %d action(s))", epoch, len(completeIds)), func() error {
+		return se.LedgerState.ActionDb.ExecuteComplete(nil, completeIds...)
+	})
 	// se.LedgerExecutor.Ls.LedgerDb.StoreLedger(ledgerRecords...)
 	// se.LedgerExecutor.Ls.ActionsDb.ExecuteComplete(nil, completeIds...)
 
@@ -3614,7 +3678,21 @@ func (se *StateEngine) UpdateRcMap(blockHeight uint64) {
 	for k, v := range se.RcMap {
 		rcAccountStart := time.Now()
 		//Get the last rc record
-		rcRecord, _ := se.rcDb.GetRecord(k, blockHeight-1)
+		// RC-GETRECORD-ERR-1: fail-stop on a transient read (a read error
+		// used to read as "no prior record", dropping the frozen RC carried
+		// from earlier blocks from this node's checkpoint for good).
+		var rcRecord rcDb.RcRecord
+		blockingRetry("rcDb.GetRecord("+k+")", func() error {
+			r, err := se.rcDb.GetRecord(k, blockHeight-1)
+			if err != nil && !isDeterministicReadMiss(err) {
+				return err
+			}
+			rcRecord = r
+			if err != nil {
+				rcRecord = rcDb.RcRecord{}
+			}
+			return nil
+		})
 
 		var rcBal int64
 		if rcRecord.BlockHeight == 0 {
@@ -4508,4 +4586,68 @@ func (se *StateEngine) evmVaultGenOfKey(keyId string, bh uint64) (uint32, bool) 
 		}
 	}
 	return 0, false
+}
+
+// isDeterministicReadMiss reports a read result that is the same on every
+// node with the same chain state: the record is absent, or it is there but
+// does not decode. Anything else (timeouts, connection loss, server errors)
+// is a local fault that must be retried, never read as "absent".
+func isDeterministicReadMiss(err error) bool {
+	return errors.Is(err, mongo.ErrNoDocuments) || errors.Is(err, db.ErrDecode)
+}
+
+// electionByHeightOrBlock is GetElectionByHeight for consensus paths: it
+// fail-stops on a transient read error (blockingRetry) and reports ok=false
+// only for a deterministic miss (no election yet below that height, or an
+// undecodable record).
+func (se *StateEngine) electionByHeightOrBlock(height uint64, what string) (elections.ElectionResult, bool) {
+	var res elections.ElectionResult
+	ok := true
+	blockingRetry(fmt.Sprintf("elections.GetElectionByHeight(%d) [%s]", height, what), func() error {
+		r, err := se.electionDb.GetElectionByHeight(height)
+		if err == nil {
+			res, ok = r, true
+			return nil
+		}
+		if isDeterministicReadMiss(err) {
+			ok = false
+			return nil
+		}
+		return err
+	})
+	return res, ok
+}
+
+// electionOrBlock is GetElection for consensus paths: fail-stop on a
+// transient read, nil only for a deterministic miss.
+func (se *StateEngine) electionOrBlock(epoch uint64, what string) *elections.ElectionResult {
+	var res *elections.ElectionResult
+	blockingRetry(fmt.Sprintf("elections.GetElectionStrict(%d) [%s]", epoch, what), func() error {
+		r, err := se.electionDb.GetElectionStrict(epoch)
+		if err == nil {
+			res = r
+			return nil
+		}
+		if isDeterministicReadMiss(err) {
+			res = nil
+			return nil
+		}
+		return err
+	})
+	return res
+}
+
+// setKeyOrBlock writes a TSS key row on a consensus path, fail-stop
+// (TSSKEY-WRITE-1, row 47): a dropped activation or epoch update left this
+// node with a key state its peers do not have (not active -> it does not sign
+// or reshare for it). SetKey is a $set by id, safe to repeat; a key that is
+// not there at all is a deterministic miss and is not retried.
+func (se *StateEngine) setKeyOrBlock(k tss_db.TssKey, what string) {
+	blockingRetry("tssKeys.SetKey("+k.Id+") ["+what+"]", func() error {
+		err := se.tssKeys.SetKey(k)
+		if isDeterministicReadMiss(err) {
+			return nil
+		}
+		return err
+	})
 }

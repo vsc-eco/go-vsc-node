@@ -25,7 +25,16 @@ func (se *StateEngine) GetLatestSettledEpoch() uint64 {
 	if se == nil || se.pendulumSettlementsDb == nil {
 		return 0
 	}
-	epoch, _ := se.pendulumSettlementsDb.GetLatestSettledEpoch()
+	// H9 SETTLE-REFUSE-WEDGE-1: fail-stop. A failed read used to come back
+	// as 0 ("nothing settled"), so one transient Mongo error made the next
+	// settlement fail its prev_epoch check and the election defer on this
+	// node, for good (devnet: wedged 3 epochs behind, no recovery).
+	var epoch uint64
+	blockingRetry("pendulum_settlements.LatestSettledEpoch", func() error {
+		var err error
+		epoch, _, err = se.pendulumSettlementsDb.LatestSettledEpoch()
+		return err
+	})
 	return epoch
 }
 
@@ -54,15 +63,21 @@ func (se *StateEngine) seedPendulumSettlement() {
 		return
 	}
 	seedEpoch := cp.PendulumSeedEpoch
-	if _, found := se.pendulumSettlementsDb.GetLatestSettledEpoch(); found {
+	var found bool
+	blockingRetry("pendulum_settlements.LatestSettledEpoch(seed)", func() error {
+		var err error
+		_, found, err = se.pendulumSettlementsDb.LatestSettledEpoch()
+		return err
+	})
+	if found {
 		return
 	}
-	if err := se.pendulumSettlementsDb.SaveMarker(pendulum_settlements_db.SettlementMarker{
-		Epoch: seedEpoch,
-	}); err != nil {
-		log.Error("pendulum settlement: seed marker persist failed", "seed_epoch", seedEpoch, "err", err)
-		return
-	}
+	// SETTLE-MARKER family: an upsert by epoch, safe to repeat.
+	blockingRetry("pendulum_settlements.SaveMarker(seed)", func() error {
+		return se.pendulumSettlementsDb.SaveMarker(pendulum_settlements_db.SettlementMarker{
+			Epoch: seedEpoch,
+		})
+	})
 	log.Info("pendulum settlement: seeded bootstrap marker", "seed_epoch", seedEpoch)
 }
 
@@ -200,17 +215,21 @@ func (se *StateEngine) applyPendulumSettlement(rec pendulumsettlement.Settlement
 			"epoch", rec.Epoch, "blockHeight", blockHeight, "record_residual", rec.ResidualHBD, "live_residual", remaining)
 	}
 
-	if err := se.pendulumSettlementsDb.SaveMarker(pendulum_settlements_db.SettlementMarker{
+	// SETTLE-MARKER-WRITE-WEDGE-1: fail-stop. The distributions above have
+	// landed; returning here without the marker left the epoch unsettled on
+	// this node and deferred every later election (devnet: 3 epochs behind,
+	// no recovery). SaveMarker is an upsert by epoch, so retrying is safe.
+	marker := pendulum_settlements_db.SettlementMarker{
 		Epoch:               rec.Epoch,
 		BlockHeight:         blockHeight,
 		SnapshotRangeFrom:   rec.SnapshotRangeFrom,
 		SnapshotRangeTo:     rec.SnapshotRangeTo,
 		TotalDistributedHBD: rec.TotalDistributedHBD,
 		ResidualHBD:         rec.ResidualHBD,
-	}); err != nil {
-		log.Warn("pendulum settlement: marker persist failed", "epoch", rec.Epoch, "err", err)
-		return
 	}
+	blockingRetry(fmt.Sprintf("pendulum_settlements.SaveMarker(epoch %d)", rec.Epoch), func() error {
+		return se.pendulumSettlementsDb.SaveMarker(marker)
+	})
 
 	log.Info("pendulum settlement applied",
 		"epoch", rec.Epoch, "prev_epoch", rec.PrevEpoch,

@@ -42,16 +42,27 @@ func (s *settlementsDb) SaveMarker(rec SettlementMarker) error {
 }
 
 func (s *settlementsDb) GetLatestSettledEpoch() (uint64, bool) {
+	epoch, found, err := s.LatestSettledEpoch()
+	if err != nil {
+		return 0, false
+	}
+	return epoch, found
+}
+
+func (s *settlementsDb) LatestSettledEpoch() (uint64, bool, error) {
 	opts := options.FindOne().SetSort(bson.D{{Key: "epoch", Value: -1}})
 	res := s.FindOne(context.Background(), bson.M{}, opts)
 	if err := res.Err(); err != nil {
-		return 0, false
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			return 0, false, nil
+		}
+		return 0, false, err
 	}
 	var rec SettlementMarker
 	if err := res.Decode(&rec); err != nil {
-		return 0, false
+		return 0, false, err
 	}
-	return rec.Epoch, true
+	return rec.Epoch, true, nil
 }
 
 func (s *settlementsDb) GetMarker(epoch uint64) (*SettlementMarker, bool, error) {

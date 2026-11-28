@@ -78,19 +78,28 @@ func (output *ContractOutput) Ingest(se *StateEngine, txSelf TxSelf, slotHeight 
 		for _, tssOp := range tssOps {
 			switch tssOp.Type {
 			case "create":
+				// TSSOP-NOFAILSTOP-1 (row 37, devnet-proven): a transient FindKey
+				// error used to skip the insert, and InsertKey's own error was
+				// dropped, so the key was NEVER written on this node: it never
+				// keygens, reshares or signs for it, and its missing actions
+				// shift every later TSS session id (row 30). Fail-stop on both.
 				tssLog.Verbose("creating TSS key", "keyId", tssOp.KeyId, "algo", tssOp.Args, "epochs", tssOp.Epochs)
-				_, err := se.tssKeys.FindKey(tssOp.KeyId)
-
-				if err == mongo.ErrNoDocuments {
-					se.tssKeys.InsertKey(tssOp.KeyId, tss_db.TssKeyAlgo(tssOp.Args), tssOp.Epochs)
+				if _, found := se.findKeyBlocking(tssOp.KeyId); !found {
+					keyId, algo, epochs := tssOp.KeyId, tss_db.TssKeyAlgo(tssOp.Args), tssOp.Epochs
+					blockingRetry("tssKeys.InsertKey("+keyId+")", func() error {
+						return se.tssKeys.InsertKey(keyId, algo, epochs)
+					})
 				}
 			case "renew":
-				key, err := se.tssKeys.FindKey(tssOp.KeyId)
-				renewable := err == nil && tssOp.Epochs > 0 &&
+				// TSSOP-NOFAILSTOP-1: a read error used to skip the renew (the key
+				// then expired EARLY on this node only). Fail-stop on the key
+				// read, the election read and the write.
+				key, found := se.findKeyBlocking(tssOp.KeyId)
+				renewable := found && tssOp.Epochs > 0 &&
 					(key.Status == tss_db.TssKeyActive || key.Status == tss_db.TssKeyDeprecated)
 				if renewable {
-					electionData, elecErr := se.electionDb.GetElectionByHeight(txSelf.BlockHeight)
-					if elecErr == nil {
+					electionData, elecOk := se.electionByHeightOrBlock(txSelf.BlockHeight, "tss renew")
+					if elecOk {
 						maxExpiry := electionData.Epoch + tss_db.MaxKeyEpochs
 						// base on current epoch so you can't renew infinitely into the future
 						newExpiry := electionData.Epoch + tssOp.Epochs
@@ -112,14 +121,31 @@ func (output *ContractOutput) Ingest(se *StateEngine, txSelf TxSelf, slotHeight 
 							"status",
 							key.Status,
 						)
-						se.tssKeys.SetKey(key)
+						renewed := key
+						blockingRetry("tssKeys.SetKey(renew "+renewed.Id+")", func() error {
+							err := se.tssKeys.SetKey(renewed)
+							if isDeterministicReadMiss(err) {
+								return nil
+							}
+							return err
+						})
 					}
 				}
 			case "sign":
-				se.tssRequests.SetSignedRequest(tss_db.TssRequest{
+				// TSSREQ-WRITE-1 (row 47): fail-stop; the request is an upsert by
+				// (key_id, msg). A lost write meant this node never joined the
+				// signing of a request its peers sign.
+				req := tss_db.TssRequest{
 					KeyId:  tssOp.KeyId,
 					Status: "unsigned",
 					Msg:    tssOp.Args,
+				}
+				blockingRetry("tssRequests.SetSignedRequest("+req.KeyId+")", func() error {
+					err := se.tssRequests.SetSignedRequest(req)
+					if isDeterministicReadMiss(err) {
+						return nil
+					}
+					return err
 				})
 				// if err == mongo.ErrNoDocuments {
 				// 	se.tssKeys.InsertKey(tssOp.KeyId, tss_db.TssKeyAlgo(tssOp.Args))
@@ -144,7 +170,11 @@ func (output *ContractOutput) Ingest(se *StateEngine, txSelf TxSelf, slotHeight 
 		}
 	}()
 	//Set output history
-	se.contractState.IngestOutput(contracts.IngestOutputArgs{
+	// CONTRACT-OUTPUT-WRITE-NOFAILSTOP-1 (row 36): fail-stop. A lost write left
+	// the PREVIOUS output as this node's GetLastOutput, so it executed the
+	// contract from stale state (CID mismatch, could not co-sign) until the
+	// contract's next output. An upsert by output id, safe to repeat.
+	ingestArgs := contracts.IngestOutputArgs{
 		Id:         output.Id,
 		ContractId: output.ContractId,
 
@@ -157,7 +187,11 @@ func (output *ContractOutput) Ingest(se *StateEngine, txSelf TxSelf, slotHeight 
 		AnchoredHeight: slotHeight,
 		AnchoredId:     txSelf.TxId,
 		AnchoredIndex:  int64(txSelf.Index),
+	}
+	blockingRetry("contractState.IngestOutput("+ingestArgs.Id+")", func() error {
+		return se.contractState.IngestOutput(ingestArgs)
 	})
+
 }
 
 type TxCreateContract struct {
@@ -679,13 +713,19 @@ func (tx *TxElectionResult) ExecuteTx(se *StateEngine) {
 			elecResult.NetId = tx.NetId
 			elecResult.Data = tx.Data
 
-			//Store
-			se.electionDb.StoreElection(elecResult)
+			//Store. ELECTION-STORE-NOFAILSTOP-1: fail-stop (upsert by epoch,
+			// safe to repeat); the result used to be dropped entirely.
+			blockingRetry("elections.StoreElection(genesis)", func() error {
+				return se.electionDb.StoreElection(elecResult)
+			})
 			se.onElectionStored(elecResult)
 		}
 	} else {
 		//Validate normally
-		prevElection := se.electionDb.GetElection(tx.Epoch - 1)
+		// ELECTION-STORE family: a transient read of the previous election
+		// used to read as "no previous election" and the node ignored this
+		// election for good (same wedge as a lost store). Fail-stop on it.
+		prevElection := se.electionOrBlock(tx.Epoch-1, "election_result prev")
 		if prevElection == nil {
 			log.Debug("election ignored: no previous election", "epoch", tx.Epoch)
 			return
@@ -916,9 +956,13 @@ func (tx *TxElectionResult) ExecuteTx(se *StateEngine) {
 				}
 			}
 
-			if err := se.electionDb.StoreElection(elecResult); err != nil {
-				log.Error("failed to store election", "epoch", tx.Epoch, "err", err)
-			}
+			// ELECTION-STORE-NOFAILSTOP-1 (HIGH, devnet-proven: one failed write
+			// left the node on the old committee for 5 epochs, no recovery):
+			// fail-stop. StoreElection is an upsert by epoch, safe to repeat,
+			// and onElectionStored below must only run once it has landed.
+			blockingRetry(fmt.Sprintf("elections.StoreElection(epoch %d)", tx.Epoch), func() error {
+				return se.electionDb.StoreElection(elecResult)
+			})
 			// The election may have become active (or changed) at this height —
 			// drop the key-lifecycle deprecation gate, the schedule memo and the
 			// height election cache, and refresh the latest-election mirror the

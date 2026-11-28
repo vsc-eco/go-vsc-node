@@ -25,7 +25,7 @@ func (m *mockContractState) Start() *promise.Promise[any] {
 	return promise.New(func(r func(any), _ func(error)) { r(nil) })
 }
 func (m *mockContractState) Stop() error                             { return nil }
-func (m *mockContractState) IngestOutput(contracts.IngestOutputArgs) {}
+func (m *mockContractState) IngestOutput(contracts.IngestOutputArgs) error { return nil }
 func (m *mockContractState) GetLastOutput(string, uint64) (contracts.ContractOutput, error) {
 	return m.output, m.err
 }

@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 	"vsc-node/lib/datalayer"
+	"vsc-node/lib/failstop"
 	"vsc-node/modules/db/vsc/contracts"
 	tss_db "vsc-node/modules/db/vsc/tss"
 
@@ -80,7 +81,21 @@ func (cs *CallSession) GetContractSession(contractId string) *ContractSession {
 		if tmpOut := cs.takePending(contractId); tmpOut != nil {
 			cs.FromOutput(contractId, *tmpOut)
 		} else {
-			lastOutput, err := cs.stateDb.GetLastOutput(contractId, cs.lastBh)
+			// STATE-READERR-1 (row 33, devnet-proven): the strict read under a
+			// fail-stop retry. GetLastOutput returns an empty output on ANY
+			// Mongo error, so a transient fault made this node run the contract
+			// on EMPTY state while its peers ran it on the real one (diverged
+			// output, refused co-signatures). Absent (ErrNoDocuments) or
+			// undecodable (identical on every node) still means empty, as before.
+			var lastOutput contracts.ContractOutput
+			var err error
+			failstop.Retry("contractState.GetLastOutputStrict("+contractId+")", func() error {
+				lastOutput, err = cs.stateDb.GetLastOutputStrict(contractId, cs.lastBh)
+				if err != nil && !failstop.IsDeterministicMiss(err) {
+					return err
+				}
+				return nil
+			})
 
 			var cid string
 			metadata := contracts.ContractMetadata{}

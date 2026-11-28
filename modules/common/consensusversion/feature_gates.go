@@ -1160,3 +1160,16 @@ func FailedTxDepositRefundActive(active Version) bool {
 func PullRequiresCallerActiveAuthActive(active Version) bool {
 	return Version0_17_0Active(active)
 }
+
+// TssHaltStrictActive (0.17.0, C-13 TSS-HALT-MISFIRE) reports whether a
+// vsc.tss_halt op must state `active` explicitly and name a known keyId.
+// Below the line an op that OMITTED `active` decoded as false and silently
+// UNHALTED, and keyId was matched exactly and case-sensitively, so "EVM" fell
+// through to the BTC branch: the emergency halt misfired in the emergency it
+// exists for. From the line such an op is refused (no flag changes) and keyId
+// is matched case-insensitively against "", "btc", "evm", "btc_solvency". It
+// changes what an op does, so it is consensus. Resolve `active` at the op's
+// block height.
+func TssHaltStrictActive(active Version) bool {
+	return Version0_17_0Active(active)
+}

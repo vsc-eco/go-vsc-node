@@ -291,10 +291,13 @@ func (se *StateEngine) upsertVersionProposal(p consensus_state.VersionProposal) 
 	if !replaced {
 		props = append(props, p)
 	}
-	if err := se.consensusState.SetVersionProposals(context.Background(), props); err != nil {
-		log.Warn("SetVersionProposals failed", "err", err)
-		return
-	}
+	// CONSENSUS-STATE-WRITE-NOFAILSTOP-1 (row 39): fail-stop. A failed write
+	// left this proposal out of the cache and the NEXT upsert rewrote the set
+	// without it, losing it on this node until its proposer re-proposed (its
+	// election CID then differed every epoch). A whole-set write, safe to repeat.
+	blockingRetry("consensusState.SetVersionProposals(upsert)", func() error {
+		return se.consensusState.SetVersionProposals(context.Background(), props)
+	})
 	se.refreshChainConsensusCache()
 }
 
@@ -684,10 +687,10 @@ func (se *StateEngine) PruneVersionProposalsAfterElection(elec elections.Electio
 	if !changed {
 		return
 	}
-	if err := se.consensusState.SetVersionProposals(context.Background(), kept); err != nil {
-		log.Warn("prune version proposals failed", "err", err)
-		return
-	}
+	// Row 39: fail-stop (see upsertVersionProposal).
+	blockingRetry("consensusState.SetVersionProposals(prune)", func() error {
+		return se.consensusState.SetVersionProposals(context.Background(), kept)
+	})
 	se.refreshChainConsensusCache()
 }
 
