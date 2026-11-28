@@ -422,6 +422,31 @@ func (se *StateEngine) displayActiveConsensusVersion(blockHeight uint64) consens
 	return elections.ResultVersion(elec)
 }
 
+// ActiveConsensusVersionOnce is ActiveConsensusVersion with ONE database
+// attempt, for a read-only API path that must answer exactly what the chain
+// would (a dry run picks its contract-call gates from it): the same version on
+// success, the zero version on a deterministic absence, and the transient error
+// itself instead of blocking, so the caller reports "database unavailable".
+// Never use it on a path that affects state.
+func (se *StateEngine) ActiveConsensusVersionOnce(blockHeight uint64) (consensusversion.Version, error) {
+	e, err := se.electionDb.GetElectionByHeight(blockHeight)
+	if err != nil {
+		if isTransientReadErr(err) {
+			return consensusversion.Version{}, err
+		}
+		return consensusversion.Version{}, nil
+	}
+	return elections.ResultVersion(e), nil
+}
+
+// DisplayActiveConsensusVersion is displayActiveConsensusVersion for API
+// packages (gql): it never blocks and fails open to the zero version. A display
+// path that needs a consensus rule's switch (a wallet showing what the engine
+// enforces) resolves the version here, never through ActiveConsensusVersion.
+func (se *StateEngine) DisplayActiveConsensusVersion(blockHeight uint64) consensusversion.Version {
+	return se.displayActiveConsensusVersion(blockHeight)
+}
+
 // VaultRotationV2InForce is the SINGLE definition of "is the BTC
 // vault-rotation-v2 batch active at this height", shared by every gate site so
 // they can never drift apart. Two nodes disagreeing here compute different

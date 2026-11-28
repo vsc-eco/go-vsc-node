@@ -300,7 +300,13 @@ func (r *queryResolver) simulateContractCallsOn(ctx context.Context, input Simul
 			// swap fails aborted in the dry run, where the real call catches the
 			// failure and credits the deposit (SIM-TRY-1). Read-only (reverted
 			// like the rest), never the state root.
-			activeVersion = r.StateEngine.ActiveConsensusVersion(blockHeight)
+			// One attempt, like every other read of a dry run: the blocking
+			// read held the preview for as long as Mongo was down.
+			v, verr := r.StateEngine.ActiveConsensusVersionOnce(blockHeight)
+			if verr != nil {
+				return nil, fmt.Errorf("node database unavailable, retry the preview: %w", verr)
+			}
+			activeVersion = v
 			ctxOpts = append(ctxOpts, stateEngine.ContractCallGates(r.StateEngine.SystemConfig(), blockHeight, activeVersion)...)
 		}
 		ctxValue := contract_execution_context.New(
