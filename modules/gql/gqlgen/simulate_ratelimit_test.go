@@ -52,7 +52,7 @@ func TestSimulateLimiterMapBounded(t *testing.T) {
 	for i := 0; i < simulateMaxClients+500; i++ {
 		cl.Allow(clientkey.With(context.Background(), time.Duration(i).String()))
 	}
-	if n := len(cl.clients); n > simulateMaxClients {
+	if n := cl.Clients(); n > simulateMaxClients {
 		t.Fatalf("client map grew to %d (> %d)", n, simulateMaxClients)
 	}
 }

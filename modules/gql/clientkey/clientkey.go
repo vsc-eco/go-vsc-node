@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
+	"time"
 )
 
 type ctxKey struct{}
@@ -67,4 +69,96 @@ func Of(r *http.Request) string {
 		}
 	}
 	return peer
+}
+
+// RateLimiter is a per-client token bucket plus a global one (H25 / H31). Each
+// client key (Of) gets perClient tokens per interval; all clients together get
+// global. A client's own refusal never spends a global token, so one client at
+// its limit cannot drain the backstop for everyone else. The client map is
+// bounded at maxClients (the stalest bucket is evicted).
+type RateLimiter struct {
+	mu         sync.Mutex
+	perClient  int
+	interval   time.Duration
+	maxClients int
+	clients    map[string]*tokenBucket
+	global     *tokenBucket
+}
+
+// NewRateLimiter returns a limiter of perClient and global tokens per interval.
+func NewRateLimiter(perClient, global int, interval time.Duration, maxClients int) *RateLimiter {
+	return &RateLimiter{
+		perClient:  perClient,
+		interval:   interval,
+		maxClients: maxClients,
+		clients:    make(map[string]*tokenBucket),
+		global:     newTokenBucket(global, interval),
+	}
+}
+
+// Allow spends one token of key's bucket and one of the global bucket.
+func (cl *RateLimiter) Allow(key string) bool {
+	cl.mu.Lock()
+	b, ok := cl.clients[key]
+	if !ok {
+		if len(cl.clients) >= cl.maxClients {
+			var stalest string
+			var t time.Time
+			first := true
+			for k, v := range cl.clients {
+				v.mu.Lock()
+				l := v.last
+				v.mu.Unlock()
+				if first || l.Before(t) {
+					stalest, t, first = k, l, false
+				}
+			}
+			delete(cl.clients, stalest)
+		}
+		b = newTokenBucket(cl.perClient, cl.interval)
+		cl.clients[key] = b
+	}
+	cl.mu.Unlock()
+	if !b.allow() {
+		return false
+	}
+	return cl.global.allow()
+}
+
+// Clients reports how many client buckets are held (tests).
+func (cl *RateLimiter) Clients() int {
+	cl.mu.Lock()
+	defer cl.mu.Unlock()
+	return len(cl.clients)
+}
+
+type tokenBucket struct {
+	mu       sync.Mutex
+	tokens   int
+	max      int
+	interval time.Duration
+	last     time.Time
+}
+
+func newTokenBucket(max int, interval time.Duration) *tokenBucket {
+	return &tokenBucket{tokens: max, max: max, interval: interval, last: time.Now()}
+}
+
+func (tb *tokenBucket) allow() bool {
+	tb.mu.Lock()
+	defer tb.mu.Unlock()
+	now := time.Now()
+	refill := int(now.Sub(tb.last) / (tb.interval / time.Duration(tb.max)))
+	if refill > 0 {
+		tb.tokens += refill
+		if tb.tokens > tb.max {
+			tb.tokens = tb.max
+		}
+		tb.last = now
+	}
+	if tb.tokens > 0 {
+		tb.tokens--
+		return true
+	}
+	return false
 }

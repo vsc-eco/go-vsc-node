@@ -2,7 +2,6 @@ package gqlgen
 
 import (
 	"context"
-	"sync"
 	"time"
 
 	"vsc-node/modules/gql/clientkey"
@@ -26,91 +25,14 @@ const simulateMaxClients = 4096
 
 var simulateRateLimiter = newClientLimiter(simulateRateLimit, simulateGlobalRateLimit, time.Minute)
 
-type tokenBucket struct {
-	mu       sync.Mutex
-	tokens   int
-	max      int
-	interval time.Duration
-	last     time.Time
-}
-
-func newTokenBucket(max int, interval time.Duration) *tokenBucket {
-	return &tokenBucket{
-		tokens:   max,
-		max:      max,
-		interval: interval,
-		last:     time.Now(),
-	}
-}
-
-func (tb *tokenBucket) Allow() bool {
-	tb.mu.Lock()
-	defer tb.mu.Unlock()
-
-	now := time.Now()
-	elapsed := now.Sub(tb.last)
-	refill := int(elapsed / (tb.interval / time.Duration(tb.max)))
-	if refill > 0 {
-		tb.tokens += refill
-		if tb.tokens > tb.max {
-			tb.tokens = tb.max
-		}
-		tb.last = now
-	}
-
-	if tb.tokens > 0 {
-		tb.tokens--
-		return true
-	}
-	return false
-}
-
-// clientLimiter is a per-client tokenBucket plus a global one.
-type clientLimiter struct {
-	mu        sync.Mutex
-	perClient int
-	interval  time.Duration
-	clients   map[string]*tokenBucket
-	global    *tokenBucket
-}
+// clientLimiter adapts clientkey.RateLimiter to the request context.
+type clientLimiter struct{ *clientkey.RateLimiter }
 
 func newClientLimiter(perClient, global int, interval time.Duration) *clientLimiter {
-	return &clientLimiter{
-		perClient: perClient,
-		interval:  interval,
-		clients:   make(map[string]*tokenBucket),
-		global:    newTokenBucket(global, interval),
-	}
+	return &clientLimiter{clientkey.NewRateLimiter(perClient, global, interval, simulateMaxClients)}
 }
 
-// Allow spends one token of the client's bucket and one of the global bucket.
-// A refusal by the client's own bucket never spends a global token, so one
-// client at its limit cannot drain the backstop for everyone else.
+// Allow spends a token for the request's client.
 func (cl *clientLimiter) Allow(ctx context.Context) bool {
-	key := clientkey.From(ctx)
-	cl.mu.Lock()
-	b, ok := cl.clients[key]
-	if !ok {
-		if len(cl.clients) >= simulateMaxClients {
-			var stalest string
-			var t time.Time
-			first := true
-			for k, v := range cl.clients {
-				v.mu.Lock()
-				l := v.last
-				v.mu.Unlock()
-				if first || l.Before(t) {
-					stalest, t, first = k, l, false
-				}
-			}
-			delete(cl.clients, stalest)
-		}
-		b = newTokenBucket(cl.perClient, cl.interval)
-		cl.clients[key] = b
-	}
-	cl.mu.Unlock()
-	if !b.Allow() {
-		return false
-	}
-	return cl.global.Allow()
+	return cl.RateLimiter.Allow(clientkey.From(ctx))
 }
