@@ -2749,7 +2749,11 @@ func (se *StateEngine) ExecuteBatch() {
 		// every node from the content-addressed resolve error.
 		if tx.Invalid {
 			if tx.Payer != "" {
-				se.RcMap[tx.Payer] += 50
+				// An invalid tx has no block height of its own (it never
+				// resolved into ops), so the 0.18.0 gate resolves at the
+				// closing slot's height — the same height UpdateRcMap folds
+				// this charge in at, and one every node agrees on.
+				se.ChargeRc(se.RcSystem.NewSession(ledgerSession), tx.Payer, se.slotStatus.SlotHeight, 50)
 			}
 			se.TxOutput[tx.TxId] = TxOutput{Ok: false}
 			se.TxOutIds = append(se.TxOutIds, tx.TxId)
@@ -2816,6 +2820,35 @@ func (se *StateEngine) ExecuteBatch() {
 				payer = vscTx.TxSelf().RequiredAuths[0]
 			}
 
+			// 0.18.0 (RC-UNGATED-OPS-1): an operation that is not a contract
+			// call charges a fixed RC when it is done and nothing asked first
+			// whether the payer had it. A call is gated (its 100 RC minimum, in
+			// TxVscCallContract.ExecuteTx, which also needs the figure for its
+			// gas budget); a transfer, withdraw, stake or unstake was not, so
+			// an account with no RC left kept making them — the charge landed
+			// on a frozen total the clamp had already pinned at the account's
+			// ceiling, where it changed nothing. RC is the only thing rationing
+			// these operations.
+			//
+			// Refused before it runs and charged nothing for the refusal: a
+			// charge for a refusal is RC-TREADMILL-1. Deposits never reach here
+			// (skipped above): a deposit is money arriving, and it is what
+			// gives an account RC to spend.
+			if vscTx.Type() != "call" &&
+				consensusversion.OpsGatedOnRcActive(se.ActiveConsensusVersion(vscTx.TxSelf().BlockHeight)) {
+				want := OpRcCost(vscTx.Type())
+				if !se.RcAffordable(rcSession, payer, vscTx.TxSelf().BlockHeight, want) {
+					left := se.RcRemainingInSlot(rcSession, payer, vscTx.TxSelf().BlockHeight)
+					log.Debug("TRANSACTION REVERTING - payer cannot pay the op's RC",
+						"payer", payer, "type", vscTx.Type(), "want", want, "left", left)
+					ok = false
+					ledgerSession.Revert()
+					se.recordTxFailure(tx.TxId, opFailure(idx, len(tx.Ops), vscTx.Type(),
+						fmt.Sprintf("not enough RCs available: %s costs %d RC, %d available", vscTx.Type(), want, left)))
+					break
+				}
+			}
+
 			var contractId string
 			lastContractMeta := contracts.ContractMetadata{}
 			lastStateCid := ""
@@ -2853,8 +2886,9 @@ func (se *StateEngine) ExecuteBatch() {
 				result.RcUsed,
 			)
 
-			rcUsed := se.RcMap[payer] // don't crash if payer is not in RC map
-			se.RcMap[payer] = rcUsed + result.RcUsed
+			// ChargeRc tolerates a payer that is not in the RC map yet, and
+			// from 0.18.0 charges only RC the payer has (RC-TREADMILL-1).
+			se.ChargeRc(rcSession, payer, vscTx.TxSelf().BlockHeight, result.RcUsed)
 
 			if vscTx.Type() == "call" {
 				txId := MakeTxId(tx.TxId, idx)
@@ -3544,30 +3578,51 @@ func (se *StateEngine) UpdateRcMap(blockHeight uint64) {
 	stopUpdateRcMap := se.profiler.Start(PhaseUpdateRcMap)
 	defer stopUpdateRcMap()
 	records := make([]rcDb.RcRecord, 0, len(se.RcMap))
+	// 0.18.0 (RC-TREADMILL-1): a slot that charged an account nothing does not
+	// touch its RC record. Re-stamping the record here re-anchors the return
+	// schedule for the account's whole frozen total, and for a total small
+	// enough that CalculateFrozenBal's (total * elapsed / RC_RETURN_PERIOD)
+	// truncates to zero, that throws away every RC it would have regained.
+	// From 0.18.0 ChargeRc no longer records an uncharged payer, so this is
+	// also the belt on any other path that leaves a zero in the map.
+	active := se.ActiveConsensusVersion(blockHeight)
+	skipUncharged := consensusversion.UnaffordableRcNotChargedActive(active)
+	// RC-CEILING-OVERHANG-1 (0.18.0): the return is applied to the stored
+	// amount capped at the account's ceiling, the same view every reader of its
+	// RC now takes (rcSystem.EffectiveFrozenBal). Without it the write would
+	// carry forward a total the reads have already stopped charging it for.
+	capFrozen := consensusversion.FrozenRcCappedAtCeilingActive(active)
 	for k, v := range se.RcMap {
+		if skipUncharged && v == 0 {
+			continue
+		}
 		rcAccountStart := time.Now()
 		//Get the last rc record
 		rcRecord, _ := se.rcDb.GetRecord(k, blockHeight-1)
+
+		// The account's ceiling: its balance (+ free amount for Hive accounts).
+		// Read before the frozen total is carried forward, because from 0.18.0
+		// it is also what that total is capped at.
+		// VR2-17: read the network-resolved allowance, NOT the params global.
+		// This site is a per-slot consensus path (it clamps the persisted RC
+		// checkpoint), so a stale value here would silently disagree with the
+		// budget CanConsume computed in the same block.
+		balAmt := se.LedgerSystem.GetBalance(k, blockHeight, "hbd")
+		if strings.HasPrefix(k, "hive:") {
+			balAmt = balAmt + se.RcSystem.HiveFreeAmount
+		}
 
 		var rcBal int64
 		if rcRecord.BlockHeight == 0 {
 			rcBal = v
 		} else {
-			frozeAmt := rcSystem.CalculateFrozenBal(rcRecord.BlockHeight, blockHeight, rcRecord.Amount)
+			frozeAmt := rcSystem.EffectiveFrozenBal(rcRecord.BlockHeight, rcRecord.Amount, balAmt, blockHeight, capFrozen)
 
 			rcBal = frozeAmt + v
 		}
 
 		// Cap rcBal to the user's actual balance (+ free amount for Hive accounts)
 		// to prevent frozen RC from accumulating beyond what the user owns.
-		balAmt := se.LedgerSystem.GetBalance(k, blockHeight, "hbd")
-		if strings.HasPrefix(k, "hive:") {
-			// VR2-17: read the network-resolved allowance, NOT the params global.
-			// This site is a per-slot consensus path (it clamps the persisted RC
-			// checkpoint), so a stale value here would silently disagree with the
-			// budget CanConsume computed in the same block.
-			balAmt = balAmt + se.RcSystem.HiveFreeAmount
-		}
 		if rcBal > balAmt {
 			rcBal = balAmt
 		}
@@ -3917,6 +3972,16 @@ func New(sconf systemconfig.SystemConfig, da *DataLayer.DataLayer,
 	if identityConfig != nil {
 		se.selfHiveUsername = identityConfig.Get().HiveUsername
 	}
+
+	// RC-CEILING-OVERHANG-1 (0.18.0): the RC system decides whether an
+	// account's frozen total is capped at its ceiling before the return is
+	// applied to it, and that is a consensus rule, so it reads the version the
+	// same way every other rule does — through the engine's fail-stop election
+	// read. Wired here rather than passed to rcSystem.New because the resolver
+	// is a method on the engine being built. The transaction pool and the block
+	// producer are handed this same RcSystem (cmd/vsc-node/main.go), so they
+	// price an account exactly as the engine does.
+	se.RcSystem.ConsensusAt = se.ActiveConsensusVersion
 
 	se.pendulumGeometry = pendulumoracle.NewGeometryComputer(
 		&pendulumPoolReserveReader{
