@@ -89,6 +89,8 @@ type BlockProducer struct {
 	memberPeersAt atomic.Uint64
 	// memberPeersMark is StateEngine.ElectionsStoredMark at that rebuild.
 	memberPeersMark atomic.Uint64
+	// producing: a produceAfterProcessed run is in flight.
+	producing atomic.Bool
 
 	// startupHead is the chain head observed at the first BlockTick of this
 	// process (0 until set). It is the crash/replay floor for block production:
@@ -159,7 +161,7 @@ func (bp *BlockProducer) BlockTick(bh uint64, headHeight *uint64) {
 
 	if witnessSlot != nil {
 		if witnessSlot.Account == bp.config.Get().HiveUsername && bh%CONSENSUS_SPECS.SlotLength == 0 {
-			bp.ProduceBlock(witnessSlot.SlotHeight)
+			bp.produceAfterProcessed(witnessSlot.SlotHeight)
 		}
 	}
 }
@@ -544,6 +546,12 @@ func (bp *BlockProducer) ProduceBlock(bh uint64) {
 	// signature collection window. BlockTick only fires after the Hive block is
 	// processed by the state engine, so state is already current; the wait
 	// served no purpose. Removed so GenerateBlock runs immediately.
+	// CORRECTION (SLOT-OUTPUT-SKEW-1, 11-28): ticks fire BEFORE
+	// StateEngine.ProcessBlock (hive/block-consumer/consumer.go), so state was
+	// NOT current: a Magi op in the slot-height L1 block was executed on every
+	// co-signer (they wait for processed >= slot) but not yet here, and every
+	// co-signer refused the block. BlockTick now hands production to
+	// produceAfterProcessed, which waits for the slot height to be processed.
 
 	genBlock, transactions, comps, err := bp.GenerateBlock(bh, generateBlockParams{
 		PopulateTxs: true,
@@ -1148,6 +1156,13 @@ func (bp *BlockProducer) MakeOplog(bh uint64, session *datalayer.Session) *vscBl
 // in-memory accumulators.
 const composeStateWaitTimeout = 2 * time.Second
 
+// producerStateWaitTimeout bounds how long the producer waits for its own
+// state engine to process the slot height (produceAfterProcessed). Longer than
+// the co-signers' composeStateWaitTimeout because the producer starts waiting
+// at the tick, before the slot-boundary ExecuteBatch runs; well inside the
+// 30 s slot.
+const producerStateWaitTimeout = 10 * time.Second
+
 func (bp *BlockProducer) MakeOutputs(session *datalayer.Session) []vscBlocks.VscBlockTx {
 
 	vlog.Verbose(
@@ -1446,4 +1461,38 @@ func (bp *BlockProducer) refreshMemberPeers(bh uint64) {
 	}
 	bp.memberPeers.Store(m)
 	bp.memberPeersAt.Store(bh)
+}
+
+// produceAfterProcessed runs ProduceBlock(slot) once the state engine has
+// processed the slot-height L1 block, off the sync tick goroutine (the tick
+// runs before StateEngine.ProcessBlock for the same block, so waiting inside
+// it would deadlock). Co-signers re-derive the block under exactly this
+// condition (HandleBlockMsg -> WaitForProcessedHeight), so producer and
+// co-signers now compose from the same state. Until the slot's block lands the
+// state engine runs no per-block ExecuteBatch and the oplog is height-scoped,
+// so state processed past the slot does not leak into it. At most one
+// production runs at a time; the goroutine is counted in the consumer's
+// in-flight work (devnet pacemaker).
+func (bp *BlockProducer) produceAfterProcessed(slot uint64) {
+	if !bp.producing.CompareAndSwap(false, true) {
+		vlog.Warn("block production for the previous slot still running; skipping this one", "slot", slot)
+		return
+	}
+	run := func() {
+		defer bp.producing.Store(false)
+		ctx, cancel := context.WithTimeout(context.Background(), producerStateWaitTimeout)
+		err := bp.StateEngine.WaitForProcessedHeight(ctx, slot)
+		cancel()
+		if err != nil {
+			vlog.Error("not producing: the state engine did not process the slot height in time",
+				"slot", slot, "lastProcessed", bp.StateEngine.LastProcessedHeight(), "err", err)
+			return
+		}
+		bp.ProduceBlock(slot)
+	}
+	if bp.hiveConsumer != nil {
+		bp.hiveConsumer.Go(run)
+	} else {
+		go run()
+	}
 }

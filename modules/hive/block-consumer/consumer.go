@@ -77,6 +77,18 @@ func (v *HiveConsumer) ProcessedHeight() uint64 {
 	return v.processed.Load()
 }
 
+// Go runs fn on its own goroutine, counted in AsyncTicksInFlight like an
+// async tick, so the devnet block pacemaker waits for it. Used by work a sync
+// tick must hand off because it needs the state engine to have processed the
+// tick's own block first (block production, SLOT-OUTPUT-SKEW-1).
+func (v *HiveConsumer) Go(fn func()) {
+	v.asyncTicks.Add(1)
+	go func() {
+		defer v.asyncTicks.Add(-1)
+		fn()
+	}()
+}
+
 // AsyncTicksInFlight counts async block ticks (TSS, elections, oracle) that have
 // been dispatched and not yet returned.
 func (v *HiveConsumer) AsyncTicksInFlight() int64 {
