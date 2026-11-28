@@ -1203,3 +1203,12 @@ func ActionReportReplayGuardActive(active Version) bool {
 func ApplyCanonicalDedupActive(active Version) bool {
 	return Version0_17_0Active(active)
 }
+
+// NestedCallOverheadActive (0.17.0, EPHEM-SNAPSHOT-AMPLIFY-1 / H36) reports
+// whether every contracts.call is charged params.NESTED_CALL_OVERHEAD_GAS on
+// top of the callee's own gas. It changes what calls cost (and so which calls
+// fit their rc_limit), so it is consensus. Resolve `active` at the
+// transaction's block height.
+func NestedCallOverheadActive(active Version) bool {
+	return Version0_17_0Active(active)
+}

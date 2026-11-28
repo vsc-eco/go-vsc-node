@@ -64,6 +64,9 @@ type contractExecutionContext struct {
 	// per tx like ioWriteRcCost and carried into nested calls; off, a context
 	// stores values and keys of any size, as before.
 	stateSizeBound bool
+	// nestedCallOverhead: 0.17.0, gas added to every contracts.call
+	// (params.NESTED_CALL_OVERHEAD_GAS; 0 before the line).
+	nestedCallOverhead uint
 	// pullRequiresCallerActive: 0.17.0 NEW-GW-3, a pull from a user account
 	// needs that account in RequiredAuths (WithPullRequiresCallerActive).
 	pullRequiresCallerActive bool
@@ -315,6 +318,23 @@ func WithIoWriteRcCost(cost int) Option {
 // (consensusversion.PullRequiresCallerActiveAuthActive, NEW-GW-3).
 func WithPullRequiresCallerActive(active bool) Option {
 	return func(ctx *contractExecutionContext) { ctx.pullRequiresCallerActive = active }
+}
+
+// WithNestedCallOverhead charges params.NESTED_CALL_OVERHEAD_GAS per
+// contracts.call from 0.17.0 (consensusversion.NestedCallOverheadActive).
+func WithNestedCallOverhead(active bool) Option {
+	return func(ctx *contractExecutionContext) {
+		ctx.nestedCallOverhead = 0
+		if active {
+			ctx.nestedCallOverhead = params.NESTED_CALL_OVERHEAD_GAS
+		}
+	}
+}
+
+// NestedCallOverheadGas is the overhead this execution charges per
+// contracts.call (0 before 0.17.0).
+func (ctx *contractExecutionContext) NestedCallOverheadGas() uint {
+	return ctx.nestedCallOverhead
 }
 
 // PullRequiresCallerActive reports whether this execution applies 0.17.0's
@@ -882,7 +902,8 @@ func (ctx *contractExecutionContext) ContractCall(
 				WithTssKeyAllowlistNested(ctx.tssKeyAllowlistNested),
 				// NEW-GW-3: the nested context's caller is "contract:...", which
 				// the rule exempts, but carry the flag so depth never changes it.
-				WithPullRequiresCallerActive(ctx.pullRequiresCallerActive))
+				WithPullRequiresCallerActive(ctx.pullRequiresCallerActive),
+				WithNestedCallOverhead(ctx.nestedCallOverhead > 0))
 
 			callPayload := payload
 			json.Unmarshal([]byte(payloadJson), &callPayload)
@@ -916,19 +937,20 @@ func (ctx *contractExecutionContext) ContractCall(
 					if ctx.ledger != nil {
 						ctx.ledger.RestoreSavepoint(ledgerSp)
 					}
-					return result.Ok(tryOutcome(false, res.ErrorCode, *res.Error, "", res.Gas))
+					return result.Ok(tryOutcome(false, res.ErrorCode, *res.Error, "", res.Gas+ctx.nestedCallOverhead))
 				}
 				return result.Err[wasm_types.WasmResultStruct](
 					errors.Join(
 						fmt.Errorf("%s", res.ErrorCode),
 						fmt.Errorf("%s", *res.Error),
-						fmt.Errorf("%d", res.Gas),
+						fmt.Errorf("%d", res.Gas+ctx.nestedCallOverhead),
 					),
 				)
 			}
 			if tryMode {
-				return result.Ok(tryOutcome(true, "", "", res.Result, res.Gas))
+				return result.Ok(tryOutcome(true, "", "", res.Result, res.Gas+ctx.nestedCallOverhead))
 			}
+			res.Gas += ctx.nestedCallOverhead
 			return result.Ok(res)
 		},
 	))

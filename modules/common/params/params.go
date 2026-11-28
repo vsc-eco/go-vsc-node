@@ -390,6 +390,18 @@ var TESTNET_PENDULUM_3POOL_HEIGHT uint64 = 8_192_650
 
 var CONTRACT_CALL_MAX_RECURSION_DEPTH = 20
 
+// NESTED_CALL_OVERHEAD_GAS is the gas a contracts.call (nested or try/catch)
+// costs on top of what the callee itself uses, from consensus 0.17.0
+// (consensusversion.NestedCallOverheadActive; EPHEM-SNAPSHOT-AMPLIFY-1 / H36,
+// the multiplier of COMPUTE-SLOT-OVERRUN-1). Each nested call builds a fresh
+// WasmEdge VM, registers the host modules and (try) snapshots state and
+// ledger, measured at ~3.3 ms per call (T110 bench 2026-11-24, 100 try calls =
+// 328 ms) while it was charged only the callee's few thousand gas cycles —
+// about 50x under the price of plain compute (1.46 ms per RC = 100,000 gas).
+// 250,000 gas = 2.5 RC ~ 3.6 ms at that price. A router -> pool -> mapping
+// swap pays it twice (+5 RC).
+const NESTED_CALL_OVERHEAD_GAS uint = 250_000
+
 // ───── Contract update timelock ─────
 //
 // A vsc.update_contract is queued and only takes effect after this many Hive L1

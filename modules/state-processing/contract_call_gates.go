@@ -43,7 +43,10 @@ import (
 //     caller's TSS key allowlist (TssKeyAllowlistNestedActive);
 //   - 0.17.0 NEW-GW-3: a pull from a user account needs that account's own
 //     active signature (PullRequiresCallerActiveAuthActive), so the dry run
-//     refuses the posting-only pull the chain refuses.
+//     refuses the posting-only pull the chain refuses;
+//   - 0.17.0: every contracts.call costs params.NESTED_CALL_OVERHEAD_GAS on top
+//     of the callee's gas (NestedCallOverheadActive), so a dry run sizes the
+//     rc_limit the chain will charge.
 //
 // A nil sconf (a state engine without a system config) leaves the two
 // config-dependent gates off and the allowlist nil, as before.
@@ -69,6 +72,7 @@ func ContractCallGatesFor(haveConf bool, cp params.ConsensusParams, tssKeyAllowl
 		contract_execution_context.WithStateSizeBound(consensusversion.SlotObjectSizeBoundActive(activeVersion)),
 		contract_execution_context.WithTssKeyAllowlistNested(consensusversion.TssKeyAllowlistNestedActive(activeVersion)),
 		contract_execution_context.WithPullRequiresCallerActive(consensusversion.PullRequiresCallerActiveAuthActive(activeVersion)),
+		contract_execution_context.WithNestedCallOverhead(consensusversion.NestedCallOverheadActive(activeVersion)),
 	}
 }
 
