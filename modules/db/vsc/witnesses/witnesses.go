@@ -3,6 +3,7 @@ package witnesses
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 
@@ -43,6 +44,11 @@ func (w *witnesses) StoreNodeAnnouncement(nodeId string) error {
 	return err
 }
 
+// ErrNoConsensusKey: the announcement carries no consensus DID key. It is a
+// property of the (on-chain) announcement, so every node returns it for the
+// same op: callers must not retry it.
+var ErrNoConsensusKey = errors.New("no consensus key found in did keys")
+
 func (w *witnesses) SetWitnessUpdate(requestIn SetWitnessUpdateType) error {
 	ctx := context.Background()
 	findOptions := options.FindOneAndUpdate().SetUpsert(true)
@@ -63,7 +69,7 @@ func (w *witnesses) SetWitnessUpdate(requestIn SetWitnessUpdateType) error {
 	}
 
 	if consensusKey == "" {
-		return fmt.Errorf("no consensus key found in did keys")
+		return ErrNoConsensusKey
 	}
 
 	query := bson.M{
@@ -103,7 +109,13 @@ func (w *witnesses) SetWitnessUpdate(requestIn SetWitnessUpdateType) error {
 		set["peer_id_pop_ok"] = true
 	}
 	update := bson.M{"$set": set}
-	w.FindOneAndUpdate(ctx, query, update, findOptions)
+	// WITNESS-UPSERT-ERR-1 (H40): this result was ignored, so a failed write
+	// left this node's witness table behind its peers' with no error at all.
+	// An upsert that inserts returns ErrNoDocuments (there was no pre-image):
+	// that is success.
+	if err := w.FindOneAndUpdate(ctx, query, update, findOptions).Err(); err != nil && !errors.Is(err, mongo.ErrNoDocuments) {
+		return fmt.Errorf("witness upsert: %w", err)
+	}
 
 	oldRecordsFilter := bson.M{
 		"account": request.Account,
@@ -121,7 +133,7 @@ func (w *witnesses) SetWitnessUpdate(requestIn SetWitnessUpdateType) error {
 	for cursor.Next(ctx) {
 		var result bson.M
 		if err := cursor.Decode(&result); err != nil {
-			return fmt.Errorf("failed to decode block: %w", err)
+			return fmt.Errorf("%w: witness record: %v", db.ErrDecode, err)
 		}
 		delHeight := uint64(result["height"].(int64))
 		deletionHeight = &delHeight

@@ -1169,7 +1169,22 @@ func (se *StateEngine) ProcessBlock(block hive_blocks.HiveBlock) {
 					// zero-values below 0.5.0, keeping historical rows byte-identical.
 					inputData.DelegationModeEffective, inputData.DelegationModeMaturityEpoch =
 						se.computeDelegationTimelock(acct, blockInfo.BlockHeight, rawJson.VscNode.DelegationMode)
-					se.witnessDb.SetWitnessUpdate(inputData)
+					// WITNESS-UPSERT-ERR-1 (H40, row 68): the error was
+					// swallowed, so a failed write left this node's witness
+					// table (peer ids, gateway keys, delegation mode, the
+					// inputs of schedules / elections / TSS readiness) behind
+					// its peers'. Fail-stop it like every consensus write.
+					blockingRetry("witnessDb.SetWitnessUpdate("+inputData.Account+")", func() error {
+						err := se.witnessDb.SetWitnessUpdate(inputData)
+						if errors.Is(err, witnesses.ErrNoConsensusKey) || isDeterministicReadMiss(err) {
+							// Same on every node for the same op: not stored
+							// anywhere, as before. Never retried (a retry on a
+							// user's malformed announcement would halt the chain).
+							log.Warn("witness announcement not stored", "account", inputData.Account, "err", err)
+							return nil
+						}
+						return err
+					})
 				}
 			}
 			se.profiler.Record(PhaseTxParseAccountUpdate, time.Since(accountUpdateStart))

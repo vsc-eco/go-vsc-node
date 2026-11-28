@@ -1241,10 +1241,12 @@ func (t *TxProposeBlock) ExecuteTx(se *StateEngine) {
 	if err != nil {
 		return
 	}
-	node, err := se.da.GetDag(blockCid)
-	if err != nil || node == nil {
-		return
-	}
+	// BLOCK-APPLY-NOFAILSTOP-1 (H12, row 64): a local read error here (the
+	// block store, the disk) returned and skipped applying this ratified L2
+	// block on this node only, while its peers applied it: a silent fork.
+	// getDagOrBlock retries until the bytes are read (fail-stop, logged, the
+	// same rule as every other consensus DAG read, 11.17).
+	node := getDagOrBlock(se.da, blockCid, "GetDag(block "+t.SignedBlock.Block+")")
 	jsonBytes, err := node.MarshalJSON()
 	if err != nil {
 		return
