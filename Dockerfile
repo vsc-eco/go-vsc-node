@@ -1,7 +1,9 @@
 # syntax=docker/dockerfile:1
 
 # Use the official Go image as the base image
-FROM golang:1.25.10 AS build
+# BASE-IMAGE-TAG-1: pinned by digest (the tag is mutable; this digest is the
+# image the 11-28 fix-phase builds and devnets used).
+FROM golang:1.25.10@sha256:c138bff780910acf4254ab3a6f7ff0f64bbd841f27bd82bfa986fe122c109538 AS build
 
 # Wasmedge Install Dependencies
 RUN apt update && apt install -y git python3
@@ -49,7 +51,7 @@ RUN --mount=type=cache,target=/home/app/go/pkg/mod,uid=1000,gid=1000 \
 
 
 
-FROM rockylinux:9.3-minimal AS vsc-node
+FROM rockylinux:9.3-minimal@sha256:305de618a5681ff75b1d608fd22b10f362867dff2f550a4f1d427d21cd7f42b4 AS vsc-node
 
 RUN useradd -m app
 
