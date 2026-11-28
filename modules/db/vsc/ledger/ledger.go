@@ -913,6 +913,26 @@ func (ic *interestClaims) GetLastClaim(blockHeight uint64) *ClaimRecord {
 	return &claimRecord
 }
 
+func (ic *interestClaims) GetLastClaimStrict(blockHeight uint64) (*ClaimRecord, error) {
+	options := options.FindOne().SetSort(bson.D{{"block_height", -1}})
+	findResult := ic.FindOne(context.Background(), bson.M{
+		"block_height": bson.M{
+			"$lt": blockHeight,
+		},
+	}, options)
+	if err := findResult.Err(); err != nil {
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	claimRecord := ClaimRecord{}
+	if err := findResult.Decode(&claimRecord); err != nil {
+		return nil, fmt.Errorf("%w: claim record: %v", db.ErrDecode, err)
+	}
+	return &claimRecord, nil
+}
+
 func (ic *interestClaims) SaveClaim(claim ClaimRecord) {
 
 	options := options.FindOneAndUpdate().SetUpsert(true)

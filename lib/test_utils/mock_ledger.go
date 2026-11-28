@@ -282,6 +282,10 @@ type MockInterestClaimsDb struct {
 	Claims []ledgerDb.ClaimRecord
 }
 
+func (ic *MockInterestClaimsDb) GetLastClaimStrict(blockHeight uint64) (*ledgerDb.ClaimRecord, error) {
+	return ic.GetLastClaim(blockHeight), nil
+}
+
 func (ic *MockInterestClaimsDb) GetLastClaim(blockHeight uint64) *ledgerDb.ClaimRecord {
 	// B8: the real implementation returns nil when nothing matches, and callers
 	// branch on exactly that. The mock always returned a pointer to a zero

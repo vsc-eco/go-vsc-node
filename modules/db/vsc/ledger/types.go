@@ -45,6 +45,10 @@ type Balances interface {
 type InterestClaims interface {
 	aggregate.Plugin
 	GetLastClaim(blockHeight uint64) *ClaimRecord
+	// GetLastClaimStrict is GetLastClaim that tells a missing claim (nil, nil)
+	// from a failed read (nil, err) (INTEREST-CLAIM-READERR-1). An undecodable
+	// record is db.ErrDecode (the same on every node).
+	GetLastClaimStrict(blockHeight uint64) (*ClaimRecord, error)
 	SaveClaim(claimRecord ClaimRecord)
 	FindClaims(fromBlock *uint64, toBlock *uint64, offset int, limit int) ([]ClaimRecord, error)
 }

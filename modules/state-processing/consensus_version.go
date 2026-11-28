@@ -322,6 +322,28 @@ func (se *StateEngine) electionAtHeight(height uint64) (elections.ElectionResult
 	return result, nil
 }
 
+// electionAtHeightOrBlock is electionAtHeight for consensus paths (block
+// validation, key lifecycle): a transient read error blocks and retries
+// (fail-stop) instead of returning, and only a deterministic miss (no election
+// below the height, an undecodable or unencodable record) is an error, the same
+// on every node. BLOCKSKIP-READERR-1 (row 42): a transient election read in
+// TxProposeBlock validation returned BlockSkip on that node only, so it never
+// applied that L2 block while its peers did, and nothing replays it.
+// electionAtHeight itself stays non-blocking for its display caller.
+func (se *StateEngine) electionAtHeightOrBlock(height uint64, what string) (elections.ElectionResult, error) {
+	var out elections.ElectionResult
+	var miss error
+	blockingRetry(fmt.Sprintf("electionAtHeight(%d) [%s]", height, what), func() error {
+		r, err := se.electionAtHeight(height)
+		if err != nil && !isDeterministicReadMiss(err) {
+			return err
+		}
+		out, miss = r, err
+		return nil
+	})
+	return out, miss
+}
+
 // onElectionStored records that a new election was persisted: the produce-block
 // schedule memo is dropped (a mid-round election changes the schedule for later
 // slots), the height election cache is cleared, and the latest-election mirror

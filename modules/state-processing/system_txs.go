@@ -235,12 +235,14 @@ func (tx *TxCreateContract) ExecuteTx(se *StateEngine) TxResult {
 		}
 	}
 
-	election, err := se.electionDb.GetElectionByHeight(tx.Self.BlockHeight)
-
-	if err != nil {
+	// CONTRACT-TX-READERR-1 (H12, row 45): a transient read failed the create
+	// on that node only, so its fee was refunded there and credited to the DAO
+	// on every other node. Fail-stop; a deterministic miss fails as before.
+	election, elecOk := se.electionByHeightOrBlock(tx.Self.BlockHeight, "create_contract")
+	if !elecOk {
 		return TxResult{
 			Success: false,
-			Ret:     fmt.Sprintf("failed to get election at height %d: %v", tx.Self.BlockHeight, err),
+			Ret:     fmt.Sprintf("failed to get election at height %d", tx.Self.BlockHeight),
 		}
 	}
 
@@ -469,8 +471,8 @@ func (tx *TxUpdateContract) ExecuteTx(se *StateEngine, hasFee bool) UpdateContra
 				Err:     "runtime name is invalid",
 			}
 		}
-		election, err := se.electionDb.GetElectionByHeight(tx.Self.BlockHeight)
-		if err != nil {
+		election, elecOk := se.electionByHeightOrBlock(tx.Self.BlockHeight, "update_contract") // row 45
+		if !elecOk {
 			return UpdateContractResult{
 				Success: false,
 				Err:     "failed to get election",
@@ -1144,9 +1146,10 @@ func (t *TxProposeBlock) Validate(se *StateEngine) bool {
 // ValidateDetailed mirrors Validate but exposes the skip-vs-invalid
 // distinction needed by the principal-slash detectors.
 func (t *TxProposeBlock) ValidateDetailed(se *StateEngine) BlockValidationOutcome {
-	elecResult, err := se.electionAtHeight(t.Self.BlockHeight)
+	elecResult, err := se.electionAtHeightOrBlock(t.Self.BlockHeight, "propose_block validation")
 	if err != nil {
-		// Election lookup failure is environmental, not fault of producer.
+		// Only a deterministic miss reaches here now (row 42): the same on
+		// every node. Not the producer's fault.
 		return BlockValidationOutcome{Kind: BlockSkip, Reason: "election lookup failed: " + err.Error()}
 	}
 	memberDids := make([]dids.BlsDID, 0)

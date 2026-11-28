@@ -442,8 +442,26 @@ func (se *StateEngine) maybeMarkVaultCheckSig(keyId string, key tss_db.TssKey, m
 
 // Finalizes state into pseudo block
 
+// lastClaimOrBlock is GetLastClaim for consensus paths
+// (INTEREST-CLAIM-READERR-1, row 43): a transient read error blocks and retries
+// (it used to read as "no claim", so that node distributed interest over a
+// different window), a genuine absence is nil, an undecodable record nil as
+// before (the same on every node).
+func (se *StateEngine) lastClaimOrBlock(height uint64, what string) *ledgerDb.ClaimRecord {
+	var out *ledgerDb.ClaimRecord
+	blockingRetry(fmt.Sprintf("claimDb.GetLastClaim(%d) [%s]", height, what), func() error {
+		r, err := se.claimDb.GetLastClaimStrict(height)
+		if err != nil && !isDeterministicReadMiss(err) {
+			return err
+		}
+		out = r
+		return nil
+	})
+	return out
+}
+
 func (se *StateEngine) claimHBDInterest(blockHeight uint64, amount int64, txId string) {
-	lastClaim := se.claimDb.GetLastClaim(blockHeight - 1)
+	lastClaim := se.lastClaimOrBlock(blockHeight-1, "interest claim")
 
 	claimHeight := uint64(0)
 	if lastClaim != nil {
@@ -622,11 +640,25 @@ func (se *StateEngine) ProcessBlock(block hive_blocks.HiveBlock) {
 	keyLifecycleActive := consensusversion.TssKeyLifecycleActive(se.ActiveConsensusVersion(block.BlockNumber))
 	if !keyLifecycleActive || !se.chainProcessingSuspended() {
 		keyLifecycleStart := time.Now()
-		if electionData, elecErr := se.electionAtHeight(block.BlockNumber); elecErr == nil {
+		// KEY-DEPRECATE-HEIGHT-DRIFT-1 (H12, row 48): every read here was
+		// raw, so a transient error skipped this block's deprecation /
+		// retirement on that node only: its key's DeprecatedHeight (and so its
+		// retirement and share deletion) drifted from its peers'. Fail-stop
+		// reads; a deterministic miss behaves as before.
+		if electionData, elecErr := se.electionAtHeightOrBlock(block.BlockNumber, "key lifecycle"); elecErr == nil {
 			currentEpoch := electionData.Epoch
 
 			// Phase 1: deprecate active keys that have reached their expiry epoch.
-			if deprecating, err := se.tssKeys.FindDeprecatingKeys(currentEpoch); err == nil {
+			var deprecating []tss_db.TssKey
+			var err error
+			blockingRetry(fmt.Sprintf("tssKeys.FindDeprecatingKeys(%d)", currentEpoch), func() error {
+				deprecating, err = se.tssKeys.FindDeprecatingKeys(currentEpoch)
+				if err != nil && !isDeterministicReadMiss(err) {
+					return err
+				}
+				return nil
+			})
+			if err == nil {
 				for _, k := range deprecating {
 					k.Status = tss_db.TssKeyDeprecated
 					if tss_db.KeyRetirementEnabled {
@@ -648,7 +680,16 @@ func (se *StateEngine) ProcessBlock(block hive_blocks.HiveBlock) {
 
 		// Phase 2: retire deprecated keys whose grace period has elapsed (block-height based).
 		if tss_db.KeyRetirementEnabled {
-			if retiring, err := se.tssKeys.FindNewlyRetired(block.BlockNumber); err == nil {
+			var retiring []tss_db.TssKey
+			var err error
+			blockingRetry(fmt.Sprintf("tssKeys.FindNewlyRetired(%d)", block.BlockNumber), func() error {
+				retiring, err = se.tssKeys.FindNewlyRetired(block.BlockNumber)
+				if err != nil && !isDeterministicReadMiss(err) {
+					return err
+				}
+				return nil
+			})
+			if err == nil {
 				for _, k := range retiring {
 					k.Status = tss_db.TssKeyRetired
 					se.setKeyOrBlock(k, "deprecate/retire")
@@ -3169,7 +3210,7 @@ func (se *StateEngine) UpdateBalances(startBlock, endBlock uint64) {
 	// The last-claim record is slot-constant (depends only on endBlock) —
 	// read it once instead of once per account (previously a full
 	// ledger_claims scan per account).
-	claimRecord := se.claimDb.GetLastClaim(endBlock)
+	claimRecord := se.lastClaimOrBlock(endBlock, "balance snapshot")
 	exists := claimRecord != nil
 	var claimRecordC ledgerDb.ClaimRecord
 	if exists {
@@ -3282,8 +3323,10 @@ func (se *StateEngine) UpdateBalances(startBlock, endBlock uint64) {
 				// claimRecord == nil with needsClaimUpdate true is ALWAYS an
 				// error condition: it requires HBD_CLAIM_HEIGHT != 0, i.e. this
 				// account has claimed before, so a record must exist.
-				// GetLastClaim returns nil on ANY Mongo failure, so this is a
-				// transient read blip, never a new claim.
+				// (Row 43: the read is now GetLastClaimStrict via
+				// lastClaimOrBlock, so a transient failure blocks instead of
+				// reaching here; nil now means no record at all, the
+				// inconsistent-state case below, never a read blip.)
 				//
 				// Carry the accrual forward; do NOT reset hbdAvg and do NOT
 				// invent a claim height.
