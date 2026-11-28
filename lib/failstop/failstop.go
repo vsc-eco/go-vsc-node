@@ -26,7 +26,16 @@ var log = vsclog.Module("failstop")
 // IsDeterministicMiss reports a result that is the same on every node with
 // the same chain state: no document, or a document that does not decode.
 func IsDeterministicMiss(err error) bool {
-	return errors.Is(err, mongo.ErrNoDocuments) || errors.Is(err, db.ErrDecode)
+	return errors.Is(err, mongo.ErrNoDocuments) || errors.Is(err, db.ErrDecode) || IsEncodeError(err)
+}
+
+// IsEncodeError: the driver could not encode the query or document
+// (mongo.MarshalError, e.g. a value that overflows int64). Produced client-side
+// from the value alone, so it is the same on every node and a retry can never
+// succeed (see state-processing isEncodeError).
+func IsEncodeError(err error) bool {
+	var me mongo.MarshalError
+	return err != nil && errors.As(err, &me)
 }
 
 // Retry runs fn until it returns nil, backing off from 100 ms to 30 s and
@@ -39,6 +48,10 @@ func Retry(what string, fn func() error) {
 	delay := baseDelay
 	for attempt := 1; ; attempt++ {
 		err := fn()
+		if IsEncodeError(err) {
+			log.Error("DB op cannot be encoded (same on every node); not retrying", "op", what, "err", err)
+			return
+		}
 		if err == nil {
 			if attempt > 1 {
 				log.Error("DB read recovered; resuming", "op", what, "attempts", attempt)

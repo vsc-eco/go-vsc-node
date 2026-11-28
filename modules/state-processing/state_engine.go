@@ -538,13 +538,22 @@ func (se *StateEngine) computeSchedule(slotHeight uint64) ([]WitnessSlot, electi
 	// a provider hole, is closed in the streamer (H18 contiguity check).
 	var hiveBlock hive_blocks.HiveBlock
 	var err error
-	blockingRetry(fmt.Sprintf("hiveBlocks.GetBlock(%d) [schedule seed]", randBlock), func() error {
-		hiveBlock, err = se.hiveBlocks.GetBlock(randBlock)
-		if err != nil && !isDeterministicReadMiss(err) {
-			return err
-		}
-		return nil
-	})
+	if roundInfo.StartHeight == 0 {
+		// The first round has no block before it: StartHeight-1 underflows to
+		// MaxUint64, which the store cannot even encode (the same error on
+		// every node, not a transient one), so it never reached the fail-stop
+		// retry before. Default seed, as before (devnet 11-28: every node
+		// halted at genesis retrying GetBlock(18446744073709551615)).
+		err = mongo.ErrNoDocuments
+	} else {
+		blockingRetry(fmt.Sprintf("hiveBlocks.GetBlock(%d) [schedule seed]", randBlock), func() error {
+			hiveBlock, err = se.hiveBlocks.GetBlock(randBlock)
+			if err != nil && !isDeterministicReadMiss(err) {
+				return err
+			}
+			return nil
+		})
+	}
 
 	hash := crypto.SHA256.New()
 	if err != nil {
@@ -3429,7 +3438,13 @@ func blockingRetry(what string, read func() error, stallHook ...func(time.Durati
 	delay := baseDelay
 	stall := time.Duration(0)
 	for attempt := 1; ; attempt++ {
-		if err := read(); err == nil {
+		if err := read(); err == nil || isEncodeError(err) {
+			if err != nil {
+				// Deterministic (see isEncodeError): the same on every node,
+				// so giving up keeps them identical; retrying would halt all.
+				log.Error("DB op cannot be encoded (same on every node); not retrying", "op", what, "err", err)
+				return
+			}
 			if attempt > 1 {
 				log.Error("DB read recovered; resuming slot", "op", what, "attempts", attempt)
 				if len(stallHook) > 0 && stall > 0 {
@@ -4440,7 +4455,19 @@ func (se *StateEngine) evmVaultGenOfKey(keyId string, bh uint64) (uint32, bool) 
 // does not decode. Anything else (timeouts, connection loss, server errors)
 // is a local fault that must be retried, never read as "absent".
 func isDeterministicReadMiss(err error) bool {
-	return errors.Is(err, mongo.ErrNoDocuments) || errors.Is(err, db.ErrDecode)
+	return errors.Is(err, mongo.ErrNoDocuments) || errors.Is(err, db.ErrDecode) || isEncodeError(err)
+}
+
+// isEncodeError: the driver could not ENCODE the query or document
+// (mongo.MarshalError, e.g. a height of MaxUint64 "overflows int64"). It is
+// produced client-side from the value alone, so every node gets the same error
+// for the same input, and retrying can never succeed: a fail-stop retry on it
+// would halt the whole chain (devnet 11-28: every node at genesis retried
+// GetBlock(18446744073709551615) forever). It is treated as the deterministic
+// outcome it is, which is what the code did before fail-stop.
+func isEncodeError(err error) bool {
+	var me mongo.MarshalError
+	return err != nil && errors.As(err, &me)
 }
 
 // electionByHeightOrBlock is GetElectionByHeight for consensus paths: it
