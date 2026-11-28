@@ -623,6 +623,27 @@ func (actionsDb *actionsDb) ExecuteComplete(actionId *string, ids ...string) err
 	return nil
 }
 
+// ExecuteRefunded sets status "refunded" on the given actions (a withdrawal the
+// gateway refunded to its sender instead of paying, WithdrawRefundActive). A
+// refunded action is not pending, so GetPendingActions never selects it again.
+func (actionsDb *actionsDb) ExecuteRefunded(actionId *string, ids ...string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	updated := bson.M{"status": "refunded"}
+	if actionId != nil {
+		updated["action_id"] = *actionId
+	}
+	res, err := actionsDb.UpdateMany(context.Background(), bson.M{"id": bson.M{"$in": ids}}, bson.M{"$set": updated})
+	if err != nil {
+		return fmt.Errorf("ExecuteRefunded(%d action(s)): %w", len(ids), err)
+	}
+	if res == nil {
+		return fmt.Errorf("ExecuteRefunded(%d action(s)): nil update result", len(ids))
+	}
+	return nil
+}
+
 // RevertProcessingToPending re-queues any actions left in the legacy
 // "processing" state so they are re-selected on the next gateway action tick
 // and paid. The "processing" intermediate state was removed (it caused the

@@ -7,6 +7,7 @@ import (
 	"math"
 	"math/big"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -167,6 +168,10 @@ const (
 	// `hive` (the make-whole disbursement). NOT a meta type — GetBalance must count
 	// it so the recipient can use the funds.
 	LedgerTypeReservePayoutCredit = "reserve_payout_credit"
+	// LedgerTypeWithdrawRefund credits a withdrawal's amount back to its sender
+	// when the gateway refunds it instead of paying it (WithdrawRefundActive).
+	// Spendable, NOT a meta type. Row id = the withdrawal's id + "#refund".
+	LedgerTypeWithdrawRefund = "withdraw_refund"
 
 	// LedgerTypeRemediationCredit is the one-time write-off of a legacy negative
 	// spendable balance (see params.LEDGER_REMEDIATION_HEIGHT). NOT a meta type
@@ -1517,6 +1522,92 @@ func (ls *ledgerSystem) IndexActions(actionUpdate ActionUpdate, extraInfo ExtraI
 		}
 	}
 
+	if extraInfo.WithdrawRefund {
+		ls.indexRefunds(actionUpdate, actionIds, extraInfo)
+	}
+}
+
+// indexRefunds credits back every withdrawal the gateway's header lists under
+// refunded_ops (WithdrawRefundActive, 0.17.0): the gateway did not pay it
+// because Hive never could (no such account, not a Hive destination, an amount
+// it cannot format), so its amount returns to the sender's Magi balance and the
+// action leaves the queue as "refunded". Precedent: the EVM bridge's
+// refundDroppedWithdrawal (an undeliverable withdrawal goes back to its
+// sender's L2 balance) and THORChain's refund of an inbound it cannot act on.
+//
+// Only a PENDING WITHDRAW is refunded, never one the same header also lists as
+// paid, so a header can never both pay and refund an action, and a report that
+// names an action again (replay) changes nothing. The sender is the owner of
+// the withdrawal's own debit row (<id>#in, written by IngestOplog when the
+// withdrawal executed). Same write order as the stake credit above: the credit
+// row first, then the status, both fail-stop; a crash between them re-drives
+// from the existing <id>#refund row without crediting twice.
+func (ls *ledgerSystem) indexRefunds(actionUpdate ActionUpdate, paid []string, extraInfo ExtraInfo) {
+	for _, id := range actionUpdate.RefundedOps {
+		if slices.Contains(paid, id) {
+			log.Error("vsc.actions: header lists an action as both paid and refunded; not refunding it",
+				"action", id, "report", extraInfo.ActionId, "bh", extraInfo.BlockHeight)
+			continue
+		}
+		var record *ledger_db.ActionRecord
+		blockingRetry(fmt.Sprintf("indexRefunds.Get(%s)", id), func() error {
+			r, err := ls.ActionsDb.Get(id)
+			if err != nil && err != mongo.ErrNoDocuments {
+				return err
+			}
+			record = r
+			return nil
+		})
+		if record == nil || record.Type != "withdraw" || record.Status != "pending" {
+			log.Warn("vsc.actions: refund names an action that is not a pending withdrawal; ignoring it",
+				"action", id, "report", extraInfo.ActionId, "bh", extraInfo.BlockHeight)
+			continue
+		}
+		owner, refundRowExists := "", false
+		blockingRetry(fmt.Sprintf("indexRefunds.GetLedgersByTxId(%s)", id), func() error {
+			rows, err := ls.LedgerDb.GetLedgersByTxId(id)
+			if err != nil {
+				return err
+			}
+			owner, refundRowExists = "", false
+			for _, r := range rows {
+				switch r.Id {
+				case id + "#in":
+					owner = r.Owner
+				case id + "#refund":
+					refundRowExists = true
+				}
+			}
+			return nil
+		})
+		if owner == "" {
+			// Deterministic (the same rows on every node): leave it pending and
+			// say so; reconcilePendingActions keeps reporting it.
+			log.Error("vsc.actions: refund names a withdrawal with no debit row; left pending",
+				"action", id, "report", extraInfo.ActionId, "bh", extraInfo.BlockHeight)
+			continue
+		}
+		if !refundRowExists {
+			rec := *record
+			blockingRetry(fmt.Sprintf("indexRefunds.StoreLedger(%s#refund)", id), func() error {
+				return ls.LedgerDb.StoreLedger(ledger_db.LedgerRecord{
+					Id:          rec.Id + "#refund",
+					Amount:      rec.Amount,
+					Asset:       rec.Asset,
+					Owner:       owner,
+					Type:        LedgerTypeWithdrawRefund,
+					BlockHeight: extraInfo.BlockHeight + 1,
+					BIdx:        -1,
+					OpIdx:       -1,
+				})
+			})
+		}
+		blockingRetry(fmt.Sprintf("indexRefunds.ExecuteRefunded(%s)", id), func() error {
+			return ls.ActionsDb.ExecuteRefunded(&extraInfo.ActionId, id)
+		})
+		log.Warn("vsc.actions: withdrawal refunded to its sender (Hive could not pay it)",
+			"action", id, "to", record.To, "owner", owner, "amount", record.Amount, "asset", record.Asset, "bh", extraInfo.BlockHeight)
+	}
 }
 
 func (ls *ledgerSystem) IngestOplog(oplog []OpLogEvent, options OplogInjestOptions) {

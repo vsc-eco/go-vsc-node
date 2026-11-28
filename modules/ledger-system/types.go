@@ -246,12 +246,18 @@ type ExtraInfo struct {
 	// ReplayGuard: consensus 0.17.0 ActionReportReplayGuardActive at
 	// BlockHeight (set by the state engine, which knows the active version).
 	ReplayGuard bool
+	// WithdrawRefund: consensus 0.17.0 WithdrawRefundActive at BlockHeight; the
+	// header's refunded_ops are credited back to their senders.
+	WithdrawRefund bool
 }
 
 // ActionUpdate represents the JSON payload for vsc.actions consensus operations.
 type ActionUpdate struct {
 	Ops        []string `json:"ops"`
 	ClearedOps string   `json:"cleared_ops"`
+	// RefundedOps: withdrawals the gateway refunds instead of paying
+	// (WithdrawRefundActive, 0.17.0). See gateway.ChainAction.
+	RefundedOps []string `json:"refunded_ops,omitempty"`
 }
 
 type LedgerSession interface {

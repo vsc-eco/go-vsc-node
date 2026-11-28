@@ -907,6 +907,8 @@ func (se *StateEngine) ProcessBlock(block hive_blocks.HiveBlock) {
 								BlockHeight: block.BlockNumber,
 								ActionId:    tx.TransactionID,
 								ReplayGuard: consensusversion.ActionReportReplayGuardActive(se.ActiveConsensusVersion(block.BlockNumber)),
+								// row 11 / #329 C (0.17.0): refunded_ops are credited back.
+								WithdrawRefund: consensusversion.WithdrawRefundActive(se.ActiveConsensusVersion(block.BlockNumber)),
 							})
 						}
 					}

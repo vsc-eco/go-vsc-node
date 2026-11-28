@@ -121,6 +121,10 @@ type BridgeActions interface {
 	// implementation comment -- a dropped completion re-pays the withdrawal
 	// every action tick. Callers must fail-stop on it, not log and continue.
 	ExecuteComplete(actionId *string, ids ...string) error
+	// ExecuteRefunded marks withdrawals refunded to their sender (status
+	// "refunded", WithdrawRefundActive). Same error contract as ExecuteComplete:
+	// callers fail-stop on it.
+	ExecuteRefunded(actionId *string, ids ...string) error
 	// RevertProcessingToPending re-queues actions stranded in the legacy
 	// "processing" state (removed with the cosigner split-brain fix). One-time,
 	// idempotent rollout heal; a no-op once no action is "processing". Returns

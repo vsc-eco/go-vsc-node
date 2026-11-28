@@ -662,6 +662,21 @@ func (ms *MultiSig) settlementParity(bh uint64) bool {
 	return h > 0 && bh >= h
 }
 
+// withdrawRefundActive resolves WithdrawRefundActive from the election in force
+// at bh, the same source GatewayEqualWeightsActive uses. A read error reads as
+// inactive: that node then builds the pre-0.17 batch and simply does not match
+// its peers that tick (it does not co-sign; nothing is paid twice).
+func (ms *MultiSig) withdrawRefundActive(bh uint64) bool {
+	if ms == nil || ms.electionDb == nil {
+		return false
+	}
+	election, err := ms.electionDb.GetElectionByHeight(bh)
+	if err != nil {
+		return false
+	}
+	return consensusversion.WithdrawRefundActive(elections.ResultVersion(election))
+}
+
 func (ms *MultiSig) executeActions(bh uint64) (signingPackage, error) {
 	if bh%ACTION_INTERVAL != 0 {
 		return signingPackage{}, errors.New("invalid slot")
@@ -739,6 +754,19 @@ func (ms *MultiSig) executeActions(bh uint64) (signingPackage, error) {
 			executedOps = append(executedOps, id)
 		}
 	}
+	// 0.17.0 (WithdrawRefundActive; row 11 funds policy + #329 C, owner 11-28):
+	// a withdrawal Hive can never pay is REFUNDED to its sender instead: listed
+	// under refunded_ops, never in ops, and credited back at ingest. Below the
+	// line nothing here changes.
+	refundActive := ms.withdrawRefundActive(bh)
+	refundedOps := make([]string, 0)
+	refund := func(id string) bool {
+		if !refundActive {
+			return false
+		}
+		refundedOps = append(refundedOps, id)
+		return true
+	}
 
 	for _, action := range actions {
 		// ops = append(ops, ms.createWithdrawOps(action)...)
@@ -755,7 +783,7 @@ func (ms *MultiSig) executeActions(bh uint64) (signingPackage, error) {
 			net, to, hasNet := strings.Cut(action.To, ":")
 			if !hasNet {
 				log.Error("skipping withdraw action: destination has no network prefix",
-					"action", action.Id, "to", action.To)
+					"action", action.Id, "to", action.To, "refunded", refund(action.Id))
 				continue
 			}
 
@@ -767,8 +795,9 @@ func (ms *MultiSig) executeActions(bh uint64) (signingPackage, error) {
 				// each such action holds one of the oldest-100 batch slots every
 				// tick, and 100 of them would freeze every payout; latent until
 				// eth/usdc are credited in the core ledger.
+				refunded := refund(action.Id)
 				log.Error("skipping withdraw action: destination is not a hive account; it will NOT be paid",
-					"action", action.Id, "to", action.To, "settled", !settlementParity)
+					"action", action.Id, "to", action.To, "settled", !settlementParity && !refunded, "refunded", refunded)
 				continue
 			}
 			amt := action.Amount
@@ -783,13 +812,20 @@ func (ms *MultiSig) executeActions(bh uint64) (signingPackage, error) {
 					action.Asset,
 					"err",
 					err,
+					"refunded",
+					refund(action.Id),
 				)
 				continue
 			}
 			if why := hiveTransferUnpayable(to, action.Memo, destinationExists); why != "" {
-				log.Warn("withdrawal cannot be paid on Hive: settled without a transfer, its amount stays in the gateway wallet",
-					"action", action.Id, "to", to, "amount", amtStr, "asset", action.Asset, "reason", why)
-				settleUnpaid(action.Id)
+				if refund(action.Id) {
+					log.Warn("withdrawal cannot be paid on Hive: refunded to its sender",
+						"action", action.Id, "to", to, "amount", amtStr, "asset", action.Asset, "reason", why)
+				} else {
+					log.Warn("withdrawal cannot be paid on Hive: settled without a transfer, its amount stays in the gateway wallet",
+						"action", action.Id, "to", to, "amount", amtStr, "asset", action.Asset, "reason", why)
+					settleUnpaid(action.Id)
+				}
 				continue
 			}
 			// Size budget (parity only): a withdrawal that does not fit this
@@ -897,11 +933,25 @@ func (ms *MultiSig) executeActions(bh uint64) (signingPackage, error) {
 		clearedOps = append(clearedOps, action.Id)
 	}
 
+	// A refunded withdrawal is never also settled as paid. Pre-parity every id
+	// was listed at the top of the loop, so take the refunded ones out here,
+	// before the cleared_ops bit positions are computed.
+	if len(refundedOps) > 0 {
+		kept := executedOps[:0:0]
+		for _, id := range executedOps {
+			if !slices.Contains(refundedOps, id) {
+				kept = append(kept, id)
+			}
+		}
+		executedOps = kept
+	}
+
 	b64Bytes := encodeClearedOps(executedOps, clearedOps)
 
 	actionHeader := ChainAction{
-		Ops:        executedOps,
-		ClearedOps: b64Bytes,
+		Ops:         executedOps,
+		ClearedOps:  b64Bytes,
+		RefundedOps: refundedOps,
 	}
 
 	log.Verbose("ChainAction.ClearedOps", "b64", b64Bytes)

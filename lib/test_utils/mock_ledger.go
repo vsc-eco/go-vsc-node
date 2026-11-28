@@ -337,10 +337,34 @@ type MockActionsDb struct {
 	// popped off the front. An injected error mutates nothing, exactly as the
 	// real UpdateMany failure does.
 	CompleteErrs []error
+	// RefundErrs injects ExecuteRefunded failures, one per call.
+	RefundErrs []error
 }
 
 func (m *MockActionsDb) StoreAction(action ledgerDb.ActionRecord) error {
 	m.Actions[action.Id] = action
+	return nil
+}
+
+// ExecuteRefunded mirrors the real one: status "refunded" (RefundErrs injects
+// failures the same way CompleteErrs does).
+func (m *MockActionsDb) ExecuteRefunded(actionId *string, ids ...string) error {
+	if len(m.RefundErrs) > 0 {
+		err := m.RefundErrs[0]
+		m.RefundErrs = m.RefundErrs[1:]
+		if err != nil {
+			return err
+		}
+	}
+	for _, id := range ids {
+		if action, ok := m.Actions[id]; ok {
+			action.Status = "refunded"
+			if actionId != nil {
+				action.TxId = *actionId
+			}
+			m.Actions[id] = action
+		}
+	}
 	return nil
 }
 

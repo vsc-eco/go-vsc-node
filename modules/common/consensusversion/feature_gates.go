@@ -1226,6 +1226,20 @@ func WithdrawHivePayableActive(active Version) bool {
 	return Version0_17_0Active(active)
 }
 
+// WithdrawRefundActive (0.17.0, row 11 NEW-GW-2 funds + #329 C, owner 11-28:
+// "never lost, never stuck") reports whether a withdrawal the gateway can never
+// pay on Hive (no such account, a destination that is not a Hive account, an
+// amount it cannot format) is REFUNDED to its sender's Magi balance. The
+// gateway lists it under refunded_ops in the vsc.actions header and every node
+// credits it back when it ingests that header. Below the line it was settled as
+// paid with no transfer (its amount stayed in the gateway wallet) or, under
+// GatewaySettlementParityHeight, left pending for ever. It changes the header
+// and the ledger, so it is consensus: the gateway resolves it from the election
+// at the batch height, the ingest at the header's block height.
+func WithdrawRefundActive(active Version) bool {
+	return Version0_17_0Active(active)
+}
+
 // TssContentSessionIdsActive (0.17.0, TSS-SESSION-IDX-SHIFT-1) reports whether
 // a TSS session is named by its CONTENT instead of its position in this node's
 // action list: sign-{bh}-m{sha256(msg)[:8] hex}-{keyId}, keygen-{bh}-{keyId},
