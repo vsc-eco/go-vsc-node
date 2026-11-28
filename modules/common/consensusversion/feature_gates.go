@@ -1225,3 +1225,19 @@ func NestedCallOverheadActive(active Version) bool {
 func WithdrawHivePayableActive(active Version) bool {
 	return Version0_17_0Active(active)
 }
+
+// TssContentSessionIdsActive (0.17.0, TSS-SESSION-IDX-SHIFT-1) reports whether
+// a TSS session is named by its CONTENT instead of its position in this node's
+// action list: sign-{bh}-m{sha256(msg)[:8] hex}-{keyId}, keygen-{bh}-{keyId},
+// reshare-{bh}-{keyId}, with identical actions in one tick run once. The list
+// is built per node and some entries are node-local skips (a FindKey read
+// error, a deferred reshare, the local queue), so one skip shifted the
+// position-based id of every LATER action on that node: those sessions
+// mismatched their peers', timed out, and WaitingFor blamed an honest node
+// (devnet-proven 11-25). The session id is also the tss-lib SessionNonce
+// (applySessionNonce -> SSID) and is inside every commitment's CID, so every
+// node must switch at one height. Resolve `active` from the version active at
+// the session height (TssMinimumConsensusVersion(bh)).
+func TssContentSessionIdsActive(active Version) bool {
+	return Version0_17_0Active(active)
+}
