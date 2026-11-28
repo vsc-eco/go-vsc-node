@@ -146,7 +146,13 @@ func (w *witnesses) SetWitnessUpdate(requestIn SetWitnessUpdateType) error {
 				"$lt": *deletionHeight,
 			},
 		}
-		w.DeleteMany(ctx, filter)
+		// WITNESS-ROW-PRUNE-1 (row 92): this error was ignored, so a node whose
+		// prune failed kept rows its peers deleted. The whole update is
+		// idempotent (upsert by account + height, then this prune), so the
+		// caller's fail-stop retry can simply run it again.
+		if _, err := w.DeleteMany(ctx, filter); err != nil {
+			return fmt.Errorf("witness prune: %w", err)
+		}
 	}
 
 	return nil
