@@ -1251,3 +1251,12 @@ func TssContentSessionIdsActive(active Version) bool {
 func IntentLimitsStrictActive(active Version) bool {
 	return Version0_17_0Active(active)
 }
+
+// StakeSystemDestinationRefusedActive (0.17.0, FR-SYNC-SKEW-1) reports whether
+// vsc.stake_hbd / vsc.unstake_hbd refuse a system: destination, as transfers
+// always have. Below the line anyone could stake 0.001 HBD to
+// system:fr_balance and keep the gateway's reserve rebalance from running.
+// It changes which transactions succeed, so it is consensus.
+func StakeSystemDestinationRefusedActive(active Version) bool {
+	return Version0_17_0Active(active)
+}

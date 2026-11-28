@@ -530,6 +530,19 @@ func (t *TxStakeHbd) ExecuteTx(
 			RcUsed:  50,
 		}
 	}
+	// FR-SYNC-SKEW-1 (row 20, 0.17.0): a system: account is protocol
+	// bookkeeping, never a user destination. A 0.001 HBD stake to
+	// system:fr_balance refreshed that record's height and so kept the
+	// gateway's liquid/savings rebalance suppressed indefinitely. Transfer
+	// already refuses system: destinations (ledger_session.go ExecuteTransfer).
+	if strings.HasPrefix(t.To, "system:") &&
+		consensusversion.StakeSystemDestinationRefusedActive(se.ActiveConsensusVersion(t.Self.BlockHeight)) {
+		return TxResult{
+			Success: false,
+			Ret:     "invalid destination",
+			RcUsed:  50,
+		}
+	}
 
 	amount, err := common.ParseAssetAmount(t.Amount, t.Asset)
 
@@ -615,6 +628,19 @@ func (t *TxUnstakeHbd) ExecuteTx(
 		return TxResult{
 			Success: false,
 			Ret:     "Invalid to/from",
+			RcUsed:  50,
+		}
+	}
+	// FR-SYNC-SKEW-1 (row 20, 0.17.0): a system: account is protocol
+	// bookkeeping, never a user destination. A 0.001 HBD stake to
+	// system:fr_balance refreshed that record's height and so kept the
+	// gateway's liquid/savings rebalance suppressed indefinitely. Transfer
+	// already refuses system: destinations (ledger_session.go ExecuteTransfer).
+	if strings.HasPrefix(t.To, "system:") &&
+		consensusversion.StakeSystemDestinationRefusedActive(se.ActiveConsensusVersion(t.Self.BlockHeight)) {
+		return TxResult{
+			Success: false,
+			Ret:     "invalid destination",
 			RcUsed:  50,
 		}
 	}
