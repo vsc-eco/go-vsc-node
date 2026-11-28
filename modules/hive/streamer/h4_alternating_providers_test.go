@@ -14,8 +14,11 @@ import (
 	"github.com/vsc-eco/hivego"
 )
 
-// H4 A/B: two providers, alternating per call (hivego rotates); the liar adds
-// a forged 1,000,000 HBD deposit to vsc.gateway in block 995.
+// H4 A/B: two providers, alternating per call; the liar adds a forged
+// 1,000,000 HBD deposit to vsc.gateway in block 995. NOTE (11-28): this mock
+// rotates on every GetBlockRange, which the real hivego does NOT do (see
+// h4_real_hivego_test.go); it exercises only the shared-client fallback that
+// production no longer uses for block batches (Streamer.SetProviders).
 type altClient struct {
 	mu    sync.Mutex
 	calls int

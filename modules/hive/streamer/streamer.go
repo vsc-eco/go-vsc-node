@@ -378,6 +378,19 @@ type Streamer struct {
 	// crossCheckUnavailable counts consecutive batches whose second-provider
 	// fetch failed outright (H4 degraded mode, see crossCheckBatch).
 	crossCheckUnavailable int
+	// providers: one client per configured Hive API (SetProviders). With two or
+	// more, the streamer picks the provider of every block batch itself, so the
+	// H4 confirmation provably comes from a DIFFERENT provider than the copy it
+	// confirms. Through the node's shared hivego client it did not: that client
+	// rotates on EVERY call the node makes (head polls, gateway, TSS ...), so a
+	// call landing between the two fetches could send the confirmation back to
+	// the provider that served the first copy, and a lying provider then
+	// confirmed its own forgery.
+	providers []BlockClient
+	provNext  atomic.Uint32
+	// servedBy is the index+1 of the provider that served the last
+	// fetchBlockBatch; 0 = the shared client (no providers set).
+	servedBy int
 }
 
 // ===== streamer =====
@@ -668,10 +681,62 @@ func (s *Streamer) streamBlocks() {
 	}
 }
 
+// SetProviders gives the streamer one BlockClient per configured Hive API
+// (H4, see the providers field). Call before Start. With exactly one there is
+// no independent second view: the node trusts that API for every Magi
+// operation, as a node reading its own hived does, and says so once.
+func (s *Streamer) SetProviders(providers []BlockClient) {
+	s.providers = providers
+	if len(providers) == 1 {
+		vlog.Warn("H4: one Hive API configured; deposits and every Magi operation are taken from it with no second provider to confirm them (configure 3 or more independent APIs, or use HAF)")
+	}
+}
+
 func (s *Streamer) fetchBlockBatch(startBlock, batchSize uint64) ([]hivego.Block, error) {
 	vlog.Debug("fetching block range", "startBlock", startBlock, "endBlock", startBlock+batchSize-1)
+	if len(s.providers) >= 2 {
+		blocks, idx, err := s.fetchFromProviders(startBlock, batchSize, -1, 0, len(s.providers))
+		s.servedBy = idx + 1
+		return blocks, err
+	}
+	s.servedBy = 0
+	return s.awaitBlockRange(s.client, startBlock, batchSize)
+}
+
+// fetchFromProviders asks the providers in rotation, starting after the last
+// one asked, skipping index exclude, at most maxTries of them, and returns the
+// first answer that is not empty (and, when want > 0, has exactly want blocks)
+// with the index of the provider that gave it (-1 if none did). Like hivego's
+// failover, only a failed or empty answer moves on to the next provider.
+func (s *Streamer) fetchFromProviders(startBlock, batchSize uint64, exclude int, want int, maxTries int) ([]hivego.Block, int, error) {
+	n := uint32(len(s.providers))
+	begin := s.provNext.Add(1)
+	tries := 0
+	var lastErr error
+	for i := uint32(0); i < n && tries < maxTries; i++ {
+		idx := int((begin + i) % n)
+		if idx == exclude {
+			continue
+		}
+		tries++
+		blocks, err := s.awaitBlockRange(s.providers[idx], startBlock, batchSize)
+		if err == nil && len(blocks) > 0 && (want == 0 || len(blocks) == want) {
+			return blocks, idx, nil
+		}
+		if err == nil {
+			err = fmt.Errorf("provider %d returned %d blocks", idx, len(blocks))
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no other provider to ask")
+	}
+	return make([]hivego.Block, 0), -1, lastErr
+}
+
+func (s *Streamer) awaitBlockRange(client BlockClient, startBlock, batchSize uint64) ([]hivego.Block, error) {
 	p := promise.New(func(resolve func([]hivego.Block), reject func(error)) {
-		blocks, err := s.client.GetBlockRange(int(startBlock), int(batchSize))
+		blocks, err := client.GetBlockRange(int(startBlock), int(batchSize))
 		if err != nil {
 			reject(err)
 			return
@@ -953,10 +1018,20 @@ func (s *Streamer) crossCheckBatch(startBlock uint64, blocks []hivego.Block) (bo
 	// that disagrees is never shopped around (it fails the batch below).
 	var second []hivego.Block
 	var err error
-	for try := 0; try < crossCheckFetchTries; try++ {
-		second, err = s.fetchBlockBatch(startBlock, uint64(len(blocks)))
-		if err == nil && len(second) == len(blocks) {
-			break
+	switch {
+	case len(s.providers) == 1:
+		// One API configured: asking it again only gets the same answer.
+		return true, nil
+	case len(s.providers) >= 2 && s.servedBy > 0:
+		// A DIFFERENT provider than the one that served this copy, chosen here,
+		// not by the shared client's rotation.
+		second, _, err = s.fetchFromProviders(startBlock, uint64(len(blocks)), s.servedBy-1, len(blocks), crossCheckFetchTries)
+	default:
+		for try := 0; try < crossCheckFetchTries; try++ {
+			second, err = s.awaitBlockRange(s.client, startBlock, uint64(len(blocks)))
+			if err == nil && len(second) == len(blocks) {
+				break
+			}
 		}
 	}
 	if err != nil || len(second) != len(blocks) {

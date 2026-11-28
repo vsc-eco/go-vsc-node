@@ -55,3 +55,22 @@ var filter = func(op hivego.Operation, blockParams *streamer.BlockParams) bool {
 
 	return false
 }
+
+// streamerProviders builds one hivego client per DISTINCT Hive API URL (H4).
+// A URL listed twice, or with a different case or trailing slash, is one
+// provider: two entries for one server would confirm each other.
+func streamerProviders(uris []string, chainId string) []streamer.BlockClient {
+	seen := map[string]bool{}
+	out := make([]streamer.BlockClient, 0, len(uris))
+	for _, u := range uris {
+		key := strings.TrimRight(strings.ToLower(strings.TrimSpace(u)), "/")
+		if key == "" || seen[key] {
+			continue
+		}
+		seen[key] = true
+		c := hivego.NewHiveRpc([]string{u})
+		c.ChainID = chainId
+		out = append(out, c)
+	}
+	return out
+}
