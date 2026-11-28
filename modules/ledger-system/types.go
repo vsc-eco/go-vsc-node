@@ -243,6 +243,9 @@ type OplogInjestOptions struct {
 type ExtraInfo struct {
 	BlockHeight uint64
 	ActionId    string
+	// ReplayGuard: consensus 0.17.0 ActionReportReplayGuardActive at
+	// BlockHeight (set by the state engine, which knows the active version).
+	ReplayGuard bool
 }
 
 // ActionUpdate represents the JSON payload for vsc.actions consensus operations.

@@ -1404,7 +1404,43 @@ func (ls *ledgerSystem) IndexActions(actionUpdate ActionUpdate, extraInfo ExtraI
 			continue
 		}
 
-		if record.Type == "stake" {
+		// REPORT-REPLAY-DOUBLE-CREDIT-1 (row 7, 0.17.0): a report naming an
+		// action that is already complete is ignored (THORChain: an observed
+		// tx is marked done and every later observation of it is ignored), and
+		// an existing credit row is never re-written (re-writing it re-dated a
+		// row the incremental balance snapshot had already absorbed, counting
+		// it twice). The second check keeps the designed crash-window re-drive
+		// ("credit written, completion lost") safe: it completes the action
+		// without touching the credit.
+		creditExists := false
+		if extraInfo.ReplayGuard {
+			if record.Status == "complete" {
+				log.Warn("vsc.actions: report names an action that is already complete; ignoring it",
+					"action", id, "type", record.Type, "report", extraInfo.ActionId, "bh", extraInfo.BlockHeight)
+				continue
+			}
+			if record.Type == "stake" || record.Type == "unstake" {
+				want := record.Id + "#out"
+				blockingRetry(fmt.Sprintf("IndexActions.GetLedgersByTxId(%s)", record.Id), func() error {
+					rows, err := ls.LedgerDb.GetLedgersByTxId(record.Id)
+					if err != nil {
+						return err
+					}
+					for _, r := range rows {
+						if r.Id == want {
+							creditExists = true
+						}
+					}
+					return nil
+				})
+			}
+		}
+
+		if record.Type == "stake" && creditExists {
+			blockingRetry(fmt.Sprintf("IndexActions.ExecuteComplete(stake %s, credit already written)", id), func() error {
+				return ls.ActionsDb.ExecuteComplete(&extraInfo.ActionId, id)
+			})
+		} else if record.Type == "stake" {
 			log.Debug("Indexxing stake Ledger")
 			rec := *record
 			blockingRetry(fmt.Sprintf("IndexActions.StoreLedger(stake %s)", rec.Id), func() error {
@@ -1429,7 +1465,11 @@ func (ls *ledgerSystem) IndexActions(actionUpdate ActionUpdate, extraInfo ExtraI
 				return ls.ActionsDb.ExecuteComplete(&extraInfo.ActionId, id)
 			})
 		}
-		if record.Type == "unstake" {
+		if record.Type == "unstake" && creditExists {
+			blockingRetry(fmt.Sprintf("IndexActions.ExecuteComplete(unstake %s, credit already written)", id), func() error {
+				return ls.ActionsDb.ExecuteComplete(&extraInfo.ActionId, id)
+			})
+		} else if record.Type == "unstake" {
 			var blockDelay uint64
 
 			//If is a neutral stake op, then set only 1 block delay

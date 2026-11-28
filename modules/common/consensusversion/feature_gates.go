@@ -1173,3 +1173,16 @@ func PullRequiresCallerActiveAuthActive(active Version) bool {
 func TssHaltStrictActive(active Version) bool {
 	return Version0_17_0Active(active)
 }
+
+// ActionReportReplayGuardActive (0.17.0, REPORT-REPLAY-DOUBLE-CREDIT-1) reports
+// whether settling a vsc.actions report ignores an action that is already
+// complete and never re-writes a stake/unstake credit row that already exists.
+// Below the line IndexActions re-wrote `<id>#out` with the NEW report's height
+// whatever the action's status: a second report of the same id re-dated a row
+// the incremental balance snapshot had already absorbed, so it counted twice
+// (unbacked, withdrawable HBD; core-run-proven 0.15 + 0.16). THORChain marks an
+// observed tx done and ignores every later observation of it. It changes what
+// a report credits, so it is consensus. Resolve `active` at the report's block.
+func ActionReportReplayGuardActive(active Version) bool {
+	return Version0_17_0Active(active)
+}

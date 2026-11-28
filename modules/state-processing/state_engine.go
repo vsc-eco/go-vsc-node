@@ -855,6 +855,7 @@ func (se *StateEngine) ProcessBlock(block hive_blocks.HiveBlock) {
 							se.LedgerSystem.IndexActions(actionUpdate, ledgerSystem.ExtraInfo{
 								BlockHeight: block.BlockNumber,
 								ActionId:    tx.TransactionID,
+								ReplayGuard: consensusversion.ActionReportReplayGuardActive(se.ActiveConsensusVersion(block.BlockNumber)),
 							})
 						}
 					}
