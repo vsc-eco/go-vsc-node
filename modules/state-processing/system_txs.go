@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 	"vsc-node/lib/datalayer"
@@ -1292,6 +1293,9 @@ func (t *TxProposeBlock) ExecuteTx(se *StateEngine) {
 	// re-executes unchanged.
 	seenTxIds := make(map[string]bool)
 	skipHandled := consensusversion.ApplySkipsHandledTxActive(se.ActiveConsensusVersion(t.Self.BlockHeight))
+	// H7 (0.17.0): dedup on the canonical content CID and on (signers, nonce).
+	canonicalDedup := consensusversion.ApplyCanonicalDedupActive(se.ActiveConsensusVersion(t.Self.BlockHeight))
+	dedup := newApplyDedup()
 	// Account nonces as they stood before this block (SetNonce runs after the
 	// loop), read once per signer set.
 	blockStartNonces := make(map[string]uint64)
@@ -1354,6 +1358,12 @@ func (t *TxProposeBlock) ExecuteTx(se *StateEngine) {
 			// this a repeated transaction re-applies its contract state. Both
 			// conditions are a pure function of already-applied on-chain state, so
 			// every node skips the identical set and the block stays deterministic.
+			if canonicalDedup {
+				if ok, why := dedup.admit(tx); !ok {
+					log.Warn("skipping transaction: "+why, "id", tx.Cid().String(), "nonce", tx.Headers.Nonce, "idx", idx)
+					continue
+				}
+			}
 			if skipHandled {
 				txId := tx.Cid().String()
 				if seenTxIds[txId] {
@@ -1656,4 +1666,38 @@ func (se *StateEngine) logMagiBlock(t *TxProposeBlock, blk *vscBlocks.VscBlock, 
 	} else {
 		log.Info("Magi block (indexing)", fields...)
 	}
+}
+
+// applyDedup is block apply's H7 guard (consensus 0.17.0,
+// ApplyCanonicalDedupActive): one signed body runs once per block, whatever
+// bytes it was submitted as, and one (signers, nonce) runs once per block.
+type applyDedup struct {
+	canonical   map[string]bool
+	signerNonce map[string]bool
+}
+
+func newApplyDedup() *applyDedup {
+	return &applyDedup{canonical: map[string]bool{}, signerNonce: map[string]bool{}}
+}
+
+// admit records tx and reports whether it may run in this block.
+func (d *applyDedup) admit(tx *OffchainTransaction) (bool, string) {
+	// ToBlock re-encodes the decoded body: the same bytes the signature is
+	// verified over (Verify -> ToBlock), so every malleated encoding of one
+	// signed transaction maps to one key.
+	if blk, err := tx.ToBlock(); err == nil {
+		canon := blk.Cid().String()
+		if d.canonical[canon] {
+			return false, "a second encoding of a transaction already in this block (canonical " + canon + ")"
+		}
+		d.canonical[canon] = true
+	}
+	if len(tx.Headers.RequiredAuths) > 0 {
+		sn := transactionpool.HashKeyAuths(tx.Headers.RequiredAuths) + "#" + strconv.FormatUint(tx.Headers.Nonce, 10)
+		if d.signerNonce[sn] {
+			return false, "a second transaction with the same signers and nonce in this block"
+		}
+		d.signerNonce[sn] = true
+	}
+	return true, ""
 }

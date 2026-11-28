@@ -1186,3 +1186,20 @@ func TssHaltStrictActive(active Version) bool {
 func ActionReportReplayGuardActive(active Version) bool {
 	return Version0_17_0Active(active)
 }
+
+// ApplyCanonicalDedupActive (0.17.0, H7 TX-MALLEABILITY-1 / L2-DOUBLE-EXEC-1 /
+// NONCE-EQUAL-DOUBLE-1) reports whether block apply runs a signed L2
+// transaction at most once per block by its CONTENT: the in-block dedup key is
+// the CID of the canonical re-encoding (the bytes the signature is verified
+// over, OffchainTransaction.ToBlock), not the submitted CID, and a second
+// transaction with the same signer set and nonce in one block is skipped. The
+// decoder accepts non-canonical DAG-CBOR (a non-minimal integer, an
+// indefinite-length map) that re-canonicalises to the signed body, so one
+// signed transaction had several valid submitted CIDs and a rogue producer
+// could list two of them to run the victim's operation twice. Honest producers
+// never list either (they dedup by signer nonce), so this refuses nothing an
+// honest block carries. It changes which listed transactions run, so it is
+// consensus. Resolve `active` at the block's height.
+func ApplyCanonicalDedupActive(active Version) bool {
+	return Version0_17_0Active(active)
+}
