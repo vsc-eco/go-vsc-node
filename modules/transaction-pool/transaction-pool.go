@@ -163,12 +163,8 @@ func (tp *TransactionPool) IngestTx(sTx SerializedVSCTransaction, options ...Ing
 
 	nonce := nonceRecord.Nonce
 
-	if txShell.Headers.Nonce < nonce && nonce != 0 {
-		return nil, fmt.Errorf("nonce too low: %d < %d", txShell.Headers.Nonce, nonce)
-	}
-
-	if txShell.Headers.Nonce > nonce+100 {
-		return nil, fmt.Errorf("nonce incrementing too fast: %d > %d", txShell.Headers.Nonce, nonce+100)
+	if err := nonceWindowError(txShell.Headers.Nonce, nonce); err != nil {
+		return nil, err
 	}
 
 	// Reject if nonce - 1 has not been confirmed (via nonce DB) and does not
@@ -429,7 +425,9 @@ func (tp *TransactionPool) ReceiveTx(p2pMsg p2pMessage) {
 		}
 		confirmedNonce := nonceRecord.Nonce
 
-		if txShell.Headers.Nonce < confirmedNonce && confirmedNonce != 0 {
+		// NEW-EDGE-2 (F05 parity): the same window IngestTx applies, including
+		// the 100-nonce cap gossip did not have (see nonceWindowError).
+		if nonceWindowError(txShell.Headers.Nonce, confirmedNonce) != nil {
 			return
 		}
 
@@ -655,4 +653,24 @@ func makeDIDs(
 	}
 
 	return didBuf, signedByVscDID, nil
+}
+
+// maxPendingNonceAhead is how far past an account's confirmed nonce the pool
+// takes a transaction, by submission and by gossip alike.
+const maxPendingNonceAhead = 100
+
+// nonceWindowError is the pool's nonce window, shared by IngestTx (submitted)
+// and ReceiveTx (gossiped). NEW-EDGE-2: gossip used to skip the upper bound, so
+// one funded key could fill every node's pool with an unbounded pending chain
+// (pending txs reserve no RC, and the producer scans the whole pool every slot:
+// measured 11-10 at ~0.2 ms a tx, 100k = 20 s of a 30 s slot). Pool admission
+// is local, so no consensus gate.
+func nonceWindowError(nonce, confirmed uint64) error {
+	if nonce < confirmed && confirmed != 0 {
+		return fmt.Errorf("nonce too low: %d < %d", nonce, confirmed)
+	}
+	if nonce > confirmed+maxPendingNonceAhead {
+		return fmt.Errorf("nonce incrementing too fast: %d > %d", nonce, confirmed+maxPendingNonceAhead)
+	}
+	return nil
 }
