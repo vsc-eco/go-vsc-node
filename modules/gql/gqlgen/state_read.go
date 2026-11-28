@@ -119,7 +119,7 @@ func (r *queryResolver) getStateByKeysOn(ctx context.Context, contractID string,
 }
 
 // simulateContractCallsOn is simulateContractCalls reading from local.
-func (r *queryResolver) simulateContractCallsOn(ctx context.Context, input SimulateContractCallsInput, local *datalayer.DataLayer) ([]SimulateContractCallResult, error) {
+func (r *queryResolver) simulateContractCallsOn(ctx context.Context, input SimulateContractCallsInput, local *datalayer.DataLayer) (outResults []SimulateContractCallResult, outErr error) {
 	if !simulateRateLimiter.Allow(ctx) {
 		return nil, fmt.Errorf("rate limit exceeded: max %d simulation requests per minute", simulateRateLimit)
 	}
@@ -186,6 +186,14 @@ func (r *queryResolver) simulateContractCallsOn(ctx context.Context, input Simul
 	// Create sessions from live DB state
 	ledgerSession := ledgerSystem.NewSession(r.StateEngine.LedgerState)
 	callSession := contract_session.NewCallSession(local, r.Contracts, r.ContractsState, r.TssKeys, r.TssCommitments, blockHeight, nil)
+	// A dry run never blocks on a stalled database (see CallSession.failFast),
+	// and a run that met a transient DB error is not reported as an answer.
+	callSession.SetFailFast()
+	defer func() {
+		if dbErr := callSession.DbErr(); dbErr != nil {
+			outResults, outErr = nil, fmt.Errorf("node database unavailable, retry the preview: %w", dbErr)
+		}
+	}()
 
 	results := make([]SimulateContractCallResult, 0, len(input.Calls))
 	// What the simulated calls added to each contract's output (DryRunOverBound).

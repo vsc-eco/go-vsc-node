@@ -7,6 +7,7 @@ package contract_execution_context_test
 import (
 	"errors"
 	"testing"
+	"time"
 
 	blockservice "github.com/ipfs/boxo/blockservice"
 	blockstore "github.com/ipfs/boxo/blockstore"
@@ -128,4 +129,30 @@ func TestTssHostCallsSurviveTransientKeyReadError(t *testing.T) {
 func tsskeyOfflineDA() *datalayer.DataLayer {
 	bs := blockstore.NewBlockstore(dsync.MutexWrap(datastore.NewMapDatastore()))
 	return datalayer.NewOffline(merkledag.NewDAGService(blockservice.New(bs, offline.Exchange(bs))))
+}
+
+// Mainnet-conditions check (owner rule 11-28): in a DRY RUN the same transient
+// key read must not block for the length of a DB outage; it fails once and is
+// recorded on the session (the GQL preview then reports "database unavailable").
+func TestTssHostCallsFailFastInDryRun(t *testing.T) {
+	const contractId = "vsc1Vault"
+	active := tss_db.TssKey{Id: contractId + "-main", Status: tss_db.TssKeyActive, PublicKey: "02aa", Algo: "ecdsa"}
+	keys := &flakyTssKeys{MockTssKeysDb: &test_utils.MockTssKeysDb{Keys: map[string]tss_db.TssKey{active.Id: active}}, failNext: 1000}
+	cs := contract_session.NewCallSession(tsskeyOfflineDA(), nil, &test_utils.MockContractStateDb{Outputs: map[string]contracts.ContractOutput{}}, keys, &test_utils.MockTssCommitmentsDb{Commitments: map[string]tss_db.TssCommitment{}}, 0, nil)
+	cs.SetFailFast()
+	c := contract_execution_context.New(contract_execution_context.Environment{ContractId: contractId}, 1000, 100000, 100000, nil, cs, 0)
+	done := make(chan struct{})
+	go func() {
+		c.TssGetKey("main")
+		c.TssKeySign("main", "00")
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("a dry run blocked on a transient TSS key read (would hang every preview during a DB outage)")
+	}
+	if cs.DbErr() == nil {
+		t.Fatal("the dry run's transient DB error was not recorded (the preview would be reported as an answer)")
+	}
 }

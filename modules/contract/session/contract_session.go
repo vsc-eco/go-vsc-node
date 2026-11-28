@@ -41,6 +41,36 @@ type CallSession struct {
 
 	// pending carries the temp contract outputs already produced earlier in the slot.
 	pending map[string]*TempOutput
+
+	// failFast (dry runs, SetFailFast): a transient DB read is tried once and
+	// recorded in dbErr instead of retried until it succeeds. The chain path
+	// must fail-stop (a wrong answer forks the node); a preview must not hang
+	// for the length of a database outage (mainnet-conditions check, 11-28:
+	// an API node with a stalled Mongo would pile up every wallet's dry run).
+	failFast bool
+	dbErr    error
+}
+
+// SetFailFast marks this session as a dry run (see failFast).
+func (cs *CallSession) SetFailFast() { cs.failFast = true }
+
+// DbErr is the first transient DB error a fail-fast session met, if any. A dry
+// run that met one must not be reported as an answer.
+func (cs *CallSession) DbErr() error { return cs.dbErr }
+
+// ReadRetry runs read under the session's DB rule: on the chain path it blocks
+// and retries a transient error until it succeeds (failstop.Retry); in a
+// fail-fast session it tries once and records the error. read must return nil
+// for a deterministic outcome (a genuine miss) and the error only for a
+// transient failure.
+func (cs *CallSession) ReadRetry(what string, read func() error) {
+	if cs.failFast {
+		if err := read(); err != nil && cs.dbErr == nil {
+			cs.dbErr = fmt.Errorf("%s: %w", what, err)
+		}
+		return
+	}
+	failstop.Retry(what, read)
 }
 
 // Create a new contract call session for a transaction.
@@ -89,7 +119,7 @@ func (cs *CallSession) GetContractSession(contractId string) *ContractSession {
 			// undecodable (identical on every node) still means empty, as before.
 			var lastOutput contracts.ContractOutput
 			var err error
-			failstop.Retry("contractState.GetLastOutputStrict("+contractId+")", func() error {
+			cs.ReadRetry("contractState.GetLastOutputStrict("+contractId+")", func() error {
 				lastOutput, err = cs.stateDb.GetLastOutputStrict(contractId, cs.lastBh)
 				if err != nil && !failstop.IsDeterministicMiss(err) {
 					return err

@@ -1045,7 +1045,7 @@ func (ctx *contractExecutionContext) TssCreateKey(keyId string, keyType string, 
 	}
 
 	fullKey := ctx.env.ContractId + "-" + keyId
-	_, err := findTssKeyOrBlock(ctx.callSession.TssKeys, fullKey)
+	_, err := findTssKeyOrBlock(ctx.callSession, fullKey)
 
 	if err == mongo.ErrNoDocuments {
 		ctx.callSession.AppendTssLog(ctx.env.ContractId, tss_db.TssOp{
@@ -1064,7 +1064,7 @@ func (ctx *contractExecutionContext) TssCreateKey(keyId string, keyType string, 
 
 func (ctx *contractExecutionContext) TssRenewKey(keyId string, additionalEpochs uint64) result.Result[string] {
 	fullKey := ctx.env.ContractId + "-" + keyId
-	key, err := findTssKeyOrBlock(ctx.callSession.TssKeys, fullKey)
+	key, err := findTssKeyOrBlock(ctx.callSession, fullKey)
 
 	if err == mongo.ErrNoDocuments {
 		return result.Err[string](errors.New("key not found"))
@@ -1093,7 +1093,7 @@ func (ctx *contractExecutionContext) TssRenewKey(keyId string, additionalEpochs 
 func (ctx *contractExecutionContext) TssGetKey(keyId string) result.Result[string] {
 	fullKey := ctx.env.ContractId + "-" + keyId
 
-	tssKey, err := findTssKeyOrBlock(ctx.callSession.TssKeys, fullKey)
+	tssKey, err := findTssKeyOrBlock(ctx.callSession, fullKey)
 
 	var status string
 	if err == mongo.ErrNoDocuments {
@@ -1143,10 +1143,14 @@ func (ctx *contractExecutionContext) TssGetKey(keyId string) result.Result[strin
 // returns what the data says. "Not found" (mongo.ErrNoDocuments) and a decode
 // failure are the same on every node and are returned unchanged. A healthy
 // node's answers are byte-identical to before.
-func findTssKeyOrBlock(keys tss_db.TssKeys, fullKey string) (tss_db.TssKey, error) {
+// In a dry run (cs.SetFailFast) the read is tried once: a transient error is
+// returned (the host call then fails) and recorded on the session, so the
+// preview reports "node database unavailable" instead of hanging.
+func findTssKeyOrBlock(cs *contract_session.CallSession, fullKey string) (tss_db.TssKey, error) {
 	var key tss_db.TssKey
 	var miss error
-	failstop.Retry("TssKeys.FindKey("+fullKey+")", func() error {
+	keys := cs.TssKeys
+	cs.ReadRetry("TssKeys.FindKey("+fullKey+")", func() error {
 		k, err := keys.FindKey(fullKey)
 		if err != nil && !failstop.IsDeterministicMiss(err) {
 			return err
@@ -1154,6 +1158,9 @@ func findTssKeyOrBlock(keys tss_db.TssKeys, fullKey string) (tss_db.TssKey, erro
 		key, miss = k, err
 		return nil
 	})
+	if miss == nil && key.Id == "" && cs.DbErr() != nil {
+		return key, cs.DbErr()
+	}
 	return key, miss
 }
 
@@ -1202,7 +1209,7 @@ func keyResharedSinceKeygen(commitments tss_db.TssCommitments, keyId string, key
 func (ctx *contractExecutionContext) TssKeySign(keyId string, msg string) result.Result[string] {
 	fullKey := ctx.env.ContractId + "-" + keyId
 
-	keyInfo, err := findTssKeyOrBlock(ctx.callSession.TssKeys, fullKey)
+	keyInfo, err := findTssKeyOrBlock(ctx.callSession, fullKey)
 
 	if err == mongo.ErrNoDocuments {
 		tssLog.Verbose("key sign rejected: key not found", "keyId", fullKey)
