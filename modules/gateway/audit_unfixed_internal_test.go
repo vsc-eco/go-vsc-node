@@ -195,19 +195,22 @@ func TestAuditFixed_S7_ValidateMessageGatesSignRequests(t *testing.T) {
 			want: true,
 		},
 		{
-			// Non-sign_request types are deliberately NOT gated here (p2p.go:46
-			// returns true). Pinned so that if that ever changes it is a
-			// deliberate decision and not an accident.
-			name: "sign_response is not gated by this check",
+			// NEW-GW-5: sign_response is gated by its own check (registered
+			// witness author + per-author cap, nev_gw5_flood_test.go). With no
+			// witness map built yet it FAILS OPEN, so a fresh node never drops
+			// honest signatures.
+			name: "sign_response with no witness map yet is admitted (fail open)",
 			from: peer.ID(""),
 			msg:  p2pMessage{Type: "sign_response", Data: `{"tx_id":"x","sig":"y"}`},
 			want: true,
 		},
 		{
-			name: "unknown type is not gated by this check",
+			// NEW-GW-5: the topic carries only sign_request / sign_response;
+			// anything else is dropped at the validator (was admitted).
+			name: "unknown type is REJECTED",
 			from: peer.ID("anyone"),
 			msg:  p2pMessage{Type: "garbage", Op: "garbage", Data: "garbage"},
-			want: true,
+			want: false,
 		},
 	}
 

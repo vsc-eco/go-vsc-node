@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"vsc-node/modules/common"
 	libp2p "vsc-node/modules/p2p"
+	"vsc-node/modules/p2p/admission"
 
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -36,16 +37,56 @@ type p2pSpec struct {
 // ValidateMessage rejects sign_request messages from peers not in the current
 // election. Prevents unauthenticated peers from triggering expensive signing
 // work on every witness (finding S7).
+//
+// NEW-GW-5 (SIGN-RESPONSE-FLOOD-FREEZE): sign_response used to be admitted from
+// ANY peer at any rate. A devnet rogue witness sending ~7,500 junk responses/s
+// kept every node's handler busy and froze Hive payouts for as long as it
+// flooded (baseline paid in 1m25s; flooded: not paid in 6 min). Now a
+// sign_response must be authored (StrictSign: msg.GetFrom() cannot be spoofed;
+// relays forward the author unchanged) by a registered witness, and each
+// author is rate capped. An honest member answers one sign_request per batch
+// (at most a few a minute); the cap is far above that. Before this node has
+// built its election map (nil) a sign_response is still admitted, as before,
+// so a node that just started never drops honest signatures; HandleMessage
+// then takes at most ONE response per author per txId (signer dedup), so even
+// an admitted flooder costs the collector one verification per batch.
 func (s p2pSpec) ValidateMessage(ctx context.Context, from peer.ID, msg *pubsub.Message, parsedMsg p2pMessage) bool {
-	if parsedMsg.Type == "sign_request" {
+	switch parsedMsg.Type {
+	case "sign_request":
+		if !signRequestLimiter.Allow(msg.GetFrom(), 1) {
+			return false
+		}
 		allowed := s.ms.electionPeerIDs.Load()
 		if allowed == nil {
 			return false
 		}
 		return (*allowed)[from.String()]
+	case "sign_response":
+		author := msg.GetFrom()
+		if !signResponseLimiter.Allow(author, 1) {
+			return false
+		}
+		// Any REGISTERED witness, not only the current election: the signers
+		// that count are the holders of the gateway's current keys, which stay
+		// the old committee's until a key rotation lands, and that rotation
+		// itself needs their signatures. Restricting to the current election
+		// could wedge the gateway after a committee change.
+		allowed := s.ms.witnessPeerIDs.Load()
+		if allowed == nil {
+			return true
+		}
+		return (*allowed)[author.String()]
 	}
-	return true
+	return false
 }
+
+// Per-author caps for the gateway topic (ValidateMessage). An honest leader
+// sends a sign_request per batch (actions, rotation, fr_sync: a few a minute)
+// and an honest member one sign_response per request.
+var (
+	signRequestLimiter  = admission.NewLimiter(1, 30)
+	signResponseLimiter = admission.NewLimiter(1, 30)
+)
 
 func (s p2pSpec) HandleMessage(ctx context.Context, from peer.ID, msg p2pMessage, send libp2p.SendFunc[p2pMessage]) error {
 	if msg.Type == "sign_request" {
@@ -213,6 +254,11 @@ func (s p2pSpec) HandleMessage(ctx context.Context, from peer.ID, msg p2pMessage
 		// reader. Dropping a late signature is harmless — collection is
 		// best-effort and the action is retried on the next tick.
 		if ch := s.ms.getMsgChan(signResp.TxId); ch != nil {
+			// NEW-GW-5: one response per author per txId reaches the
+			// collector, however many that author sends.
+			if !sigRespSeen.First(signResp.TxId, from) {
+				return nil
+			}
 			select {
 			case ch <- &msg:
 			default:

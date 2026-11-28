@@ -28,6 +28,7 @@ import (
 	"vsc-node/modules/db/vsc/witnesses"
 	blockconsumer "vsc-node/modules/hive/block-consumer"
 	libp2p "vsc-node/modules/p2p"
+	"vsc-node/modules/p2p/admission"
 	stateEngine "vsc-node/modules/state-processing"
 
 	"github.com/chebyrash/promise"
@@ -71,7 +72,12 @@ type MultiSig struct {
 
 	bh uint64
 
-	electionPeerIDs   atomic.Pointer[map[string]bool]
+	electionPeerIDs atomic.Pointer[map[string]bool]
+	// witnessPeerIDs: peer ids of every registered witness (NEW-GW-5 gate on
+	// sign_response; see p2p.go ValidateMessage). Rebuilt every ACTION_INTERVAL.
+	witnessPeerIDs atomic.Pointer[map[string]bool]
+	// sigRespSeen admits one sign_response per author per txId (NEW-GW-5).
+	sigRespSeen       *admission.Seen
 	lastElectionEpoch uint64
 
 	// leading counts the rotation / actions / fr-sync rounds this node is leading
@@ -140,6 +146,7 @@ func (ms *MultiSig) deleteMsgChan(txId string) {
 	ms.msgMu.Lock()
 	delete(ms.msgChan, txId)
 	ms.msgMu.Unlock()
+	sigRespSeen.Forget(txId)
 }
 
 func (ms *MultiSig) Start() *promise.Promise[any] {
@@ -220,17 +227,38 @@ func (ms *MultiSig) BlockTick(bh uint64, headHeight *uint64) {
 	}
 
 	if ms.electionPeerIDs.Load() == nil || bh%ACTION_INTERVAL == 0 {
+		// Rebuilt every ACTION_INTERVAL, not only when the epoch changes, so a
+		// member whose node re-announced a new peer id mid-epoch is admitted
+		// again within a minute (sign_request AND, since NEW-GW-5,
+		// sign_response depend on this map). A witness read error keeps the
+		// previous map rather than storing one with that member missing.
 		election, err := ms.electionDb.GetElectionByHeight(bh)
-		if err == nil && election.Epoch != ms.lastElectionEpoch {
+		if err == nil {
 			peerIDs := make(map[string]bool, len(election.Members))
+			readErr := false
 			for _, member := range election.Members {
-				w, _ := ms.witnessDb.GetWitnessAtHeight(member.Account, &bh)
+				w, werr := ms.witnessDb.GetWitnessAtHeight(member.Account, &bh)
+				if werr != nil {
+					readErr = true
+					break
+				}
 				if w != nil && w.PeerId != "" {
 					peerIDs[w.PeerId] = true
 				}
 			}
-			ms.electionPeerIDs.Store(&peerIDs)
-			ms.lastElectionEpoch = election.Epoch
+			if !readErr && (len(peerIDs) > 0 || ms.electionPeerIDs.Load() == nil) {
+				ms.electionPeerIDs.Store(&peerIDs)
+				ms.lastElectionEpoch = election.Epoch
+			}
+		}
+		if all, werr := ms.witnessDb.GetWitnessesAtBlockHeight(bh); werr == nil && len(all) > 0 {
+			wp := make(map[string]bool, len(all))
+			for _, w := range all {
+				if w.PeerId != "" {
+					wp[w.PeerId] = true
+				}
+			}
+			ms.witnessPeerIDs.Store(&wp)
 		}
 	}
 
@@ -1239,3 +1267,8 @@ func New(
 		msgChan: make(map[string]chan *p2pMessage),
 	}
 }
+
+// sigRespSeen admits one sign_response per author per txId to the collector
+// (NEW-GW-5). Package-level: txIds are unique per batch, and a process runs
+// one gateway.
+var sigRespSeen = admission.NewSeen()

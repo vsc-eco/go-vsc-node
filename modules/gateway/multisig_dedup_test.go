@@ -3,9 +3,9 @@ package gateway
 import (
 	"testing"
 
+	"vsc-node/lib/test_utils"
 	systemconfig "vsc-node/modules/common/system-config"
 	ledgerDb "vsc-node/modules/db/vsc/ledger"
-	"vsc-node/lib/test_utils"
 
 	"github.com/vsc-eco/hivego"
 )
@@ -35,8 +35,8 @@ func (stubHiveCreator) MakeTransaction(_ []hivego.HiveOperation) hivego.HiveTran
 	return hivego.HiveTransaction{}
 }
 func (stubHiveCreator) PopulateSigningProps(_ *hivego.HiveTransaction, _ []int) error { return nil }
-func (stubHiveCreator) Sign(_ hivego.HiveTransaction) (string, error)                { return "sig", nil }
-func (stubHiveCreator) Broadcast(_ hivego.HiveTransaction) (string, error)           { return "txid", nil }
+func (stubHiveCreator) Sign(_ hivego.HiveTransaction) (string, error)                 { return "sig", nil }
+func (stubHiveCreator) Broadcast(_ hivego.HiveTransaction) (string, error)            { return "txid", nil }
 
 // TestExecuteActionsDoesNotMutateDB guards the cosigner split-brain fix.
 // executeActions is called by BOTH the action leader (TickActions) and every

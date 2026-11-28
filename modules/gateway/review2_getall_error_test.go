@@ -30,4 +30,3 @@ func TestSyncBalanceReturnsErrorOnGetAllFailure(t *testing.T) {
 		t.Fatalf("expected 'balance enumeration failed', got %q", err.Error())
 	}
 }
-

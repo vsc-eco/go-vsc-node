@@ -74,19 +74,22 @@ type StateEngine struct {
 	da    *DataLayer.DataLayer
 
 	//db access
-	witnessDb      witnesses.Witnesses
-	electionDb     elections.Elections
-	contractDb     contracts.Contracts
-	contractState  contracts.ContractState
-	txDb           transactions.Transactions
-	hiveBlocks     hive_blocks.HiveBlocks
-	vscBlocks      vscBlocks.VscBlocks
-	claimDb        ledgerDb.InterestClaims
-	rcDb           rcDb.RcDb
-	nonceDb        nonces.Nonces
-	tssRequests    tss_db.TssRequests
-	tssKeys        tss_db.TssKeys
-	tssCommitments tss_db.TssCommitments
+	witnessDb  witnesses.Witnesses
+	electionDb elections.Elections
+	// electionStoredEpoch: epoch+1 of the last election stored (atomic, read
+	// by the p2p flood guards; see ElectionsStoredMark).
+	electionStoredEpoch atomic.Uint64
+	contractDb          contracts.Contracts
+	contractState       contracts.ContractState
+	txDb                transactions.Transactions
+	hiveBlocks          hive_blocks.HiveBlocks
+	vscBlocks           vscBlocks.VscBlocks
+	claimDb             ledgerDb.InterestClaims
+	rcDb                rcDb.RcDb
+	nonceDb             nonces.Nonces
+	tssRequests         tss_db.TssRequests
+	tssKeys             tss_db.TssKeys
+	tssCommitments      tss_db.TssCommitments
 	// heldShareCheck overrides heldShareOfFundedVault (POA-1) in tests; nil in
 	// production.
 	heldShareCheck func(account string, height uint64) (bool, error)

@@ -2,6 +2,7 @@ package state_engine
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -9,6 +10,8 @@ import (
 	"vsc-node/modules/common/params"
 	"vsc-node/modules/db/vsc/consensus_state"
 	"vsc-node/modules/db/vsc/elections"
+
+	"github.com/libp2p/go-libp2p/core/peer"
 )
 
 func isRecoveryAllowlistedCustomJSON(id string) bool {
@@ -326,6 +329,7 @@ func (se *StateEngine) electionAtHeight(height uint64) (elections.ElectionResult
 // schedule-memo hits into recomputes (still correct) until the next successful
 // store.
 func (se *StateEngine) onElectionStored(elecResult elections.ElectionResult) {
+	se.electionStoredEpoch.Store(elecResult.Epoch + 1)
 	se.scheduleRoundStart = 0
 	se.scheduleCached = nil
 	se.latestElectionEpoch = elecResult.Epoch
@@ -743,4 +747,56 @@ func firstHiveAuth(auths []string) string {
 // is informational and not coordinated).
 func coordinationTarget(v consensusversion.Version) consensusversion.Version {
 	return consensusversion.Version{Major: v.Major, Consensus: v.Consensus}
+}
+
+// ElectionMemberPeers maps the libp2p peer id of every member of the election
+// in force at bh to its Hive account, from chain state (the election and the
+// witness table at bh). Topic validators use it to bind an authenticated
+// pubsub author to the account a message claims to come from (H21 / NEW-GW-5
+// flood guard, modules/p2p/admission). A read error returns it, and the
+// caller keeps its previous map; a member with no witness record or no peer id
+// is simply absent.
+func (se *StateEngine) ElectionMemberPeers(bh uint64) (map[peer.ID]string, error) {
+	if se == nil || se.electionDb == nil || se.witnessDb == nil {
+		return nil, fmt.Errorf("state engine not wired")
+	}
+	election, err := se.electionDb.GetElectionByHeight(bh)
+	if err != nil {
+		return nil, err
+	}
+	members := election.Members
+	// The previous committee too: around an election both sign and produce
+	// (the new one from its first slot, the old one finishing its own), and a
+	// rebuild can trail the switch by a few blocks.
+	if election.BlockHeight > 0 {
+		if prev, perr := se.electionDb.GetElectionByHeight(election.BlockHeight - 1); perr == nil {
+			members = append(append([]elections.ElectionMember{}, members...), prev.Members...)
+		}
+	}
+	out := make(map[peer.ID]string, len(members))
+	for _, member := range members {
+		w, err := se.witnessDb.GetWitnessAtHeight(member.Account, &bh)
+		if err != nil {
+			return nil, err
+		}
+		if w == nil || w.PeerId == "" {
+			continue
+		}
+		id, err := peer.Decode(w.PeerId)
+		if err != nil {
+			continue
+		}
+		out[id] = member.Account
+	}
+	return out, nil
+}
+
+// ElectionsStoredMark changes whenever this node stores a new election
+// (0 until the first). Readers on other goroutines (topic flood guards) use it
+// to rebuild their member maps at once instead of on their next interval.
+func (se *StateEngine) ElectionsStoredMark() uint64 {
+	if se == nil {
+		return 0
+	}
+	return se.electionStoredEpoch.Load()
 }

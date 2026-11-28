@@ -7,6 +7,7 @@ import (
 	"vsc-node/modules/common"
 
 	libp2p "vsc-node/modules/p2p"
+	"vsc-node/modules/p2p/admission"
 
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -30,10 +31,54 @@ type p2pSpec struct {
 	bp   *BlockProducer
 }
 
-func (p2pSpec) ValidateMessage(ctx context.Context, from peer.ID, msg *pubsub.Message, parsedMsg p2pMessage) bool {
-	// Can add a blacklist for spammers or ignore previously seen messages.
-	return true
+// ValidateMessage is the block topic's flood guard (H21 BLOCK-TOPIC-FLOOD-1).
+//
+// Before it, every message was admitted and relayed, and the `producer` /
+// `account` fields are unsigned, so any peer could send blocks "from" the
+// scheduled producer for a future slot: each one held a pubsub dispatch slot
+// for up to 10 s in HandleBlockMsg's wait, and at the topic's 256-slot cap
+// pubsub drops everything, honest blocks and block_sigs included.
+//
+// Now: (1) a per-author rate cap (an honest producer sends one block per slot,
+// an honest signer one block_sig per slot, ~one per 30 s; the caps are 15-30x
+// that); (2) once this node has built the election member map, the
+// authenticated author (StrictSign, msg.GetFrom()) must be the member whose
+// account the message names: `producer` for a block, `account` for a
+// block_sig. Until the map exists the old behaviour holds (fail open). It only
+// drops messages; it decides nothing a block's CID depends on.
+func (s p2pSpec) ValidateMessage(ctx context.Context, from peer.ID, msg *pubsub.Message, parsedMsg p2pMessage) bool {
+	if s.bp == nil {
+		return true
+	}
+	author := msg.GetFrom()
+	var claimed string
+	switch parsedMsg.Type {
+	case "block":
+		if !blockMsgLimiter.Allow(author, 1) {
+			return false
+		}
+		claimed, _ = parsedMsg.Data["producer"].(string)
+	case "block_sig":
+		if !blockSigLimiter.Allow(author, 1) {
+			return false
+		}
+		claimed, _ = parsedMsg.Data["account"].(string)
+	default:
+		return false
+	}
+	account, member, known := s.bp.memberPeers.Lookup(author)
+	if !known {
+		return true
+	}
+	return member && account == claimed
 }
+
+// Per-author caps for the block topic (see ValidateMessage). Package-level so
+// every service instance in a process shares one budget per author.
+var (
+	blockMsgLimiter = admission.NewLimiter(0.5, 20)
+	blockSigLimiter = admission.NewLimiter(1, 30)
+)
 
 func (s p2pSpec) HandleMessage(
 	ctx context.Context,
