@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -374,6 +375,9 @@ type Streamer struct {
 	streamExited  chan struct{}
 	trackerExited chan struct{}
 	started       bool
+	// crossCheckUnavailable counts consecutive batches whose second-provider
+	// fetch failed outright (H4 degraded mode, see crossCheckBatch).
+	crossCheckUnavailable int
 }
 
 // ===== streamer =====
@@ -585,6 +589,25 @@ func (s *Streamer) streamBlocks() {
 				case <-s.ctx.Done():
 					return
 				case <-time.After(MinTimeBetweenBlockBatchFetches + 3*time.Second):
+				}
+				continue
+			}
+
+			// H4 HIVE-L1-TRUST-1 (row 10, devnet-proven: a lying API made a node
+			// credit a deposit that exists on no chain): a batch that carries
+			// Magi operations is stored only when a SECOND provider returns the
+			// same block ids, transaction ids and Magi operations (hivego rotates
+			// to the next configured provider on every call). A forgery then
+			// needs two colluding providers. A disagreement is retried (the
+			// rotation reaches two honest providers); only a second provider that
+			// cannot be reached at all, CrossCheckMaxUnavailable times in a row,
+			// lets the batch through on one provider, with an ERROR.
+			if ok, err := s.crossCheckBatch(startBlock, blocks); !ok {
+				vlog.Error("block batch not confirmed by a second provider; retrying", "startBlock", startBlock, "err", err)
+				select {
+				case <-s.ctx.Done():
+					return
+				case <-time.After(MinTimeBetweenBlockBatchFetches + time.Second):
 				}
 				continue
 			}
@@ -895,4 +918,88 @@ func (s *Streamer) validateBatch(startBlock uint64, blocks []hivego.Block) error
 		prevId = b.BlockID
 	}
 	return nil
+}
+
+// CrossCheckMaxUnavailable: consecutive batches whose second-provider fetch
+// fails outright before a batch is accepted on one provider alone (~20 s of
+// retries at the 1 s backoff). Bounds the stall when every other provider is
+// down; a provider that answers but DISAGREES never counts toward it.
+var CrossCheckMaxUnavailable = 20
+
+// CrossCheckEnabled turns the second-provider check on (H4). Off in in-process
+// tests that use a single mock provider; production and devnet (several
+// hived / one hived, which agrees with itself) keep it on.
+var CrossCheckEnabled = true
+
+// crossCheckBatch re-fetches the batch from the next provider when it carries
+// Magi operations and compares block ids, transaction ids and the Magi
+// operations themselves. Returns ok=false to make the caller retry.
+func (s *Streamer) crossCheckBatch(startBlock uint64, blocks []hivego.Block) (bool, error) {
+	if !CrossCheckEnabled || !s.batchHasMagiOps(blocks) {
+		return true, nil
+	}
+	second, err := s.fetchBlockBatch(startBlock, uint64(len(blocks)))
+	if err != nil || len(second) != len(blocks) {
+		s.crossCheckUnavailable++
+		if s.crossCheckUnavailable >= CrossCheckMaxUnavailable {
+			vlog.Error("H4: no second provider could confirm this batch; accepting it on ONE provider (degraded)", "startBlock", startBlock, "attempts", s.crossCheckUnavailable, "err", err)
+			s.crossCheckUnavailable = 0
+			return true, nil
+		}
+		if err == nil {
+			err = fmt.Errorf("second provider returned %d blocks, want %d", len(second), len(blocks))
+		}
+		return false, err
+	}
+	s.crossCheckUnavailable = 0
+	for i := range blocks {
+		a, b := blocks[i], second[i]
+		if a.BlockID != b.BlockID {
+			return false, fmt.Errorf("block #%d: providers disagree on the block id (%s vs %s)", a.BlockNumber, a.BlockID, b.BlockID)
+		}
+		if strings.Join(a.TransactionIds, ",") != strings.Join(b.TransactionIds, ",") {
+			return false, fmt.Errorf("block #%d: providers disagree on the transaction ids", a.BlockNumber)
+		}
+		if len(a.Transactions) != len(b.Transactions) {
+			return false, fmt.Errorf("block #%d: providers disagree on the transaction count", a.BlockNumber)
+		}
+		for t := range a.Transactions {
+			if !s.txHasMagiOps(a.Transactions[t], uint64(a.BlockNumber)) && !s.txHasMagiOps(b.Transactions[t], uint64(b.BlockNumber)) {
+				continue
+			}
+			ja, _ := json.Marshal(a.Transactions[t].Operations)
+			jb, _ := json.Marshal(b.Transactions[t].Operations)
+			if string(ja) != string(jb) {
+				return false, fmt.Errorf("block #%d tx %d: providers disagree on its operations", a.BlockNumber, t)
+			}
+		}
+	}
+	return true, nil
+}
+
+func (s *Streamer) batchHasMagiOps(blocks []hivego.Block) bool {
+	for _, b := range blocks {
+		for _, tx := range b.Transactions {
+			if s.txHasMagiOps(tx, uint64(b.BlockNumber)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// txHasMagiOps runs the streamer's own filters (the ones storeBlocks uses) on
+// a scratch BlockParams.
+func (s *Streamer) txHasMagiOps(tx hivego.Transaction, height uint64) bool {
+	for _, op := range tx.Operations {
+		if len(op.Type) > 10 && op.Type[len(op.Type)-10:] == "_operation" {
+			op.Type = op.Type[:len(op.Type)-10]
+		}
+		for _, f := range s.filters {
+			if f(op, &BlockParams{BlockHeight: height}) {
+				return true
+			}
+		}
+	}
+	return false
 }
