@@ -14,6 +14,11 @@ func TestIntentLimitsStrictFrom017(t *testing.T) {
 		{"control: 10.000 HBD refuses 50 HBD", "10.000", "50000", false, false},
 		{"scale: user reads 10.0000 as 10 HBD, contract draws 50 HBD", "10.0000", "50000", true, false},
 		{"overflow: an int64-overflowing limit was UNLIMITED", "99999999999999999999.000", "1000", true, false},
+		// Altera's real shapes stay byte-for-byte the same: add-liquidity sends
+		// base units as an integer string, swaps send the 3-decimal amount.
+		{"altera liquidity: \"50000\" base units allows 50 HBD", "50000", "50000", true, true},
+		{"altera liquidity: \"50000\" base units refuses 50.001 HBD", "50000", "50001", false, false},
+		{"altera swap: \"4.395\" allows 4.395 HBD", "4.395", "4395", true, true},
 	}
 	for _, c := range []uint64{16, 17} {
 		for _, r := range rows {

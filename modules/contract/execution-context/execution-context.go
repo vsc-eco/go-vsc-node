@@ -191,9 +191,9 @@ func New(
 // the limit's precision was read from the STRING, so "10.0000" HBD (a user
 // reading 10 HBD) allowed 100 HBD; and a limit that overflowed int64 parsed to
 // MaxInt64 (the ParseInt error was dropped) = an UNLIMITED pull. From the line
-// a hive/hbd limit always uses the asset's own 3 decimals (a `decimals` arg
-// must say 3, or the intent is ignored), extra fractional digits are refused,
-// and an unparseable or overflowing limit allows nothing.
+// a hive/hbd limit whose precision exceeds the asset's 3 decimals allows
+// nothing, and an unparseable or overflowing limit allows nothing; every other
+// limit parses exactly as before.
 func (ctx *contractExecutionContext) parseIntentLimits() {
 	seenTypes := make(map[string]bool)
 	for _, intent := range ctx.env.Intents {
@@ -222,15 +222,24 @@ func (ctx *contractExecutionContext) parseIntentLimits() {
 		}
 		seenTypes[key] = true
 		if ctx.strictIntentLimits && (token == "hive" || token == "hbd") {
-			var val int64
-			frac := ""
-			if i := strings.IndexByte(limit, '.'); i >= 0 {
-				frac = limit[i+1:]
+			// Same parse as before in every case but the two defects: the
+			// effective precision (the `decimals` arg, else the string's own
+			// fractional digits) may not exceed the asset's 3 decimals, and a
+			// parse error / overflow allows nothing. An integer string keeps
+			// meaning base units (Altera's add-liquidity sends "50000" for 50
+			// HBD); "4.395" keeps meaning 4.395.
+			precision := decimals
+			if precision < 0 {
+				precision = 0
+				if i := strings.IndexByte(limit, '.'); i >= 0 {
+					precision = len(limit) - i - 1
+				}
 			}
-			if (hasDecimals && decimals != 3) || len(frac) > 3 {
-				val = 0
-			} else if v, err := common.ParseDecimalsToBaseUnits(limit, 3); err == nil && v >= 0 {
-				val = v
+			var val int64
+			if precision <= 3 {
+				if v, err := common.ParseDecimalsToBaseUnits(limit, decimals); err == nil && v >= 0 {
+					val = v
+				}
 			}
 			ctx.tokenLimits[token] = &val
 			continue
