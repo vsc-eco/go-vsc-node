@@ -1241,3 +1241,13 @@ func WithdrawHivePayableActive(active Version) bool {
 func TssContentSessionIdsActive(active Version) bool {
 	return Version0_17_0Active(active)
 }
+
+// IntentLimitsStrictActive (0.17.0, INTENT-LIMIT-SCALE-1 / -OVERFLOW-UNLIMITED-1)
+// reports whether a transfer.allow limit for hive/hbd is read at the asset's own
+// 3 decimals (more fractional digits, or a `decimals` arg other than 3, allows
+// nothing) and an unparseable or overflowing limit allows nothing. Below the
+// line "10.0000" HBD allowed 100 HBD and an int64 overflow allowed everything.
+// It changes which pulls succeed, so it is consensus.
+func IntentLimitsStrictActive(active Version) bool {
+	return Version0_17_0Active(active)
+}

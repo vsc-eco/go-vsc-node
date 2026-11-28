@@ -64,6 +64,8 @@ type contractExecutionContext struct {
 	// per tx like ioWriteRcCost and carried into nested calls; off, a context
 	// stores values and keys of any size, as before.
 	stateSizeBound bool
+	// strictIntentLimits: 0.17.0 rows 19/63 (WithStrictIntentLimits).
+	strictIntentLimits bool
 	// nestedCallOverhead: 0.17.0, gas added to every contracts.call
 	// (params.NESTED_CALL_OVERHEAD_GAS; 0 before the line).
 	nestedCallOverhead uint
@@ -162,37 +164,7 @@ func New(
 	recursionDepth int,
 	opts ...Option,
 ) ContractExecutionContext {
-	seenTypes := make(map[string]bool)
 	tokenLimits := make(map[string]*int64)
-
-	for _, intent := range env.Intents {
-		if intent.Type == "transfer.allow" {
-			limit, ok := intent.Args["limit"]
-			if !ok {
-				continue
-			}
-			token, ok := intent.Args["token"]
-			if !ok {
-				continue
-			}
-			decimals := -1
-			decimalsStr, ok := intent.Args["decimals"]
-			if ok {
-				dec, err := strconv.Atoi(decimalsStr)
-				if err == nil {
-					decimals = dec
-				}
-			}
-			key := intent.Type + "-" + token
-			seen := seenTypes[key]
-			if seen {
-				continue
-			}
-			seenTypes[key] = true
-			val, _ := common.ParseDecimalsToBaseUnits(limit, decimals)
-			tokenLimits[token] = &val
-		}
-	}
 	ctx := &contractExecutionContext{
 		ledger:          ledger,
 		env:             env,
@@ -207,7 +179,65 @@ func New(
 	for _, opt := range opts {
 		opt(ctx)
 	}
+	ctx.parseIntentLimits()
 	return ctx
+}
+
+// parseIntentLimits turns the call's transfer.allow intents into per-token
+// pull limits. Runs after the options so it sees the 0.17.0 rule.
+//
+// INTENT-LIMIT-SCALE-1 / INTENT-LIMIT-OVERFLOW-UNLIMITED-1 (rows 19, 63,
+// 0.17.0 consensusversion.IntentLimitsStrictActive): without a `decimals` arg
+// the limit's precision was read from the STRING, so "10.0000" HBD (a user
+// reading 10 HBD) allowed 100 HBD; and a limit that overflowed int64 parsed to
+// MaxInt64 (the ParseInt error was dropped) = an UNLIMITED pull. From the line
+// a hive/hbd limit always uses the asset's own 3 decimals (a `decimals` arg
+// must say 3, or the intent is ignored), extra fractional digits are refused,
+// and an unparseable or overflowing limit allows nothing.
+func (ctx *contractExecutionContext) parseIntentLimits() {
+	seenTypes := make(map[string]bool)
+	for _, intent := range ctx.env.Intents {
+		if intent.Type != "transfer.allow" {
+			continue
+		}
+		limit, ok := intent.Args["limit"]
+		if !ok {
+			continue
+		}
+		token, ok := intent.Args["token"]
+		if !ok {
+			continue
+		}
+		decimals := -1
+		decimalsStr, hasDecimals := intent.Args["decimals"]
+		if hasDecimals {
+			dec, err := strconv.Atoi(decimalsStr)
+			if err == nil {
+				decimals = dec
+			}
+		}
+		key := intent.Type + "-" + token
+		if seenTypes[key] {
+			continue
+		}
+		seenTypes[key] = true
+		if ctx.strictIntentLimits && (token == "hive" || token == "hbd") {
+			var val int64
+			frac := ""
+			if i := strings.IndexByte(limit, '.'); i >= 0 {
+				frac = limit[i+1:]
+			}
+			if (hasDecimals && decimals != 3) || len(frac) > 3 {
+				val = 0
+			} else if v, err := common.ParseDecimalsToBaseUnits(limit, 3); err == nil && v >= 0 {
+				val = v
+			}
+			ctx.tokenLimits[token] = &val
+			continue
+		}
+		val, _ := common.ParseDecimalsToBaseUnits(limit, decimals)
+		ctx.tokenLimits[token] = &val
+	}
 }
 
 // Option mutates a fresh contractExecutionContext during construction.
@@ -318,6 +348,12 @@ func WithIoWriteRcCost(cost int) Option {
 // (consensusversion.PullRequiresCallerActiveAuthActive, NEW-GW-3).
 func WithPullRequiresCallerActive(active bool) Option {
 	return func(ctx *contractExecutionContext) { ctx.pullRequiresCallerActive = active }
+}
+
+// WithStrictIntentLimits applies 0.17.0's intent-limit rules
+// (consensusversion.IntentLimitsStrictActive, rows 19 / 63).
+func WithStrictIntentLimits(active bool) Option {
+	return func(ctx *contractExecutionContext) { ctx.strictIntentLimits = active }
 }
 
 // WithNestedCallOverhead charges params.NESTED_CALL_OVERHEAD_GAS per
@@ -903,7 +939,8 @@ func (ctx *contractExecutionContext) ContractCall(
 				// NEW-GW-3: the nested context's caller is "contract:...", which
 				// the rule exempts, but carry the flag so depth never changes it.
 				WithPullRequiresCallerActive(ctx.pullRequiresCallerActive),
-				WithNestedCallOverhead(ctx.nestedCallOverhead > 0))
+				WithNestedCallOverhead(ctx.nestedCallOverhead > 0),
+				WithStrictIntentLimits(ctx.strictIntentLimits))
 
 			callPayload := payload
 			json.Unmarshal([]byte(payloadJson), &callPayload)
