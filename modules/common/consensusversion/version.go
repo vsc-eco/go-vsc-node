@@ -195,9 +195,21 @@ import (
 //     phase (NEW-GW-3 pull auth, H7 canonical dedup, report-replay guard,
 //     C-13 halt, nested-call overhead, withdraw payability, TSS content
 //     session ids). Inert until 0.17.0 is chain-active.
+//   - 0.18.0 (consensusversion.V0_18_0): RC-TREADMILL-1. An account is charged
+//     only RC it actually has, and a slot that charged it nothing leaves its RC
+//     record alone. Every failure path charges a flat RC without asking whether
+//     the payer can pay it, and the clamp that stops the stored total exceeding
+//     the payer's ceiling re-stamps the record at the closing slot, which
+//     re-anchors the return schedule for the whole frozen total. A Hive account
+//     with no HBD has only the 10,000 free allowance, returning at 0.069 RC a
+//     block — under a re-anchor less than 15 blocks later the truncating divide
+//     returns nothing at all, so the account's RC never came back while it kept
+//     retrying. A new line rather than an addition to 0.15.0 (the batch mainnet
+//     raises its floor to next) or 0.17.0 (an unrelated rule). Inert until
+//     0.18.0 is chain-active, so settled history re-executes to the RC it froze.
 const (
 	currentMajor        uint64 = 0
-	currentConsensus    uint64 = 17
+	currentConsensus    uint64 = 18
 	currentNonConsensus uint64 = 0
 )
 

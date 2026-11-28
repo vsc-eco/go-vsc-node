@@ -1309,3 +1309,132 @@ func StakeSystemDestinationRefusedActive(active Version) bool {
 func DepositBehindOp0Active(active Version) bool {
 	return Version0_17_0Active(active)
 }
+
+// V0_18_0 is the 0.18.0 consensus line (RC-TREADMILL-1): what an account is
+// charged for a transaction it cannot pay for. Binaries announce it from the
+// release that sets version.go currentConsensus to 18; the rule on it is inert
+// until the chain floor reaches it.
+//
+// A new line rather than an addition to 0.15.0 — the other line about what a
+// call is charged — because 0.15.0 is the batch mainnet raises its floor to
+// next, and amending a line a fleet is about to activate gives the rule no
+// rollout window. Not 0.17.0 either: that line is DEPOSIT-REFUND-1, and one
+// floor rise should not activate an unrelated rule nobody tested alongside it.
+// 0.16.0 is left as the 0.17.0 batch left it, unclaimed here, in case a branch
+// in flight is holding it.
+var V0_18_0 = Version{Major: 0, Consensus: 18, NonConsensus: 0}
+
+// Version0_18_0Active reports whether the 0.18.0 line is in force given the
+// chain-active consensus version.
+func Version0_18_0Active(active Version) bool {
+	return active.MeetsConsensusMin(V0_18_0)
+}
+
+// UnaffordableRcNotChargedActive (0.18.0, RC-TREADMILL-1) reports whether an
+// account is charged only RC it actually has, and whether a slot that charged
+// it nothing leaves its RC record alone.
+//
+// Every failure path charges a flat RC — 100 for a call the engine refused, 50
+// for a transaction it could not decode — without asking whether the payer can
+// pay it. UpdateRcMap then clamps the stored frozen total to the payer's
+// ceiling (balance + the free allowance) and re-stamps it at the closing slot,
+// which re-anchors the RC_RETURN_PERIOD schedule for the whole total. For a
+// Hive account with no HBD the ceiling is the 10,000 free allowance alone, so a
+// few calls pin the total at it; from then on the account is charged RC it does
+// not have, and the re-anchor restarts its return. 10,000 RC returns at 0.069
+// RC a block, which CalculateFrozenBal's truncating divide drops to zero
+// whenever the next re-anchor lands under 15 blocks later: the account never
+// regains a single RC for as long as it keeps trying, and a retry every hour is
+// enough to hold it there for ever.
+//
+// Skipping the part of a charge the payer cannot cover costs nothing in
+// deterrence: it is the part the clamp already threw away. What changes is that
+// an account with nothing left is no longer written at all, so the return it has
+// already earned survives and its RC comes back on schedule.
+//
+// Below the line the flat charge is added verbatim, so settled history
+// re-executes to the RC it froze. Resolve `active` at the transaction's own
+// block height (the closing slot's, for a charge with no transaction height of
+// its own).
+func UnaffordableRcNotChargedActive(active Version) bool {
+	return Version0_18_0Active(active)
+}
+
+// SlotAwareRcGateActive (0.18.0, RC-SLOT-GATE-1) reports whether the RC a slot
+// has already charged an account counts against what the next transaction of
+// that slot may spend.
+//
+// A transaction's RC is charged into the engine's in-memory RC map and only
+// folded into the payer's RC record when the slot closes, so the gate in front
+// of a contract call — rcSession.CanConsume, which reads the committed record
+// and the slot's ledger — cannot see it. Every transaction of a slot is
+// therefore handed the payer's full RC as its gas budget: an account with
+// 10,000 RC can buy ten times that in execution by splitting its calls across
+// the ten blocks of one slot. The clamp in UpdateRcMap takes the account's
+// whole RC at the end of it, once, however many budgets were handed out. From
+// 0.18.0, where an unaffordable charge is skipped entirely
+// (UnaffordableRcNotChargedActive), it would get the extra calls for nothing at
+// all, so the two rules belong on one line.
+//
+// Below the line the budget is computed from the committed record alone, so
+// settled history re-executes with the gas it was given. Resolve `active` at
+// the transaction's own block height.
+func SlotAwareRcGateActive(active Version) bool {
+	return Version0_18_0Active(active)
+}
+
+// OpsGatedOnRcActive (0.18.0, RC-UNGATED-OPS-1) reports whether an operation
+// other than a contract call is refused when its payer cannot pay for it.
+//
+// A contract call is gated: without the 100 RC minimum the engine refuses it
+// before running any code. A transfer, withdraw, stake or unstake is not. Each
+// one charges a fixed RC when it is done — 100 or 200 — and nothing asks first
+// whether the payer has it, so an account with no RC left keeps transferring:
+// the charge lands on a total the clamp has already pinned at the account's
+// ceiling, where it changes nothing. RC is the only thing rationing these
+// operations, and it was rationing nothing.
+//
+// From 0.18.0 an operation whose payer cannot cover its success-path cost fails
+// before it runs, and is charged nothing for the refusal (a charge for a
+// refusal is what RC-TREADMILL-1 is about). Deposits are never gated: a deposit
+// is money arriving, it is credited when the block is read, and it is the thing
+// that gives an account RC in the first place.
+//
+// Below the line the operation runs unpriced, as it always did, so settled
+// history re-executes to the same balances. Resolve `active` at the operation's
+// own block height.
+func OpsGatedOnRcActive(active Version) bool {
+	return Version0_18_0Active(active)
+}
+
+// FrozenRcCappedAtCeilingActive (0.18.0, RC-CEILING-OVERHANG-1) reports whether
+// an account's frozen RC is capped at what the account can owe before the
+// return is applied to it.
+//
+// Frozen RC is stored as one absolute amount at one height, while the most an
+// account can owe — its ceiling — is derived from its HBD balance plus the free
+// allowance. The stored amount is clamped against that ceiling only when it is
+// written, by a slot the account was charged in. An account that moves its HBD
+// out afterwards is left owing far more than its new ceiling, and because the
+// return is `stored amount * elapsed / RC_RETURN_PERIOD`, nothing at all
+// becomes available until that whole stored total has decayed back under the
+// ceiling: for an account that had spent a large balance's worth of RC, close
+// to the full five days. It cannot be re-clamped out of that state either,
+// because the clamp runs only for an account a slot charged, and a charge needs
+// RC it no longer has.
+//
+// From 0.18.0 the stored amount is capped at the ceiling and the return is
+// applied to the capped figure, so the account owes at most what it could owe
+// and its RC comes back in proportion: an account left holding only the free
+// allowance recovers at the free tier's rate instead of not at all.
+//
+// The cap is a view of the record, not a rewrite of it, so a balance that comes
+// back brings its RC obligation back with it on the same schedule it would have
+// had — there is nothing to gain by moving a balance out and back.
+//
+// Below the line the return is applied to the stored amount as it always was,
+// so settled history re-executes to the same budgets. Resolve `active` at the
+// height the RC is being read for.
+func FrozenRcCappedAtCeilingActive(active Version) bool {
+	return Version0_18_0Active(active)
+}
