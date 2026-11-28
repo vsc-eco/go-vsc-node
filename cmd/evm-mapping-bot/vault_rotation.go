@@ -1329,6 +1329,21 @@ func retireWait(ctx context.Context, gql *vscGraphQL, cp *Checkpoint, cfg EVMBot
 			why = fmt.Sprintf("map %s of deposit %s (block %d) to an Inactive generation has no result yet", id, pm.DepositTx, pm.Block)
 		}
 	}
+	// NEW-BOT-6 DEADLETTER-PURGE-STRAND (row 113): a dead-lettered deposit
+	// (proof failure, RPC error, payload or RC cap; retried by the operator via
+	// /retry, dropped after 30 days) was not counted, so a generation could
+	// purge with one of its deposits still unmapped, and that deposit could
+	// then never be credited: its ETH/ERC-20 is swept into the new vault with
+	// no credit. A dead letter records no vault, so, like an entry from before
+	// the Vault field (toInactive("")), every live one holds the purge while a
+	// generation is Inactive; the operator resolves it (/retry, or drop it) and
+	// the purge goes on.
+	for _, dl := range cp.DeadLetters {
+		if why == "" {
+			why = fmt.Sprintf("deposit %s (block %d) is dead-lettered (%s): it may be to the Inactive generation; resolve it (/retry) before the purge",
+				dl.DepositTx, dl.Block, dl.Reason)
+		}
+	}
 	cp.mu.Unlock()
 	if why != "" {
 		return why
