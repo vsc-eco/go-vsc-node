@@ -1383,7 +1383,17 @@ func (tx *OffchainTransaction) Encode() ([]byte, error) {
 }
 
 func (tx *OffchainTransaction) Decode(rawData []byte) error {
-	dagNode, _ := dagCbor.Decode(rawData, mh.SHA2_256, -1)
+	// NIL-DECODE-PANIC-1 (row 97): the decode error was dropped, so an input
+	// that is not DAG-CBOR (fuzz: the single byte 0xff) left dagNode nil and
+	// MarshalJSON panicked. No production caller today; a future one would
+	// have been a remote crash.
+	dagNode, err := dagCbor.Decode(rawData, mh.SHA2_256, -1)
+	if err != nil {
+		return fmt.Errorf("offchain transaction is not DAG-CBOR: %w", err)
+	}
+	if dagNode == nil {
+		return fmt.Errorf("offchain transaction decoded to nothing")
+	}
 
 	bytes, err := dagNode.MarshalJSON()
 	if err != nil {
