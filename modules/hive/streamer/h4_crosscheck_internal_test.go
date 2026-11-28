@@ -99,3 +99,46 @@ func TestH4_SecondProviderUnreachableIsBounded(t *testing.T) {
 		t.Fatalf("accepted on attempt %d, want %d (bounded degraded mode)", accepted, CrossCheckMaxUnavailable)
 	}
 }
+
+// fiveProviders rotates like hivego: provider i serves call i % 5; provider 2
+// is dead (mainnet 11-28: hive-api.3speak.tv timed out).
+type fiveProviders struct{ calls int }
+
+func (p *fiveProviders) GetDynamicGlobalProps() ([]byte, error) { return []byte(`{}`), nil }
+func (p *fiveProviders) FetchVirtualOps(int, bool, bool) ([]hivego.VirtualOp, error) {
+	return nil, nil
+}
+func (p *fiveProviders) GetBlockRange(start, count int) ([]hivego.Block, error) {
+	dead := p.calls%5 == 2
+	p.calls++
+	if dead {
+		return nil, context.DeadlineExceeded
+	}
+	out := make([]hivego.Block, 0, count)
+	for i := 0; i < count; i++ {
+		out = append(out, magiBlockAt(start+i))
+	}
+	return out, nil
+}
+
+func magiBlockAt(n int) hivego.Block {
+	b := blockAt(n, false)
+	b.Transactions = []hivego.Transaction{{Operations: []hivego.Operation{{Type: "custom_json", Value: map[string]interface{}{"id": "vsc.call"}}}}}
+	b.TransactionIds = []string{"t1"}
+	return b
+}
+
+// Mainnet-conditions check: a dead provider in the rotation no longer fails
+// the batch's cross-check; the next provider confirms it in the same call.
+func TestH4_DeadProviderInRotationDoesNotFailTheBatch(t *testing.T) {
+	gatewayFilter := func(op hivego.Operation, _ *BlockParams) bool { return true }
+	p := &fiveProviders{calls: 2} // the second fetch lands on the dead provider first
+	s := &Streamer{client: p, ctx: context.Background(), filters: []FilterFunc{gatewayFilter}}
+	ok, err := s.crossCheckBatch(1001, []hivego.Block{magiBlockAt(1001)})
+	if !ok {
+		t.Fatalf("a dead provider in the rotation failed the batch: %v", err)
+	}
+	if s.crossCheckUnavailable != 0 {
+		t.Fatalf("unavailable counter %d, want 0", s.crossCheckUnavailable)
+	}
+}

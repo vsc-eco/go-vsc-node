@@ -920,11 +920,17 @@ func (s *Streamer) validateBatch(startBlock uint64, blocks []hivego.Block) error
 	return nil
 }
 
-// CrossCheckMaxUnavailable: consecutive batches whose second-provider fetch
-// fails outright before a batch is accepted on one provider alone (~20 s of
-// retries at the 1 s backoff). Bounds the stall when every other provider is
-// down; a provider that answers but DISAGREES never counts toward it.
-var CrossCheckMaxUnavailable = 20
+// CrossCheckMaxUnavailable: consecutive batches whose second-provider fetches
+// all fail (crossCheckFetchTries each) before a batch is accepted on one
+// provider alone. 7 x 3 tries keeps the same ~21-fetch budget as the old 20 x 1
+// (about 3.5 min when every other provider times out at the 10 s await), so the
+// stall when every other provider is down did not grow; a provider that
+// answers but DISAGREES never counts toward it.
+var CrossCheckMaxUnavailable = 7
+
+// crossCheckFetchTries: second-provider fetches per batch before the batch
+// counts as unconfirmed (each fetch rotates to the next provider).
+var crossCheckFetchTries = 3
 
 // CrossCheckEnabled turns the second-provider check on (H4). Off in in-process
 // tests that use a single mock provider; production and devnet (several
@@ -938,7 +944,21 @@ func (s *Streamer) crossCheckBatch(startBlock uint64, blocks []hivego.Block) (bo
 	if !CrossCheckEnabled || !s.batchHasMagiOps(blocks) {
 		return true, nil
 	}
-	second, err := s.fetchBlockBatch(startBlock, uint64(len(blocks)))
+	// Mainnet-conditions check (owner rule 11-28; measured that day: one of
+	// the five listed providers dead, one at ~6 s): a single failed second
+	// fetch used to fail the whole batch (re-fetched after a 1 s backoff), so
+	// a dead provider in the rotation cost about one batch in five. Each call
+	// rotates to the next provider, so try up to crossCheckFetchTries in a row
+	// and take the first FULL answer. Only a fetch FAILURE moves on; an answer
+	// that disagrees is never shopped around (it fails the batch below).
+	var second []hivego.Block
+	var err error
+	for try := 0; try < crossCheckFetchTries; try++ {
+		second, err = s.fetchBlockBatch(startBlock, uint64(len(blocks)))
+		if err == nil && len(second) == len(blocks) {
+			break
+		}
+	}
 	if err != nil || len(second) != len(blocks) {
 		s.crossCheckUnavailable++
 		if s.crossCheckUnavailable >= CrossCheckMaxUnavailable {
