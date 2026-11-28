@@ -137,6 +137,10 @@ func (b *Bot) buildProveSenderPayload(deposit *wire.MsgTx) (json.RawMessage, str
 
 // proveSender submits deposit's sender proof and watches the sending address
 // for its refund. Errors are logged by the caller; nothing depends on it.
+// errProveSenderRcReserve: the proof was not sent because the bot's RC is below
+// its reserve (row 96d); the caller keeps the deposit for a later block.
+var errProveSenderRcReserve = errors.New("sender proof waits for RC")
+
 func (b *Bot) proveSender(ctx context.Context, deposit *wire.MsgTx) error {
 	payload, sender, err := b.buildProveSenderPayload(deposit)
 	if err != nil {
@@ -146,6 +150,14 @@ func (b *Bot) proveSender(ctx context.Context, deposit *wire.MsgTx) error {
 	// outside its window) is not broadcast and costs no RC.
 	if sim, err := b.gql().SimulateContractCall(ctx, b.botEthDID.String(), b.BotConfig.ContractId(), "proveSender", string(payload), simulateRcCap); err == nil && !sim.Success && sim.Err != "gas_limit_hit" {
 		return fmt.Errorf("the contract refuses the sender proof: %s %s", sim.Err, sim.ErrMsg)
+	}
+	// PROVESENDER-RC-GRIEF-1 (row 96d): any swap deposit makes the bot pay for
+	// up to two sender proofs, so crafted deposits could spend the RC that
+	// confirmSpend and the rotation steps need. Like the EVM keeper
+	// (sendHomeRcReserve), the proof waits while the bot holds less than its
+	// reserve; it is retried on a later block (the refund stays held, never lost).
+	if available, known, rcErr := b.gql().FetchAccountRC(ctx, b.botEthDID.String()); rcErr == nil && known && available < int64(aboveCapReserve) {
+		return fmt.Errorf("%w: the bot holds %d RC, below its %d reserve", errProveSenderRcReserve, available, aboveCapReserve)
 	}
 	if _, err := b.callWithRetry(ctx, payload, "proveSender", broadcastRetryAttempts); err != nil {
 		return err
@@ -197,6 +209,11 @@ func (b *Bot) proveHeldSenders(ctx context.Context) {
 			continue
 		}
 		if err := b.proveSender(ctx, tx); err != nil {
+			if errors.Is(err, errProveSenderRcReserve) {
+				b.L.Warn("a held deposit's sender proof waits: the bot's RC is below its reserve", "btcTxId", tx.TxID(), "err", err)
+				b.pendingSenders.add(tx)
+				continue
+			}
 			b.L.Error("a held deposit's sender could not be proven; it stays held for a manual refund",
 				"btcTxId", tx.TxID(), "err", err)
 		}
