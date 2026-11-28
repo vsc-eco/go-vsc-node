@@ -1103,13 +1103,25 @@ func (tx *TransactionContainer) Type() string {
 // stopped advancing, with nothing saying why.
 const dagFetchStallWarnAfter = 2 * time.Minute
 
+// dagFetchAttemptTimeout bounds one content-fetch attempt in getDagOrBlock.
+// Generous next to a normal fetch (milliseconds from a connected peer), well
+// under dagFetchStallWarnAfter so the warning fires on time.
+var dagFetchAttemptTimeout = 30 * time.Second
+
 func getDagOrBlock(da *datalayer.DataLayer, c cid.Cid, what string) *dagCbor.Node {
 	var node *dagCbor.Node
 	start := time.Now()
 	warned := false
 	blockingRetry(what, func() error {
 		var err error
-		node, err = da.GetDag(c)
+		// DAG-STALL-WARN-BLIND-1 (row 87b, devnet-proven: 206 s stall, zero
+		// log lines): a deadline per ATTEMPT, not on the wait. The fetch still
+		// retries for as long as it takes (fail-stop, never a skip), but each
+		// attempt now returns, so the stall warning below runs and names the
+		// missing CID.
+		ctx, cancel := context.WithTimeout(context.Background(), dagFetchAttemptTimeout)
+		node, err = da.GetDagCtx(ctx, c)
+		cancel()
 		if err == nil && node == nil {
 			err = fmt.Errorf("GetDag returned nil node for %s", c)
 		}

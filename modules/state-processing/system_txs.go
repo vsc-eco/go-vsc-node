@@ -1,6 +1,7 @@
 package state_engine
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -670,7 +671,11 @@ func (se *StateEngine) getDagNodeBlocking(c cid.Cid, what string) *dagCbor.Node 
 	)
 	delay := baseDelay
 	for attempt := 1; ; attempt++ {
-		node, err := se.da.Get(c, nil)
+		// DAG-STALL-WARN-BLIND-1 sibling: a deadline per attempt so the loop
+		// below logs (and retries) instead of hanging silently.
+		ctx, cancel := context.WithTimeout(context.Background(), dagFetchAttemptTimeout)
+		node, err := se.da.GetCtx(ctx, c, nil)
+		cancel()
 		if err == nil && node != nil {
 			dagNode, decErr := dagCbor.Decode(node.RawData(), mh.SHA2_256, -1)
 			if decErr == nil {
