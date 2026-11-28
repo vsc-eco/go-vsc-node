@@ -31,6 +31,36 @@ const READ_IO_GAS_RC_COST = 1
 // as well.
 const WRITE_IO_GAS_RC_COST_V0_15 = 1
 
+// Size bounds of the objects a block hands to other nodes, from consensus
+// 0.16.0 (consensusversion.SlotObjectSizeBoundActive). A node that did not
+// build a block fetches each of these from a peer in one message, so each is
+// kept within the message limit. In normal use they are far below these
+// bounds.
+const (
+	// One contract's output for one block: its calls' return values, error
+	// messages and logs, plus MAX_OUTPUT_RESULT_OVERHEAD for each call.
+	MAX_CONTRACT_OUTPUT_BYTES = 1 << 20
+	// The block's ledger record, plus MAX_OPLOG_ENTRY_OVERHEAD for each entry.
+	MAX_BLOCK_OPLOG_BYTES = 1 << 20
+	// One stored contract value.
+	MAX_STATE_VALUE_BYTES = 1 << 20
+	// One stored contract key. A full directory shard holds 256 keys.
+	MAX_STATE_KEY_BYTES = 1 << 10
+	// The revert symbol of a failed call (contract-chosen text) as recorded in
+	// the output.
+	MAX_ERROR_SYMBOL_BYTES = 256
+	// Wallet (L2) transactions one block may carry. Each adds an entry to the
+	// block itself and to its ledger record, whatever it does; Hive
+	// transactions are bounded by Hive's block size already.
+	MAX_BLOCK_L2_TXS = 4096
+
+	// What a call's entry in an output costs beyond its strings (field names,
+	// encoding, its id in the output's inputs list), and an oplog entry beyond
+	// its strings and amount. Generous, so the estimate stays above the size.
+	MAX_OUTPUT_RESULT_OVERHEAD = 128
+	MAX_OPLOG_ENTRY_OVERHEAD   = 96
+)
+
 // WriteIoGasRcCost is the RC charged for each new stored byte of contract
 // state under the chain-active consensus version. It is the one place the
 // price is chosen: the state engine and the dry run resolve `active` at the
@@ -329,6 +359,24 @@ var PENDULUM_WHITELIST_V2_HEIGHT uint64 = 110_741_000
 // must use the same height. Mainnet only; testnet and devnet apply their lists
 // immediately (height 0).
 var PENDULUM_WHITELIST_V3_HEIGHT uint64 = 111_860_000
+
+// EVM_MAINNET_HEIGHT is the mainnet activation height (Hive L1 block) of the
+// EVM bridge launch. From it, on every node:
+//   - the EVM bridge vsc1BqoXD32CWWx9UBfh18TnN7Es85RBut2Uhr is a consensus
+//     input (OracleParams.EvmBridgeFromHeight["ETH"]: custody, bond lock, the
+//     vault's signing rules);
+//   - it may create its TSS vault key (tssKeyContractAllowlistAdditions);
+//   - the ETH:HBD and HBD:USDC pools swap and count as collateral
+//     (pendulumPoolAdditions).
+//
+// Pinned 2026-11-19 from head 111,809,396 + 10,604 blocks (~9 h at 3 s),
+// ~2026-11-20 06:50 CET. Every witness must run a build carrying it before the
+// height: below it every node ignores the bridge and refuses a swap through
+// the two pools, at/after it every node takes both. RE-PIN BEFORE RELEASE if
+// the window erodes: a height already in the past makes these live the moment
+// a node upgrades (fails open). Every build that carries them must use the
+// same height. Mainnet only; testnet and devnet use their own lists.
+var EVM_MAINNET_HEIGHT uint64 = 111_820_000
 
 // TESTNET_PENDULUM_3POOL_HEIGHT is the testnet Hive L1 block from which the three
 // pools of the testnet 3-pool campaign (BTC/HBD, ETH/HBD and HBD/USDC on dex-contracts
