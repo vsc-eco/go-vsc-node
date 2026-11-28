@@ -1064,8 +1064,14 @@ func (tssMgr *TssManager) BlockTick(bh uint64, headHeight *uint64) {
 	// for (held_shares.go). Read only, off the tick's path.
 	if bh%rotateInterval == 0 {
 		go tssMgr.reportMissingShares(bh)
-		// Row 46c: erase this node's shares of live keys older than the newest
-		// two accepted epochs (prune_shares.go). Local only, off the tick's path.
+	}
+	// Row 46c: erase this node's shares of live keys older than the newest two
+	// accepted epochs (prune_shares.go). Local only, off the tick's path, and
+	// OFF-PHASE (mainnet-conditions check, owner rule 11-28): reshares start on
+	// the rotation block and signs on the sign interval, and every listed party
+	// must answer within its RPC deadline, so the pruner's disk I/O runs a
+	// quarter interval after the rotation block, when no session starts.
+	if rotateInterval >= 4 && bh%rotateInterval == rotateInterval/4 {
 		go tssMgr.pruneOldEpochShares(bh)
 	}
 

@@ -45,7 +45,10 @@ import (
 
 // pruneMaxEpochsPerRun bounds the work per key per rotation tick. The first run
 // on an old key walks up from its watermark (0 when none) in steps of this size.
-const pruneMaxEpochsPerRun = 4096
+// 256 per key per run: a node's first run (mainnet 11-28: epoch ~2316, so up
+// to ~2316 slots per key) is spread over about ten rotations instead of one
+// disk burst; steady state is one slot per key per epoch.
+const pruneMaxEpochsPerRun = 256
 
 // The watermark: every epoch below it is erased for that key.
 const pruneWatermarkType = "prunedbelow"
