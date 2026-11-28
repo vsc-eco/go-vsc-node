@@ -65,6 +65,8 @@ type contractExecutionContext struct {
 	// per tx like ioWriteRcCost and carried into nested calls; off, a context
 	// stores values and keys of any size, as before.
 	stateSizeBound bool
+	// stateKeyNoSlash (0.17.0, NESTED-KEY-1): a state key with "/" is refused.
+	stateKeyNoSlash bool
 	// strictIntentLimits: 0.17.0 rows 19/63 (WithStrictIntentLimits).
 	strictIntentLimits bool
 	// nestedCallOverhead: 0.17.0, gas added to every contracts.call
@@ -398,6 +400,12 @@ func WithStateSizeBound(active bool) Option {
 	return func(ctx *contractExecutionContext) { ctx.stateSizeBound = active }
 }
 
+// WithStateKeySlashRefused refuses a state write whose key contains "/"
+// (consensusversion.StateKeySlashRefusedActive, NESTED-KEY-1).
+func WithStateKeySlashRefused(active bool) Option {
+	return func(ctx *contractExecutionContext) { ctx.stateKeyNoSlash = active }
+}
+
 // StateSizeBoundActive reports whether this execution bounds stored values and keys.
 func (ctx *contractExecutionContext) StateSizeBoundActive() bool {
 	return ctx.stateSizeBound
@@ -600,6 +608,9 @@ func (ctx *contractExecutionContext) GetEnv() result.Result[string] {
 }
 
 func (ctx *contractExecutionContext) SetState(key string, value string) result.Result[struct{}] {
+	if ctx.stateKeyNoSlash && strings.Contains(key, "/") {
+		return result.Err[struct{}](errors.Join(fmt.Errorf(contracts.SDK_ERROR), fmt.Errorf("state key %q contains '/': it would be stored as a directory the state loader cannot read back", key)))
+	}
 	if ctx.stateSizeBound {
 		if len(key) > params.MAX_STATE_KEY_BYTES {
 			return result.Err[struct{}](errors.Join(fmt.Errorf(contracts.SDK_ERROR), fmt.Errorf("state key of %d bytes is over the %d-byte limit", len(key), params.MAX_STATE_KEY_BYTES)))
@@ -942,6 +953,7 @@ func (ctx *contractExecutionContext) ContractCall(
 				WithIoWriteRcCost(ctx.ioWriteRcCost),
 				// The nested contract's writes are bounded like the caller's.
 				WithStateSizeBound(ctx.stateSizeBound),
+				WithStateKeySlashRefused(ctx.stateKeyNoSlash),
 				// From 0.16.0 the nested contract may create a TSS key only if
 				// it is on the caller's allowlist; before, it ran unrestricted.
 				WithTssKeyAllowlist(ctx.nestedTssKeyAllowlist()),

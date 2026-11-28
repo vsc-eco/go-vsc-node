@@ -74,6 +74,7 @@ func ContractCallGatesFor(haveConf bool, cp params.ConsensusParams, tssKeyAllowl
 		contract_execution_context.WithPullRequiresCallerActive(consensusversion.PullRequiresCallerActiveAuthActive(activeVersion)),
 		contract_execution_context.WithNestedCallOverhead(consensusversion.NestedCallOverheadActive(activeVersion)),
 		contract_execution_context.WithStrictIntentLimits(consensusversion.IntentLimitsStrictActive(activeVersion)),
+		contract_execution_context.WithStateKeySlashRefused(consensusversion.StateKeySlashRefusedActive(activeVersion)),
 	}
 }
 

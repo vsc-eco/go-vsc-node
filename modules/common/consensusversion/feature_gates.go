@@ -1254,6 +1254,17 @@ func DelegatedUnstakeHoldActive(active Version) bool {
 	return Version0_17_0Active(active)
 }
 
+// StateKeySlashRefusedActive (0.17.0, NESTED-KEY-1) reports whether a contract
+// state write whose key contains "/" is refused. Such a key is stored as a
+// nested directory, and the state loader recognises a subdirectory only by the
+// protobuf codec while directory nodes are dag-pb, so after one slot every
+// nested key read as missing and the next write under the prefix dropped the
+// rest of it: silent state loss. No deployed contract in the repos writes such
+// a key. It changes which writes succeed, so it is consensus.
+func StateKeySlashRefusedActive(active Version) bool {
+	return Version0_17_0Active(active)
+}
+
 // TssContentSessionIdsActive (0.17.0, TSS-SESSION-IDX-SHIFT-1) reports whether
 // a TSS session is named by its CONTENT instead of its position in this node's
 // action list: sign-{bh}-m{sha256(msg)[:8] hex}-{keyId}, keygen-{bh}-{keyId},
