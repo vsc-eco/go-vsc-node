@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/vsc-eco/hivego"
 	"math"
 	"os"
 	"runtime/debug"
@@ -1122,6 +1123,7 @@ func (se *StateEngine) ProcessBlock(block hive_blocks.HiveBlock) {
 				}
 			}
 			se.profiler.Record(PhaseTxParseAccountUpdate, time.Since(accountUpdateStart))
+			se.depositTransfersBehindOp0(tx, block, blockInfo, false)
 			se.profiler.Record(PhaseTxParse, time.Since(parseStart))
 			continue
 		}
@@ -1317,6 +1319,7 @@ func (se *StateEngine) ProcessBlock(block hive_blocks.HiveBlock) {
 							"hbd",
 						)
 						if !hasFee {
+							se.depositTransfersBehindOp0(tx, block, blockInfo, false)
 							se.profiler.Record(PhaseTxParseCreateContract, time.Since(createContractStart))
 							se.profiler.Record(PhaseTxParse, time.Since(parseStart))
 							continue
@@ -1352,11 +1355,15 @@ func (se *StateEngine) ProcessBlock(block hive_blocks.HiveBlock) {
 								OpIdx:       int64(1),
 							})
 						}
+						// H17: the fee op (op 1) is booked above; any other
+						// gateway transfer of this tx is an ordinary deposit.
+						se.depositTransfersBehindOp0(tx, block, blockInfo, true)
 
 					} else {
 						runSystemOpSafely(cj.Id, txSelf, func() {
 							parsedTx.ExecuteTx(se)
 						})
+						se.depositTransfersBehindOp0(tx, block, blockInfo, false)
 					}
 					se.profiler.Record(PhaseTxParseCreateContract, time.Since(createContractStart))
 					se.profiler.Record(PhaseTxParse, time.Since(parseStart))
@@ -1427,6 +1434,10 @@ func (se *StateEngine) ProcessBlock(block hive_blocks.HiveBlock) {
 								})
 							}
 						}
+						// H17: an accepted fee (op 1) is booked above; an
+						// underpaid / HIVE fee and any other gateway transfer
+						// of this tx are ordinary deposits.
+						se.depositTransfersBehindOp0(tx, block, blockInfo, hasFee)
 					}
 					se.profiler.Record(PhaseTxParseUpdateContract, time.Since(updateContractStart))
 					se.profiler.Record(PhaseTxParse, time.Since(parseStart))
@@ -1540,144 +1551,8 @@ func (se *StateEngine) ProcessBlock(block hive_blocks.HiveBlock) {
 			}
 
 			//# Start parsing gateway transfer operations
-			if op.Type == "transfer" {
-
-				if op.Value["from"] == se.sconf.GatewayWallet() {
-					continue
-				}
-
-				//TODO: Finish up support for directly handling staked transfers
-
-				// review2 MEDIUM #86: these came from untrusted L1 op
-				// payloads via bare type assertions; a malformed transfer
-				// (amount not an object, missing fields) panicked and
-				// crashed block processing. Comma-ok and skip the op.
-				amountMap, ok := op.Value["amount"].(map[string]interface{})
-				if !ok {
-					continue
-				}
-
-				var token string
-				if amountMap["nai"] == "@@000000021" {
-					token = "hive"
-
-				} else if amountMap["nai"] == "@@000000013" {
-					token = "hbd"
-				}
-
-				// review2 LOW #104: an unrecognised NAI left token == "",
-				// and the op was still credited as an empty-asset deposit.
-				// Skip transfers whose asset we don't track.
-				//
-				// Defense-in-depth (milo review follow-up): Hive L1
-				// transfers today only carry HIVE/HBD, so token == ""
-				// should be unreachable for a real op — but if the L1
-				// ever diverges, a transfer of an untracked asset TO the
-				// gateway would be silently dropped, leaving funds in the
-				// multisig with no L2 credit and no refund trail. Do not
-				// credit it (no empty-asset record), but make it loud and
-				// auditable so operators can refund manually. State
-				// transition is unchanged (still skipped) — log only, so
-				// this stays deterministic.
-				if token == "" {
-					if toStr, _ := op.Value["to"].(string); toStr == "vsc.gateway" {
-						fromStr, _ := op.Value["from"].(string)
-						log.Warn(
-							"review2 #104: untracked-asset transfer to gateway stranded — NOT credited, manual refund required",
-							"tx",
-							tx.TransactionID,
-							"op",
-							opIndex,
-							"from",
-							fromStr,
-							"nai",
-							amountMap["nai"],
-							"amount",
-							amountMap["amount"],
-							"blockHeight",
-							blockInfo.BlockHeight,
-						)
-					}
-					continue
-				}
-
-				// review7 C7-a: removed a dead transfer_to_savings branch here —
-				// it was nested inside `op.Type == "transfer"`, so the inner
-				// `op.Type == "transfer_to_savings"` check was always false. The
-				// transfer_to_savings case is now handled at the top of the op
-				// loop (isUnsupportedGatewaySavingsDeposit), not silently here.
-				amtStr, ok := amountMap["amount"].(string)
-				if !ok {
-					continue // review2 #86
-				}
-				amt, err := strconv.ParseInt(amtStr, 10, 64)
-				if err != nil {
-					log.Warn(
-						"skipping transfer with unparseable amount",
-						"tx",
-						tx.TransactionID,
-						"op",
-						opIndex,
-						"amount",
-						amtStr,
-						"err",
-						err,
-					)
-					continue
-				}
-
-				if op.Value["to"] == "vsc.gateway" {
-					fromStr, ok := op.Value["from"].(string)
-					if !ok {
-						continue // review2 #86
-					}
-					// memo is optional on L1; default to "" rather than panic.
-					depositMemo, _ := op.Value["memo"].(string)
-					depositedFrom := "hive:" + fromStr
-					leDeposit := ledgerSystem.Deposit{
-						Id:     MakeTxId(tx.TransactionID, opIndex),
-						Asset:  token,
-						Amount: amt,
-						From:   depositedFrom,
-						Memo:   depositMemo,
-
-						BlockHeight: blockInfo.BlockHeight,
-
-						HivePrefixRecipientFix: consensusversion.HivePrefixRecipientActive(se.ActiveConsensusVersion(blockInfo.BlockHeight)),
-
-						BIdx:  int64(tx.Index),
-						OpIdx: int64(opIndex),
-					}
-					depositedTo := se.LedgerSystem.Deposit(leDeposit)
-
-					// create deposit payload for indexing
-					depositPayload := make(map[string]interface{})
-					depositPayload["from"] = depositedFrom
-					depositPayload["to"] = depositedTo
-					depositPayload["amount"] = amt
-					depositPayload["asset"] = token
-					depositPayload["memo"] = depositMemo
-					depositPayload["type"] = "deposit"
-
-					txSelf := TxSelf{
-						TxId:                 tx.TransactionID,
-						BlockHeight:          blockInfo.BlockHeight,
-						BlockId:              blockInfo.BlockId,
-						Timestamp:            blockInfo.Timestamp,
-						Index:                tx.Index,
-						OpIndex:              opIndex,
-						RequiredAuths:        []string{},
-						RequiredPostingAuths: []string{},
-					}
-					opList = append(opList, TxDeposit{
-						Self:   txSelf,
-						From:   depositedFrom,
-						To:     depositedTo,
-						Amount: amt,
-						Asset:  token,
-						Memo:   depositMemo,
-					})
-				}
+			if dep, ok := se.parseGatewayDeposit(tx, opIndex, op, blockInfo); ok {
+				opList = append(opList, dep)
 			}
 			//# End parsing gateway transfer operations
 
@@ -2174,55 +2049,7 @@ func (se *StateEngine) ProcessBlock(block hive_blocks.HiveBlock) {
 		}
 
 		//Do not push empty tx packets
-		if len(opList) > 0 {
-			se.TxBatch = append(se.TxBatch, TxPacket{
-				TxId: tx.TransactionID,
-				Ops:  opList,
-			})
-
-			self := opList[0].TxSelf()
-
-			opDataList := make([]transactions.TransactionOperation, 0)
-			opTypesSet := make(map[string]bool)
-			for _, vscTx := range opList {
-				txData := vscTx.ToData()
-
-				opDataList = append(opDataList, transactions.TransactionOperation{
-					RequiredAuths: vscTx.TxSelf().RequiredAuths,
-					Type:          vscTx.Type(),
-					Idx:           int64(vscTx.TxSelf().OpIndex),
-					Data:          txData,
-				})
-				opTypesSet[vscTx.Type()] = true
-			}
-
-			opTypes := make([]string, 0)
-
-			for k := range opTypesSet {
-				opTypes = append(opTypes, k)
-			}
-
-			var defaultStatus string
-			if slices.Contains(opTypes, "deposit") && len(opTypes) == 1 {
-				defaultStatus = "CONFIRMED"
-			} else {
-				defaultStatus = "INCLUDED"
-			}
-
-			blkIdx := int64(self.Index)
-			se.txDb.Ingest(transactions.IngestTransactionUpdate{
-				Id:                   self.TxId,
-				RequiredAuths:        self.RequiredAuths,
-				RequiredPostingAuths: self.RequiredPostingAuths,
-				Status:               defaultStatus,
-				Type:                 "hive",
-				OpTypes:              opTypes,
-				Ops:                  opDataList,
-				AnchoredBlock:        &block.BlockID,
-				AnchoredHeight:       &block.BlockNumber,
-				AnchoredIndex:        &blkIdx,
-			})
-		}
+		se.queueTxPacket(tx, opList, block)
 		se.profiler.Record(PhaseTxParse, time.Since(parseStart))
 	}
 
@@ -4667,4 +4494,250 @@ func (se *StateEngine) setKeyOrBlock(k tss_db.TssKey, what string) {
 		}
 		return err
 	})
+}
+
+// parseGatewayDeposit is the general op loop's handling of a Hive transfer at
+// opIndex: a transfer TO the gateway is credited (LedgerSystem.Deposit, memo
+// honoured) and returned as the TxDeposit the transaction packet carries; any
+// other op returns false. Extracted unchanged (H17, row 107) so the transfers
+// behind an op-0 account_update / contract create or update use exactly the
+// same path.
+func (se *StateEngine) parseGatewayDeposit(tx hive_blocks.Tx, opIndex int, op hivego.Operation, blockInfo struct {
+	BlockHeight uint64
+	BlockId     string
+	Timestamp   string
+}) (TxDeposit, bool) {
+	if op.Type == "transfer" {
+
+		if op.Value["from"] == se.sconf.GatewayWallet() {
+			return TxDeposit{}, false
+		}
+
+		//TODO: Finish up support for directly handling staked transfers
+
+		// review2 MEDIUM #86: these came from untrusted L1 op
+		// payloads via bare type assertions; a malformed transfer
+		// (amount not an object, missing fields) panicked and
+		// crashed block processing. Comma-ok and skip the op.
+		amountMap, ok := op.Value["amount"].(map[string]interface{})
+		if !ok {
+			return TxDeposit{}, false
+		}
+
+		var token string
+		if amountMap["nai"] == "@@000000021" {
+			token = "hive"
+
+		} else if amountMap["nai"] == "@@000000013" {
+			token = "hbd"
+		}
+
+		// review2 LOW #104: an unrecognised NAI left token == "",
+		// and the op was still credited as an empty-asset deposit.
+		// Skip transfers whose asset we don't track.
+		//
+		// Defense-in-depth (milo review follow-up): Hive L1
+		// transfers today only carry HIVE/HBD, so token == ""
+		// should be unreachable for a real op — but if the L1
+		// ever diverges, a transfer of an untracked asset TO the
+		// gateway would be silently dropped, leaving funds in the
+		// multisig with no L2 credit and no refund trail. Do not
+		// credit it (no empty-asset record), but make it loud and
+		// auditable so operators can refund manually. State
+		// transition is unchanged (still skipped) — log only, so
+		// this stays deterministic.
+		if token == "" {
+			if toStr, _ := op.Value["to"].(string); toStr == "vsc.gateway" {
+				fromStr, _ := op.Value["from"].(string)
+				log.Warn(
+					"review2 #104: untracked-asset transfer to gateway stranded — NOT credited, manual refund required",
+					"tx",
+					tx.TransactionID,
+					"op",
+					opIndex,
+					"from",
+					fromStr,
+					"nai",
+					amountMap["nai"],
+					"amount",
+					amountMap["amount"],
+					"blockHeight",
+					blockInfo.BlockHeight,
+				)
+			}
+			return TxDeposit{}, false
+		}
+
+		// review7 C7-a: removed a dead transfer_to_savings branch here —
+		// it was nested inside `op.Type == "transfer"`, so the inner
+		// `op.Type == "transfer_to_savings"` check was always false. The
+		// transfer_to_savings case is now handled at the top of the op
+		// loop (isUnsupportedGatewaySavingsDeposit), not silently here.
+		amtStr, ok := amountMap["amount"].(string)
+		if !ok {
+			return TxDeposit{}, false // review2 #86
+		}
+		amt, err := strconv.ParseInt(amtStr, 10, 64)
+		if err != nil {
+			log.Warn(
+				"skipping transfer with unparseable amount",
+				"tx",
+				tx.TransactionID,
+				"op",
+				opIndex,
+				"amount",
+				amtStr,
+				"err",
+				err,
+			)
+			return TxDeposit{}, false
+		}
+
+		if op.Value["to"] == "vsc.gateway" {
+			fromStr, ok := op.Value["from"].(string)
+			if !ok {
+				return TxDeposit{}, false // review2 #86
+			}
+			// memo is optional on L1; default to "" rather than panic.
+			depositMemo, _ := op.Value["memo"].(string)
+			depositedFrom := "hive:" + fromStr
+			leDeposit := ledgerSystem.Deposit{
+				Id:     MakeTxId(tx.TransactionID, opIndex),
+				Asset:  token,
+				Amount: amt,
+				From:   depositedFrom,
+				Memo:   depositMemo,
+
+				BlockHeight: blockInfo.BlockHeight,
+
+				HivePrefixRecipientFix: consensusversion.HivePrefixRecipientActive(se.ActiveConsensusVersion(blockInfo.BlockHeight)),
+
+				BIdx:  int64(tx.Index),
+				OpIdx: int64(opIndex),
+			}
+			depositedTo := se.LedgerSystem.Deposit(leDeposit)
+
+			// create deposit payload for indexing
+			depositPayload := make(map[string]interface{})
+			depositPayload["from"] = depositedFrom
+			depositPayload["to"] = depositedTo
+			depositPayload["amount"] = amt
+			depositPayload["asset"] = token
+			depositPayload["memo"] = depositMemo
+			depositPayload["type"] = "deposit"
+
+			txSelf := TxSelf{
+				TxId:                 tx.TransactionID,
+				BlockHeight:          blockInfo.BlockHeight,
+				BlockId:              blockInfo.BlockId,
+				Timestamp:            blockInfo.Timestamp,
+				Index:                tx.Index,
+				OpIndex:              opIndex,
+				RequiredAuths:        []string{},
+				RequiredPostingAuths: []string{},
+			}
+			return TxDeposit{
+				Self:   txSelf,
+				From:   depositedFrom,
+				To:     depositedTo,
+				Amount: amt,
+				Asset:  token,
+				Memo:   depositMemo,
+			}, true
+		}
+	}
+	return TxDeposit{}, false
+}
+
+// queueTxPacket queues a Hive transaction's Magi operations for the slot's
+// batch and indexes the transaction. Extracted unchanged from ProcessBlock
+// (H17, row 107) so the deposits behind an op-0 account_update / contract op
+// are queued exactly like any other transaction's.
+func (se *StateEngine) queueTxPacket(tx hive_blocks.Tx, opList []VSCTransaction, block hive_blocks.HiveBlock) {
+	if len(opList) > 0 {
+		se.TxBatch = append(se.TxBatch, TxPacket{
+			TxId: tx.TransactionID,
+			Ops:  opList,
+		})
+
+		self := opList[0].TxSelf()
+
+		opDataList := make([]transactions.TransactionOperation, 0)
+		opTypesSet := make(map[string]bool)
+		for _, vscTx := range opList {
+			txData := vscTx.ToData()
+
+			opDataList = append(opDataList, transactions.TransactionOperation{
+				RequiredAuths: vscTx.TxSelf().RequiredAuths,
+				Type:          vscTx.Type(),
+				Idx:           int64(vscTx.TxSelf().OpIndex),
+				Data:          txData,
+			})
+			opTypesSet[vscTx.Type()] = true
+		}
+
+		opTypes := make([]string, 0)
+
+		for k := range opTypesSet {
+			opTypes = append(opTypes, k)
+		}
+
+		var defaultStatus string
+		if slices.Contains(opTypes, "deposit") && len(opTypes) == 1 {
+			defaultStatus = "CONFIRMED"
+		} else {
+			defaultStatus = "INCLUDED"
+		}
+
+		blkIdx := int64(self.Index)
+		se.txDb.Ingest(transactions.IngestTransactionUpdate{
+			Id:                   self.TxId,
+			RequiredAuths:        self.RequiredAuths,
+			RequiredPostingAuths: self.RequiredPostingAuths,
+			Status:               defaultStatus,
+			Type:                 "hive",
+			OpTypes:              opTypes,
+			Ops:                  opDataList,
+			AnchoredBlock:        &block.BlockID,
+			AnchoredHeight:       &block.BlockNumber,
+			AnchoredIndex:        &blkIdx,
+		})
+	}
+}
+
+// depositTransfersBehindOp0 (H17 DEPOSIT-OP0-SKIP-1, row 107/96, 0.17.0
+// consensusversion.DepositBehindOp0Active). A Hive transaction whose op 0 is an
+// account_update or a contract create / update was handled by its op-0 branch
+// and skipped whole, so a transfer to the gateway at op 1 or later was credited
+// to nobody (the HBD sat at vsc.gateway with no record), and so was an
+// underpaid or HIVE-denominated contract fee (hasFeePaymentOp refused it). From
+// the line every such transfer the branch did not consume (op1Consumed: the fee
+// op the branch accepted and booked) is processed exactly as the general op
+// loop processes any deposit: credited per its memo (an empty memo credits the
+// sender, as for every deposit) and queued in the transaction's packet.
+// Nothing else of the transaction changes.
+func (se *StateEngine) depositTransfersBehindOp0(tx hive_blocks.Tx, block hive_blocks.HiveBlock, blockInfo struct {
+	BlockHeight uint64
+	BlockId     string
+	Timestamp   string
+}, op1Consumed bool) {
+	if !consensusversion.DepositBehindOp0Active(se.ActiveConsensusVersion(blockInfo.BlockHeight)) {
+		return
+	}
+	opList := make([]VSCTransaction, 0)
+	for opIndex := 1; opIndex < len(tx.Operations); opIndex++ {
+		if opIndex == 1 && op1Consumed {
+			continue
+		}
+		op := tx.Operations[opIndex]
+		fromStr, _ := op.Value["from"].(string)
+		toStr, _ := op.Value["to"].(string)
+		if isUnsupportedGatewaySavingsDeposit(op.Type, fromStr, toStr) {
+			continue
+		}
+		if dep, ok := se.parseGatewayDeposit(tx, opIndex, op, blockInfo); ok {
+			opList = append(opList, dep)
+		}
+	}
+	se.queueTxPacket(tx, opList, block)
 }

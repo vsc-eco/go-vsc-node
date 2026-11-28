@@ -1260,3 +1260,13 @@ func IntentLimitsStrictActive(active Version) bool {
 func StakeSystemDestinationRefusedActive(active Version) bool {
 	return Version0_17_0Active(active)
 }
+
+// DepositBehindOp0Active (0.17.0, H17 DEPOSIT-OP0-SKIP-1) reports whether a
+// gateway transfer at op 1 or later of a Hive transaction whose op 0 is an
+// account_update or a contract create / update is processed as an ordinary
+// deposit (the op-0 branch skipped the whole transaction, so it was credited
+// to nobody; an underpaid or HIVE contract fee the same). It changes ledger
+// state, so it is consensus.
+func DepositBehindOp0Active(active Version) bool {
+	return Version0_17_0Active(active)
+}
