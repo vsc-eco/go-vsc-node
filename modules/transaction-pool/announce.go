@@ -20,9 +20,15 @@ import (
 // queue: per account in nonce order, at least announceGap after that account's
 // previous announce, so a receiver has stored nonce n before n+1 arrives. And
 // while such a transaction is still pending it is announced again: after
-// reannounceEvery, then after twice that, and so on (six times within
-// reannounceFor), so one lost message is not for ever and a transaction that
-// never confirms costs the network a handful of messages, not one a minute.
+// reannounceEvery, then after twice that, at most reannounceMaxWait apart,
+// until it settles or reannounceFor has passed. So one lost message is not for
+// ever, and a node that was offline (or cut off) when the transaction went out
+// has it within one gap of coming back (TX-GOSSIP-STALL, 18ah: it used to stop
+// after an hour, so a longer outage froze the sender's account on the nodes
+// that missed it). CometBFT resends its whole mempool to a peer that reconnects
+// and go-ethereum announces its pending pool to each new peer; pubsub has no
+// per-peer send, so a bounded resend schedule gives the same guarantee. A
+// transaction that never confirms costs one message per reannounceMaxWait.
 //
 // Only the sender changes. What a node accepts from gossip is untouched, so a
 // receiver on any version benefits and no two versions pool different sets.
@@ -30,10 +36,11 @@ import (
 // In memory. After a restart the transactions taken before it are not
 // announced again (their signatures are not stored).
 const (
-	announceGap     = 250 * time.Millisecond
-	announceTick    = 50 * time.Millisecond
-	reannounceEvery = 60 * time.Second
-	reannounceFor   = time.Hour
+	announceGap       = 250 * time.Millisecond
+	announceTick      = 50 * time.Millisecond
+	reannounceEvery   = 60 * time.Second
+	reannounceMaxWait = 4 * time.Minute
+	reannounceFor     = 24 * time.Hour
 	// announcePerTick bounds what one tick publishes over all accounts (320 a
 	// second), so a sweep that finds many transactions due does not flood the
 	// receivers, which drop messages past their own limits.
@@ -224,12 +231,15 @@ func (a *announcer) sweep() {
 
 // reannounceWait is how long after its last announce a transaction that was
 // announced again resends times already is due again: reannounceEvery, doubled
-// each time.
+// each time, at most reannounceMaxWait.
 func reannounceWait(resends int) time.Duration {
 	if resends > 6 {
 		resends = 6
 	}
-	return reannounceEvery << resends
+	if w := reannounceEvery << resends; w < reannounceMaxWait {
+		return w
+	}
+	return reannounceMaxWait
 }
 
 // run announces until ctx is done.
