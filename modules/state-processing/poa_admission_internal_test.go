@@ -2,9 +2,11 @@ package state_engine
 
 import (
 	"encoding/json"
+	"fmt"
 	"testing"
 
 	systemconfig "vsc-node/modules/common/system-config"
+	vdb "vsc-node/modules/db"
 	governance_db "vsc-node/modules/db/vsc/governance"
 	"vsc-node/modules/db/vsc/poaseats"
 	governance "vsc-node/modules/governance"
@@ -276,16 +278,43 @@ func TestAdmitVoteElectorateIsSnapshottedAtProposalCreation(t *testing.T) {
 	}
 }
 
-// A transient registry read must not lower the threshold by shrinking the
-// electorate. Refusing to tally is the only safe response.
-func TestAdmitVoteRefusesToTallyOnReadFailure(t *testing.T) {
+// POA-VOTE-READERR-1 (row 38), the electorate reads. A transient registry read
+// must neither lower the bar (a partial electorate) nor drop the vote on this
+// node only (its seat set would diverge from its peers'): it waits for a
+// complete read and counts the vote against the full electorate. With 3 seats
+// the bar is 2, so bob's vote is the deciding one in each case.
+func TestAdmitVoteElectorateReadErrorBlocksNotDrops(t *testing.T) {
+	p := admitPayload(t, "newop", "ubo-new")
+	t.Run("eligibility read at the vote's height", func(t *testing.T) {
+		se, seats, _ := admitEnv(t, 7, "alice", "bob", "carol")
+		seats.failAtHeightFor = map[uint64]int{101: 1} // bob votes at 101
+		vote(se, "newop", "ubo-new", 100, p, "alice", "bob")
+		if _, seated, _ := seats.GetSeat("newop"); !seated {
+			t.Fatal("one transient error dropped the deciding vote on this node (its peers seated newop)")
+		}
+	})
+	t.Run("tally snapshot read at the proposal's creation height", func(t *testing.T) {
+		se, seats, _ := admitEnv(t, 7, "alice", "bob", "carol")
+		vote(se, "newop", "ubo-new", 100, p, "alice")
+		seats.failAtHeightFor = map[uint64]int{100: 1} // only bob's snapshot read fails
+		se.handleAdmitVote(p, "bob", "tx-bob", 101)
+		if _, seated, _ := seats.GetSeat("newop"); !seated {
+			t.Fatal("one transient error dropped the deciding vote on this node (its peers seated newop)")
+		}
+	})
+}
+
+// A seat registry that does not DECODE is the same bytes on every node, so the
+// vote is refused on every node alike (no retry, no divergence) and the bar is
+// never computed from a partial electorate.
+func TestAdmitVoteRefusesToTallyOnUndecodableRegistry(t *testing.T) {
 	se, seats, _ := admitEnv(t, 7, "alice", "bob", "carol")
 	p := admitPayload(t, "newop", "ubo-new")
-	seats.failReads = true
+	seats.seatsAtHeightErr = fmt.Errorf("poa_seats: decode: %w", vdb.ErrDecode)
 
 	vote(se, "newop", "ubo-new", 100, p, "alice", "bob", "carol")
 
-	seats.failReads = false
+	seats.seatsAtHeightErr = nil
 	if _, seated, _ := seats.GetSeat("newop"); seated {
 		t.Fatal("a seat was admitted while the registry was unreadable — a partial electorate lowers the 2/3 bar")
 	}
