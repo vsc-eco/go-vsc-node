@@ -128,6 +128,18 @@ func (r *queryResolver) simulateContractCallsOn(ctx context.Context, input Simul
 		return nil, fmt.Errorf("maximum 10 calls per simulation")
 	}
 
+	// DRYRUN-PAYLOAD-CAP-1 (row 78): the chain refuses a call whose payload is
+	// over params.MAX_CONTRACT_PAYLOAD_SIZE before it fetches the contract
+	// (TxVscCallContract.ExecuteTx, 100 RC charged), so a preview must never
+	// report success for one. It did on the release tree (devnet d20 11-29: a
+	// 9,002-byte payload previewed as success). On 11-25 the old RC price only
+	// happened to refuse it ("cost limit exceeded"); there was never a size check.
+	for i, call := range input.Calls {
+		if len(call.Payload) > params.MAX_CONTRACT_PAYLOAD_SIZE {
+			return nil, fmt.Errorf("call %d: payload is %d bytes; the chain refuses a contract call payload over %d bytes", i, len(call.Payload), params.MAX_CONTRACT_PAYLOAD_SIZE)
+		}
+	}
+
 	// Pentest finding F14: the resolver previously accepted any
 	// value (including the empty list and unprefixed garbage) for
 	// required_auths and required_posting_auths and derived caller
