@@ -2,6 +2,7 @@ package state_engine
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -9,6 +10,8 @@ import (
 	"vsc-node/modules/common/params"
 	"vsc-node/modules/db/vsc/consensus_state"
 	"vsc-node/modules/db/vsc/elections"
+
+	"github.com/libp2p/go-libp2p/core/peer"
 )
 
 func isRecoveryAllowlistedCustomJSON(id string) bool {
@@ -36,6 +39,19 @@ func (se *StateEngine) refreshChainConsensusCache() {
 	se.chainConsensusMu.Lock()
 	se.chainConsensusCache = st
 	se.chainConsensusMu.Unlock()
+}
+
+// gatewaySettlementParity reports whether the gateway settlement-parity rules
+// are in force at this Hive block. 0 = INERT, so every network behaves exactly
+// as it did before until an operator pins a future height. See
+// params.ConsensusParams.GatewaySettlementParityHeight for what the three
+// changes are and why they share one gate.
+func (se *StateEngine) gatewaySettlementParity(blockHeight uint64) bool {
+	if se == nil || se.sconf == nil {
+		return false
+	}
+	h := se.sconf.ConsensusParams().GatewaySettlementParityHeight
+	return h > 0 && blockHeight >= h
 }
 
 func (se *StateEngine) chainProcessingSuspended() bool {
@@ -275,10 +291,13 @@ func (se *StateEngine) upsertVersionProposal(p consensus_state.VersionProposal) 
 	if !replaced {
 		props = append(props, p)
 	}
-	if err := se.consensusState.SetVersionProposals(context.Background(), props); err != nil {
-		log.Warn("SetVersionProposals failed", "err", err)
-		return
-	}
+	// CONSENSUS-STATE-WRITE-NOFAILSTOP-1 (row 39): fail-stop. A failed write
+	// left this proposal out of the cache and the NEXT upsert rewrote the set
+	// without it, losing it on this node until its proposer re-proposed (its
+	// election CID then differed every epoch). A whole-set write, safe to repeat.
+	blockingRetry("consensusState.SetVersionProposals(upsert)", func() error {
+		return se.consensusState.SetVersionProposals(context.Background(), props)
+	})
 	se.refreshChainConsensusCache()
 }
 
@@ -303,6 +322,28 @@ func (se *StateEngine) electionAtHeight(height uint64) (elections.ElectionResult
 	return result, nil
 }
 
+// electionAtHeightOrBlock is electionAtHeight for consensus paths (block
+// validation, key lifecycle): a transient read error blocks and retries
+// (fail-stop) instead of returning, and only a deterministic miss (no election
+// below the height, an undecodable or unencodable record) is an error, the same
+// on every node. BLOCKSKIP-READERR-1 (row 42): a transient election read in
+// TxProposeBlock validation returned BlockSkip on that node only, so it never
+// applied that L2 block while its peers did, and nothing replays it.
+// electionAtHeight itself stays non-blocking for its display caller.
+func (se *StateEngine) electionAtHeightOrBlock(height uint64, what string) (elections.ElectionResult, error) {
+	var out elections.ElectionResult
+	var miss error
+	blockingRetry(fmt.Sprintf("electionAtHeight(%d) [%s]", height, what), func() error {
+		r, err := se.electionAtHeight(height)
+		if err != nil && !isDeterministicReadMiss(err) {
+			return err
+		}
+		out, miss = r, err
+		return nil
+	})
+	return out, miss
+}
+
 // onElectionStored records that a new election was persisted: the produce-block
 // schedule memo is dropped (a mid-round election changes the schedule for later
 // slots), the height election cache is cleared, and the latest-election mirror
@@ -313,6 +354,7 @@ func (se *StateEngine) electionAtHeight(height uint64) (elections.ElectionResult
 // schedule-memo hits into recomputes (still correct) until the next successful
 // store.
 func (se *StateEngine) onElectionStored(elecResult elections.ElectionResult) {
+	se.electionStoredEpoch.Store(elecResult.Epoch + 1)
 	se.scheduleRoundStart = 0
 	se.scheduleCached = nil
 	se.latestElectionEpoch = elecResult.Epoch
@@ -378,6 +420,31 @@ func (se *StateEngine) displayActiveConsensusVersion(blockHeight uint64) consens
 		return consensusversion.Version{}
 	}
 	return elections.ResultVersion(elec)
+}
+
+// ActiveConsensusVersionOnce is ActiveConsensusVersion with ONE database
+// attempt, for a read-only API path that must answer exactly what the chain
+// would (a dry run picks its contract-call gates from it): the same version on
+// success, the zero version on a deterministic absence, and the transient error
+// itself instead of blocking, so the caller reports "database unavailable".
+// Never use it on a path that affects state.
+func (se *StateEngine) ActiveConsensusVersionOnce(blockHeight uint64) (consensusversion.Version, error) {
+	e, err := se.electionDb.GetElectionByHeight(blockHeight)
+	if err != nil {
+		if isTransientReadErr(err) {
+			return consensusversion.Version{}, err
+		}
+		return consensusversion.Version{}, nil
+	}
+	return elections.ResultVersion(e), nil
+}
+
+// DisplayActiveConsensusVersion is displayActiveConsensusVersion for API
+// packages (gql): it never blocks and fails open to the zero version. A display
+// path that needs a consensus rule's switch (a wallet showing what the engine
+// enforces) resolves the version here, never through ActiveConsensusVersion.
+func (se *StateEngine) DisplayActiveConsensusVersion(blockHeight uint64) consensusversion.Version {
+	return se.displayActiveConsensusVersion(blockHeight)
 }
 
 // VaultRotationV2InForce is the SINGLE definition of "is the BTC
@@ -667,10 +734,10 @@ func (se *StateEngine) PruneVersionProposalsAfterElection(elec elections.Electio
 	if !changed {
 		return
 	}
-	if err := se.consensusState.SetVersionProposals(context.Background(), kept); err != nil {
-		log.Warn("prune version proposals failed", "err", err)
-		return
-	}
+	// Row 39: fail-stop (see upsertVersionProposal).
+	blockingRetry("consensusState.SetVersionProposals(prune)", func() error {
+		return se.consensusState.SetVersionProposals(context.Background(), kept)
+	})
 	se.refreshChainConsensusCache()
 }
 
@@ -730,4 +797,56 @@ func firstHiveAuth(auths []string) string {
 // is informational and not coordinated).
 func coordinationTarget(v consensusversion.Version) consensusversion.Version {
 	return consensusversion.Version{Major: v.Major, Consensus: v.Consensus}
+}
+
+// ElectionMemberPeers maps the libp2p peer id of every member of the election
+// in force at bh to its Hive account, from chain state (the election and the
+// witness table at bh). Topic validators use it to bind an authenticated
+// pubsub author to the account a message claims to come from (H21 / NEW-GW-5
+// flood guard, modules/p2p/admission). A read error returns it, and the
+// caller keeps its previous map; a member with no witness record or no peer id
+// is simply absent.
+func (se *StateEngine) ElectionMemberPeers(bh uint64) (map[peer.ID]string, error) {
+	if se == nil || se.electionDb == nil || se.witnessDb == nil {
+		return nil, fmt.Errorf("state engine not wired")
+	}
+	election, err := se.electionDb.GetElectionByHeight(bh)
+	if err != nil {
+		return nil, err
+	}
+	members := election.Members
+	// The previous committee too: around an election both sign and produce
+	// (the new one from its first slot, the old one finishing its own), and a
+	// rebuild can trail the switch by a few blocks.
+	if election.BlockHeight > 0 {
+		if prev, perr := se.electionDb.GetElectionByHeight(election.BlockHeight - 1); perr == nil {
+			members = append(append([]elections.ElectionMember{}, members...), prev.Members...)
+		}
+	}
+	out := make(map[peer.ID]string, len(members))
+	for _, member := range members {
+		w, err := se.witnessDb.GetWitnessAtHeight(member.Account, &bh)
+		if err != nil {
+			return nil, err
+		}
+		if w == nil || w.PeerId == "" {
+			continue
+		}
+		id, err := peer.Decode(w.PeerId)
+		if err != nil {
+			continue
+		}
+		out[id] = member.Account
+	}
+	return out, nil
+}
+
+// ElectionsStoredMark changes whenever this node stores a new election
+// (0 until the first). Readers on other goroutines (topic flood guards) use it
+// to rebuild their member maps at once instead of on their next interval.
+func (se *StateEngine) ElectionsStoredMark() uint64 {
+	if se == nil {
+		return 0
+	}
+	return se.electionStoredEpoch.Load()
 }

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"vsc-node/modules/common"
 	libp2p "vsc-node/modules/p2p"
+	"vsc-node/modules/p2p/admission"
 	"weak"
 
 	"github.com/ipfs/go-cid"
@@ -79,11 +80,20 @@ func (d *electionProposer) stopP2P() error {
 // DB hiccup or an un-announced peer id can never stall election liveness.
 // Determinism is not required here — this is a per-node propagation filter, not
 // a CID input.
+//
+// H27 (ELECTION-SIGNREQ-AMPLIFY-1): any registered witness could send these at
+// any rate, and each sign_request cost a makeElection re-derivation. A
+// per-author cap now runs FIRST (before the witness-DB lookup, so a flood
+// under one key costs a map lookup per message, not a Mongo query); an
+// election round sends one request per attempt and one response per member.
 func (s p2pSpec) ValidateMessage(ctx context.Context, from peer.ID, msg *pubsub.Message, parsedMsg p2pMessage) bool {
 	if parsedMsg.Type != "sign_request" && parsedMsg.Type != "sign_response" {
 		return false
 	}
 	if parsedMsg.Op != "hold_election" {
+		return false
+	}
+	if !electionMsgLimiter.Allow(msg.GetFrom(), 1) {
 		return false
 	}
 	proposer := s.electionProposer.Value()
@@ -138,6 +148,16 @@ func (s p2pSpec) HandleMessage(
 			// previous election, so the peer-supplied BlockHeight is advisory
 			// only (kept in logs for diagnostics) and cannot poison the anchor
 			// or shift the sample window (audit F5 / CP-0b).
+			// H27: the cheap "already stored" read first, so a repeated or
+			// replayed request for a settled epoch never re-derives it. Same
+			// outcome as before: a stored epoch is never signed again.
+			if existing := ep.elections.GetElection(signReq.Epoch); existing != nil {
+				log.Verbose("sign_request: election already stored locally; not signing again",
+					"from", from.String(),
+					"req_epoch", signReq.Epoch)
+				return nil
+			}
+
 			electionHeader, electionData, err := ep.makeElection(signReq.Epoch)
 
 			if err != nil {
@@ -245,8 +265,16 @@ func (s p2pSpec) HandleMessage(
 			ep.sigChannelsMu.Lock()
 			sigCh := ep.sigChannels[signResp.Epoch]
 			ep.sigChannelsMu.Unlock()
-			if sigCh != nil {
-				sigCh <- &signResp
+			// ELECTION-SIGRESP-BLOCK-1: never block the pubsub dispatch
+			// goroutine. The channel is buffered to the member count and each
+			// author is admitted once per epoch, so honest responses always
+			// fit; a full buffer means a late or duplicate response, which the
+			// collector would not count anyway.
+			if sigCh != nil && electionSigSeen.First(fmt.Sprint(signResp.Epoch), from) {
+				select {
+				case sigCh <- &signResp:
+				default:
+				}
 			}
 		}
 	}
@@ -379,3 +407,11 @@ func signCid(conf common.IdentityConfig, cid cid.Cid) (blsu.Signature, error) {
 
 	return *sig, nil
 }
+
+var (
+	// electionMsgLimiter: per-author cap on election sign traffic (H27).
+	electionMsgLimiter = admission.NewLimiter(1, 30).Named("election message")
+	// electionSigSeen: one sign_response per author per epoch reaches the
+	// collector (ELECTION-SIGRESP-BLOCK-1).
+	electionSigSeen = admission.NewSeen()
+)

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"sync/atomic"
 	"time"
+	"vsc-node/modules/gql/clientkey"
 
 	"vsc-node/lib/utils"
 	"vsc-node/lib/vsclog"
@@ -95,7 +96,7 @@ func (g *gqlManager) Init() error {
 	// definitions is rejected before gqlparser's O(F^2) fragment
 	// cycle validator can stall the server.
 	mux.Handle("POST /api/v1/graphql",
-		http.MaxBytesHandler(fragmentDefLimiter(gqlServer), MaxRequestBodyBytes))
+		http.MaxBytesHandler(fragmentDefLimiter(clientkey.Middleware(gqlServer)), MaxRequestBodyBytes))
 	mux.Handle("GET /sandbox", pg.ApolloSandboxHandler("Apollo Sandbox", "/api/v1/graphql"))
 
 	// review2 HIGH #18: previously /health (and any non-GraphQL path) fell

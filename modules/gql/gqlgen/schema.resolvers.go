@@ -451,17 +451,20 @@ func (r *queryResolver) GetAccountRc(ctx context.Context, account string, height
 	// fresh account), NOT mongo.ErrNoDocuments - so the old ErrNoDocuments-only guard fell
 	// through and balRecord.HBD below nil-panicked on any fresh account's RC query. Surface a
 	// real DB error, and treat an absent record (nil, with or without ErrNoDocuments) as a
-	// zero-HBD account that reports only the free allowance.
+	// zero-HBD account (RC-GQL-2 below: still minus whatever it has frozen).
 	if err != nil && err != mongo.ErrNoDocuments {
 		return nil, fmt.Errorf("failed to get balance record for %s: %w", account, err)
 	}
-	if balRecord == nil {
-		return &rcDb.RcRecord{
-			Account:     account,
-			Amount:      amount,
-			MaxRcs:      maxRcs,
-			BlockHeight: blockHeight,
-		}, nil
+	// RC-GQL-2: an account with no balance record has no HBD, which is NOT the
+	// same as having nothing frozen. The early return here reported the free
+	// allowance in full without ever reading the RC record, so a Hive account
+	// that never held HBD — the one whose whole budget is that allowance — was
+	// told it had all 10,000 RC while the engine enforced 0, and showed no sign
+	// of the return it was waiting on. Carry a zero HBD balance through the same
+	// path as any other, so the frozen total is subtracted either way.
+	var hbdBal int64
+	if balRecord != nil {
+		hbdBal = balRecord.HBD
 	}
 
 	rcRecord, err := r.Rc.GetRecord(account, blockHeight)
@@ -474,21 +477,34 @@ func (r *queryResolver) GetAccountRc(ctx context.Context, account string, height
 		// freshly funded mapping-bot DID) it had 0 RC.
 		return &rcDb.RcRecord{
 			Account:     account,
-			Amount:      amount + balRecord.HBD,
-			MaxRcs:      maxRcs + balRecord.HBD,
+			Amount:      amount + hbdBal,
+			MaxRcs:      maxRcs + hbdBal,
 			BlockHeight: blockHeight,
 		}, nil
 	}
 
 	//Add MAX RC balance from HBD
-	maxRcs = maxRcs + balRecord.HBD
+	maxRcs = maxRcs + hbdBal
 	//Add available RCs from HBD; this may be changed later
-	amount = amount + balRecord.HBD
+	amount = amount + hbdBal
 
 	//Get number of blocks that have elapsed since the last RC update
 	// review2 MEDIUM #107: overflow/negative/underflow-safe shared helper
 	// (was an inline int64(diff*uint64(amount)/period)).
-	frozenAmount := rc_system.CalculateFrozenBal(rcRecord.BlockHeight, highestHeight, rcRecord.Amount)
+	// RC-CEILING-OVERHANG-1 (0.18.0): the return is applied to the stored
+	// amount capped at what the account can owe, which is maxRcs here. A wallet
+	// decides nothing, but it has to show what the engine enforces — the lesson
+	// of RC-GQL-2 three lines up — so it reads the rule rather than assuming
+	// either side of it.
+	var capped bool
+	if r.StateEngine != nil {
+		// The display read: RcSystem.FrozenCapped resolves the version through
+		// the engine's fail-stop election read, which would hold this API call
+		// for as long as Mongo is down (ActiveConsensusVersion: "API/display
+		// paths must NOT use this"). A blip shows the uncapped figure instead.
+		capped = consensusversion.FrozenRcCappedAtCeilingActive(r.StateEngine.DisplayActiveConsensusVersion(highestHeight))
+	}
+	frozenAmount := rc_system.EffectiveFrozenBal(rcRecord.BlockHeight, rcRecord.Amount, maxRcs, highestHeight, capped)
 	//Cap frozen to max available RCs
 	if frozenAmount > maxRcs {
 		frozenAmount = maxRcs

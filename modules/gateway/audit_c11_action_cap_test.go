@@ -17,9 +17,9 @@ import (
 	"fmt"
 	"testing"
 
+	"vsc-node/lib/test_utils"
 	systemconfig "vsc-node/modules/common/system-config"
 	ledgerDb "vsc-node/modules/db/vsc/ledger"
-	"vsc-node/lib/test_utils"
 
 	"github.com/vsc-eco/hivego"
 )

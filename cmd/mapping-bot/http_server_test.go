@@ -16,6 +16,7 @@ import (
 	contractinterface "vsc-node/cmd/mapping-bot/contract-interface"
 	"vsc-node/cmd/mapping-bot/database"
 	"vsc-node/cmd/mapping-bot/mapper"
+	"vsc-node/modules/gql/clientkey"
 
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/hasura/go-graphql-client"
@@ -372,4 +373,33 @@ func TestRequestHandler_RefusesARefundToItsOwnDepositAddress(t *testing.T) {
 	w = httptest.NewRecorder()
 	requestHandler(t.Context(), bot).ServeHTTP(w, jsonRequest(t, http.MethodPost, "/", requestBody{Instruction: own}))
 	assert.Equal(t, http.StatusCreated, w.Code)
+}
+
+// BOT-REGISTER-FLOOD-1 (H31, row 66): one client is capped at 20 registrations
+// a minute; another client is unaffected.
+func TestRequestHandlerRateLimited(t *testing.T) {
+	db := setupTestDatabase(t)
+	bot := newTestBot(t, db)
+	saved := registerLimiter
+	registerLimiter = clientkey.NewRateLimiter(20, 600, time.Minute, 4096)
+	defer func() { registerLimiter = saved }()
+	send := func(remote string, i int) int {
+		req := jsonRequest(t, http.MethodPost, "/", requestBody{Instruction: fmt.Sprintf("deposit_to=hive:flood%d", i)})
+		req.RemoteAddr = remote
+		w := httptest.NewRecorder()
+		requestHandler(t.Context(), bot).ServeHTTP(w, req)
+		return w.Code
+	}
+	limited := 0
+	for i := 0; i < 30; i++ {
+		if send("203.0.113.9:1000", i) == http.StatusTooManyRequests {
+			limited++
+		}
+	}
+	if limited != 10 {
+		t.Fatalf("30 registrations from one client: %d refused, want 10", limited)
+	}
+	if code := send("198.51.100.7:1000", 999); code == http.StatusTooManyRequests {
+		t.Fatal("another client was refused")
+	}
 }

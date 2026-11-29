@@ -388,7 +388,29 @@ var EVM_MAINNET_HEIGHT uint64 = 111_820_000
 // past it: a height already passed makes the addition live the moment a node upgrades.
 var TESTNET_PENDULUM_3POOL_HEIGHT uint64 = 8_192_650
 
+// TESTNET_PENDULUM_EVM_COLLATERAL_HEIGHT is the testnet Hive L1 block from which the
+// testnet ETH:HBD and HBD:USDC pools also count as pendulum collateral (geometry P),
+// as mainnet's do from EVM_MAINNET_HEIGHT (MainnetConfig, Collateral: true). Until
+// it they stay swap-only, as since TESTNET_PENDULUM_3POOL_HEIGHT. Testnet only and
+// consensus input: every testnet node must run a build carrying it before the
+// height, or it computes a different fee split at the first swap after it. Pinned
+// 2026-11-29 from testnet head 8,667,593 (13:17 UTC) + ~132,400 blocks (~4.6 days at
+// 3 s, ~2026-12-04 01:20 CET). Re-pin if the rollout slips past it.
+var TESTNET_PENDULUM_EVM_COLLATERAL_HEIGHT uint64 = 8_800_000
+
 var CONTRACT_CALL_MAX_RECURSION_DEPTH = 20
+
+// NESTED_CALL_OVERHEAD_GAS is the gas a contracts.call (nested or try/catch)
+// costs on top of what the callee itself uses, from consensus 0.17.0
+// (consensusversion.NestedCallOverheadActive; EPHEM-SNAPSHOT-AMPLIFY-1 / H36,
+// the multiplier of COMPUTE-SLOT-OVERRUN-1). Each nested call builds a fresh
+// WasmEdge VM, registers the host modules and (try) snapshots state and
+// ledger, measured at ~3.3 ms per call (T110 bench 2026-11-24, 100 try calls =
+// 328 ms) while it was charged only the callee's few thousand gas cycles —
+// about 50x under the price of plain compute (1.46 ms per RC = 100,000 gas).
+// 250,000 gas = 2.5 RC ~ 3.6 ms at that price. A router -> pool -> mapping
+// swap pays it twice (+5 RC).
+const NESTED_CALL_OVERHEAD_GAS uint = 250_000
 
 // ───── Contract update timelock ─────
 //
@@ -665,7 +687,76 @@ type ConsensusParams struct {
 	// mapping contract that refunds to refund_to, then Altera's
 	// DEPOSIT_SWAP_REFUNDS_ACTIVE), and with Altera's swapCalc switching to the
 	// same rule at the same height (its quotes set min_amount_out).
+	// ALSO REQUIRED FIRST: dex-router-v2's payout-return floor must measure the
+	// pool's real round-trip cost (returnMin/newReturnFloor), not the trader's
+	// pre-slip input less returnSlipBps. Without slip parity the 1% total-fee
+	// clamp kept a round trip inside that 5% allowance; parity removes the clamp,
+	// so any swap large against its pool costs MORE to round-trip than the floor
+	// permits and a refused payout's refund can never be swapped back — it sits
+	// in the hold, flat for a day (PayoutFloorFor) and then decaying 5%/day
+	// (PayoutFloorDays). Devnet SWAP-SAFETY S8: 2 HBD against 50 HBD of depth
+	// costs 7.67%, the old floor allowed 5.00%, and the floor was unfillable the
+	// moment it was written. Pinned without a devnet by
+	// contracts/dex-router-v2/return_floor_test.go.
 	PendulumSlipParityHeight uint64 `json:"pendulumSlipParityHeight,omitempty"`
+
+	// GatewaySettlementParityHeight (Hive L1 block) makes the gateway's
+	// settlement bookkeeping say exactly what was paid. 0 = INERT, the safe
+	// default; every network ships 0 until an operator pins a future height.
+	//
+	// Pay-once on the gateway rests on ONE signal: the mined `vsc.actions`
+	// header turning each listed action into status "complete". There is no
+	// per-withdrawal in-flight lock (c9a86798 added one, cc6b7d33 reverted it
+	// because cosigners stranded withdrawals in "processing" when the leader's
+	// broadcast failed), so losing that signal means the action stays "pending",
+	// is re-selected by GetPendingActions every action tick (~60 s), and is PAID
+	// AGAIN -- the 2026-05 mainnet shape, 34 duplicate action groups / 68 extra
+	// payouts. Three of the ways it is lost cannot be fixed node-locally because
+	// they change what the chain records, so they gate here:
+	//
+	//   A  state-processing: a `vsc.actions` header whose JSON fails to decode
+	//      was skipped by a bare `if err == nil`, costing settlement for the
+	//      WHOLE FLEET (every node agrees, so every node re-pays). Gated: if the
+	//      ops list survived the decode error, settle from it anyway. Unknown and
+	//      malformed `cleared_ops` degrades safely -- IndexActions ignores an
+	//      undecodable bitmap and every unstake takes the full delay.
+	//   B  state-processing: settlement was also skipped while the chain was
+	//      processing-suspended, although the gateway keeps paying through a
+	//      suspension and `vsc.fr_sync` right beside it has no such gate.
+	//      A suspension must stop new user intent, not the bookkeeping that
+	//      records payouts already made. Gated: settle regardless of suspension.
+	//      (Latent today -- RecoveryMultisigAccounts is populated nowhere, so
+	//      vsc.recovery_suspend is refused -- but armed by one config line.)
+	//   C  gateway/multisig: executeActions appended an action id to executedOps
+	//      BEFORE its own skip guards (non-"hive:" destination, unformattable
+	//      amount), so a withdrawal the gateway deliberately did NOT pay still
+	//      settled to "complete". The user's L2 debit already happened, so that
+	//      is value gone with nothing pending and nothing to retry -- the
+	//      opposite failure to A and B. Gated: append only where the op is
+	//      produced. (Latent today: the only non-"hive:" destinations are
+	//      eth:/did:pkh: for assets eth and usdc, which are not core-ledger
+	//      assets, so GetBalance returns 0 and the withdrawal is refused for
+	//      insufficient balance. Armed the moment anything credits eth or usdc
+	//      in the core ledger.)
+	//
+	// WHY ONE GATE FOR ALL THREE: B changes how a header is interpreted and C
+	// changes what a header contains. Flipping them apart would have nodes
+	// settling a batch built under the other rule. C also re-indexes
+	// executedOps, whose POSITIONS are the bit indexes of the ClearedOps bitmap
+	// (multisig.go: bs.SetBit(&bs, idx, 1)), so a mixed fleet computes different
+	// cleared sets and different txids and payouts stall until it converges.
+	//
+	// DEPLOY DISCIPLINE: same as BondInclusionActivationHeight -- pin a height
+	// far enough out that every node is upgraded before it, never a height in
+	// the past (a reindex would then replay history under the new rule and
+	// diverge from nodes that did not).
+	//
+	// The node-local half of this bug class is NOT gated and ships
+	// unconditionally: ExecuteComplete returns its error and its callers
+	// fail-stop (ledger.go, ledger_system.go, state_engine.go), and
+	// reconcilePendingActions reports an action left pending past its payout
+	// window. Those change no chain state.
+	GatewaySettlementParityHeight uint64 `json:"gatewaySettlementParityHeight,omitempty"`
 
 	// MaxNewMembersPerElection (audit F6 / THORChain NumberOfNewNodesPerChurn)
 	// caps how many NEW members (accounts not in the previous ratified election)
@@ -1250,6 +1341,19 @@ type OracleParams struct {
 	// at that height stop agreeing, as at any consensus upgrade. A bridge with
 	// no height is never a consensus input, and a node refuses to start with
 	// one (ValidateEvmBridges).
+	//
+	// DEPLOY ORDER (GLAM-1, any Glamsterdam-priced chain): the bridge owner MUST
+	// set the default ETH payout gas limit with setETHGasLimit (ETHGasLimitKey,
+	// "egl", an Operational proposal) BEFORE the bridge pays anyone. The payout
+	// gas falls back to the unmap's own gas_limit, then egl, then
+	// constants.ETHTransferGas = 21,000 — and 21,000 only pays a transfer to an
+	// account that ALREADY EXISTS. Under EIP-8037 state-creation pricing a
+	// transfer that CREATES its recipient costs ~207,000, so with egl unset every
+	// swap payout to a fresh wallet mines status 0 and loses its fee (the value
+	// is held/refunded, so nothing is stolen). Live on Sepolia since 2026-10-06;
+	// no mainnet date yet. Devnet SWAP-SAFETY S10/S11 failed exactly this way
+	// while S9 passed, because S9 pays the depositor, an address that exists.
+	// 250,000 is the value the harness and the contract default both use.
 	EvmBridgeFromHeight map[string]uint64 `json:"evmBridgeFromHeight,omitempty"`
 
 	// Deprecated: use ChainContracts["BTC"] instead.

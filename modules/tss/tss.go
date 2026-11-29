@@ -2025,13 +2025,21 @@ func (tssMgr *TssManager) RunActions(actions []QueuedAction, leader string, isLe
 	)
 
 	dispatchers := make([]Dispatcher, 0)
+	// TSS-SESSION-IDX-SHIFT-1 (0.17.0): content-named sessions, and an action
+	// that names a session already started this tick runs once.
+	contentIds := tssMgr.contentSessionIds(bh)
+	startedSessions := make(map[string]bool, len(actions))
 	for idx, action := range actions {
 
 		var sessionId string
 		if action.Type == KeyGenAction {
 			participants := make([]Participant, 0)
 
-			sessionId = sessionPrefixKeygen + strconv.Itoa(int(bh)) + "-" + strconv.Itoa(idx) + "-" + action.KeyId
+			sessionId = tssSessionId(sessionPrefixKeygen, bh, idx, action, contentIds)
+			if contentIds && startedSessions[sessionId] {
+				continue
+			}
+			startedSessions[sessionId] = true
 
 			// Blame exclusion for a keygen RETRY: decode each blame in the BLAME_EXPIRE
 			// window against the blame's OWN epoch election — setToCommitment encodes bit
@@ -2210,7 +2218,11 @@ func (tssMgr *TssManager) RunActions(actions []QueuedAction, leader string, isLe
 				continue
 			}
 
-			sessionId = sessionPrefixSign + strconv.Itoa(int(bh)) + "-" + strconv.Itoa(idx) + "-" + action.KeyId
+			sessionId = tssSessionId(sessionPrefixSign, bh, idx, action, contentIds)
+			if contentIds && startedSessions[sessionId] {
+				continue
+			}
+			startedSessions[sessionId] = true
 
 			commitment, err := tssMgr.tssCommitments.GetCommitmentByHeight(action.KeyId, bh, "reshare", "keygen")
 
@@ -2439,7 +2451,11 @@ func (tssMgr *TssManager) RunActions(actions []QueuedAction, leader string, isLe
 			tssMgr.bufferLock.Unlock()
 		} else if action.Type == ReshareAction {
 
-			sessionId = sessionPrefixReshare + strconv.Itoa(int(bh)) + "-" + strconv.Itoa(idx) + "-" + action.KeyId
+			sessionId = tssSessionId(sessionPrefixReshare, bh, idx, action, contentIds)
+			if contentIds && startedSessions[sessionId] {
+				continue
+			}
+			startedSessions[sessionId] = true
 
 			log.Verbose("creating reshare session", "sessionId", sessionId, "keyId", action.KeyId, "blockHeight", bh)
 			commitment, err := tssMgr.tssCommitments.GetCommitmentByHeight(action.KeyId, bh, "keygen", "reshare")
@@ -3774,3 +3790,31 @@ func New(
 // - Similar process to the above. However, the submitting node will submit the signature to chain. If the submitting node fails to submit, then a round robin submission process will occur to prevent redundancy failures.
 //
 // # Key reshare
+
+// contentSessionIds reports whether TssContentSessionIdsActive is in force at
+// bh (false without a scheduler: the legacy position-based names).
+func (tssMgr *TssManager) contentSessionIds(bh uint64) bool {
+	if tssMgr == nil || tssMgr.scheduler == nil {
+		return false
+	}
+	return consensusversion.TssContentSessionIdsActive(tssMgr.scheduler.TssMinimumConsensusVersion(bh))
+}
+
+// tssSessionId names a TSS session. Legacy (below 0.17.0): prefix + bh + "-" +
+// the action's POSITION in this node's list + "-" + keyId. Content-named
+// (0.17.0, TSS-SESSION-IDX-SHIFT-1): prefix + bh + "-" + keyId for keygen /
+// reshare (one per key per tick), and for a sign also the first 8 bytes of
+// sha256(message), so two different messages of one key are two sessions and
+// the same message requested twice is one. Every input is the action's own
+// content, identical on every node that runs it, so a node-local skip of some
+// OTHER action no longer renames this one.
+func tssSessionId(prefix string, bh uint64, idx int, action QueuedAction, contentIds bool) string {
+	if !contentIds {
+		return prefix + strconv.Itoa(int(bh)) + "-" + strconv.Itoa(idx) + "-" + action.KeyId
+	}
+	if prefix == sessionPrefixSign {
+		sum := sha256.Sum256(action.Args)
+		return prefix + strconv.Itoa(int(bh)) + "-m" + hex.EncodeToString(sum[:8]) + "-" + action.KeyId
+	}
+	return prefix + strconv.Itoa(int(bh)) + "-" + action.KeyId
+}

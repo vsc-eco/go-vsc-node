@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+	"vsc-node/lib/failstop"
 	"vsc-node/lib/vsclog"
 	"vsc-node/modules/common"
 	"vsc-node/modules/common/params"
@@ -64,6 +65,16 @@ type contractExecutionContext struct {
 	// per tx like ioWriteRcCost and carried into nested calls; off, a context
 	// stores values and keys of any size, as before.
 	stateSizeBound bool
+	// stateKeyNoSlash (0.17.0, NESTED-KEY-1): a state key with "/" is refused.
+	stateKeyNoSlash bool
+	// strictIntentLimits: 0.17.0 rows 19/63 (WithStrictIntentLimits).
+	strictIntentLimits bool
+	// nestedCallOverhead: 0.17.0, gas added to every contracts.call
+	// (params.NESTED_CALL_OVERHEAD_GAS; 0 before the line).
+	nestedCallOverhead uint
+	// pullRequiresCallerActive: 0.17.0 NEW-GW-3, a pull from a user account
+	// needs that account in RequiredAuths (WithPullRequiresCallerActive).
+	pullRequiresCallerActive bool
 
 	tokenLimits map[string]*int64
 
@@ -156,37 +167,7 @@ func New(
 	recursionDepth int,
 	opts ...Option,
 ) ContractExecutionContext {
-	seenTypes := make(map[string]bool)
 	tokenLimits := make(map[string]*int64)
-
-	for _, intent := range env.Intents {
-		if intent.Type == "transfer.allow" {
-			limit, ok := intent.Args["limit"]
-			if !ok {
-				continue
-			}
-			token, ok := intent.Args["token"]
-			if !ok {
-				continue
-			}
-			decimals := -1
-			decimalsStr, ok := intent.Args["decimals"]
-			if ok {
-				dec, err := strconv.Atoi(decimalsStr)
-				if err == nil {
-					decimals = dec
-				}
-			}
-			key := intent.Type + "-" + token
-			seen := seenTypes[key]
-			if seen {
-				continue
-			}
-			seenTypes[key] = true
-			val, _ := common.ParseDecimalsToBaseUnits(limit, decimals)
-			tokenLimits[token] = &val
-		}
-	}
 	ctx := &contractExecutionContext{
 		ledger:          ledger,
 		env:             env,
@@ -201,7 +182,74 @@ func New(
 	for _, opt := range opts {
 		opt(ctx)
 	}
+	ctx.parseIntentLimits()
 	return ctx
+}
+
+// parseIntentLimits turns the call's transfer.allow intents into per-token
+// pull limits. Runs after the options so it sees the 0.17.0 rule.
+//
+// INTENT-LIMIT-SCALE-1 / INTENT-LIMIT-OVERFLOW-UNLIMITED-1 (rows 19, 63,
+// 0.17.0 consensusversion.IntentLimitsStrictActive): without a `decimals` arg
+// the limit's precision was read from the STRING, so "10.0000" HBD (a user
+// reading 10 HBD) allowed 100 HBD; and a limit that overflowed int64 parsed to
+// MaxInt64 (the ParseInt error was dropped) = an UNLIMITED pull. From the line
+// a hive/hbd limit whose precision exceeds the asset's 3 decimals allows
+// nothing, and an unparseable or overflowing limit allows nothing; every other
+// limit parses exactly as before.
+func (ctx *contractExecutionContext) parseIntentLimits() {
+	seenTypes := make(map[string]bool)
+	for _, intent := range ctx.env.Intents {
+		if intent.Type != "transfer.allow" {
+			continue
+		}
+		limit, ok := intent.Args["limit"]
+		if !ok {
+			continue
+		}
+		token, ok := intent.Args["token"]
+		if !ok {
+			continue
+		}
+		decimals := -1
+		decimalsStr, hasDecimals := intent.Args["decimals"]
+		if hasDecimals {
+			dec, err := strconv.Atoi(decimalsStr)
+			if err == nil {
+				decimals = dec
+			}
+		}
+		key := intent.Type + "-" + token
+		if seenTypes[key] {
+			continue
+		}
+		seenTypes[key] = true
+		if ctx.strictIntentLimits && (token == "hive" || token == "hbd") {
+			// Same parse as before in every case but the two defects: the
+			// effective precision (the `decimals` arg, else the string's own
+			// fractional digits) may not exceed the asset's 3 decimals, and a
+			// parse error / overflow allows nothing. An integer string keeps
+			// meaning base units (Altera's add-liquidity sends "50000" for 50
+			// HBD); "4.395" keeps meaning 4.395.
+			precision := decimals
+			if precision < 0 {
+				precision = 0
+				if i := strings.IndexByte(limit, '.'); i >= 0 {
+					precision = len(limit) - i - 1
+				}
+			}
+			var val int64
+			if precision <= 3 {
+				if v, err := common.ParseDecimalsToBaseUnits(limit, decimals); err == nil && v >= 0 {
+					val = v
+				}
+			}
+			ctx.tokenLimits[token] = &val
+			continue
+		}
+		val, _ := common.ParseDecimalsToBaseUnits(limit, decimals)
+		ctx.tokenLimits[token] = &val
+	}
 }
 
 // Option mutates a fresh contractExecutionContext during construction.
@@ -307,6 +355,48 @@ func WithIoWriteRcCost(cost int) Option {
 	}
 }
 
+// WithPullRequiresCallerActive turns on 0.17.0's rule that a pull from a user
+// account needs that account's own ACTIVE signature
+// (consensusversion.PullRequiresCallerActiveAuthActive, NEW-GW-3).
+func WithPullRequiresCallerActive(active bool) Option {
+	return func(ctx *contractExecutionContext) { ctx.pullRequiresCallerActive = active }
+}
+
+// WithStrictIntentLimits applies 0.17.0's intent-limit rules
+// (consensusversion.IntentLimitsStrictActive, rows 19 / 63).
+func WithStrictIntentLimits(active bool) Option {
+	return func(ctx *contractExecutionContext) { ctx.strictIntentLimits = active }
+}
+
+// WithNestedCallOverhead charges params.NESTED_CALL_OVERHEAD_GAS per
+// contracts.call from 0.17.0 (consensusversion.NestedCallOverheadActive).
+func WithNestedCallOverhead(active bool) Option {
+	return func(ctx *contractExecutionContext) {
+		ctx.nestedCallOverhead = 0
+		if active {
+			ctx.nestedCallOverhead = params.NESTED_CALL_OVERHEAD_GAS
+		}
+	}
+}
+
+// NestedCallOverheadGas is the overhead this execution charges per
+// contracts.call (0 before 0.17.0).
+func (ctx *contractExecutionContext) NestedCallOverheadGas() uint {
+	return ctx.nestedCallOverhead
+}
+
+// StateKeySlashRefusedActive reports whether a state key with "/" is refused
+// (WithStateKeySlashRefused, NESTED-KEY-1).
+func (ctx *contractExecutionContext) StateKeySlashRefusedActive() bool {
+	return ctx.stateKeyNoSlash
+}
+
+// PullRequiresCallerActive reports whether this execution applies 0.17.0's
+// active-auth rule to pulls (NEW-GW-3).
+func (ctx *contractExecutionContext) PullRequiresCallerActive() bool {
+	return ctx.pullRequiresCallerActive
+}
+
 // WithStateSizeBound turns on consensus 0.16.0's bound on one stored value
 // (params.MAX_STATE_VALUE_BYTES) and one key (params.MAX_STATE_KEY_BYTES):
 // a write over either fails. A stored value or a directory shard is one block,
@@ -314,6 +404,12 @@ func WithIoWriteRcCost(cost int) Option {
 // (consensusversion.SlotObjectSizeBoundActive).
 func WithStateSizeBound(active bool) Option {
 	return func(ctx *contractExecutionContext) { ctx.stateSizeBound = active }
+}
+
+// WithStateKeySlashRefused refuses a state write whose key contains "/"
+// (consensusversion.StateKeySlashRefusedActive, NESTED-KEY-1).
+func WithStateKeySlashRefused(active bool) Option {
+	return func(ctx *contractExecutionContext) { ctx.stateKeyNoSlash = active }
 }
 
 // StateSizeBoundActive reports whether this execution bounds stored values and keys.
@@ -518,6 +614,9 @@ func (ctx *contractExecutionContext) GetEnv() result.Result[string] {
 }
 
 func (ctx *contractExecutionContext) SetState(key string, value string) result.Result[struct{}] {
+	if ctx.stateKeyNoSlash && strings.Contains(key, "/") {
+		return result.Err[struct{}](errors.Join(fmt.Errorf(contracts.SDK_ERROR), fmt.Errorf("state key %q contains '/': it would be stored as a directory the state loader cannot read back", key)))
+	}
 	if ctx.stateSizeBound {
 		if len(key) > params.MAX_STATE_KEY_BYTES {
 			return result.Err[struct{}](errors.Join(fmt.Errorf(contracts.SDK_ERROR), fmt.Errorf("state key of %d bytes is over the %d-byte limit", len(key), params.MAX_STATE_KEY_BYTES)))
@@ -606,6 +705,20 @@ func (ctx *contractExecutionContext) PullBalance(from string, amount int64, asse
 	}
 	switch from {
 	case ctx.env.Caller, "":
+		// NEW-GW-3 (0.17.0): the account being debited must itself have signed
+		// with ACTIVE authority. Checking only that some active signer was
+		// present let a dApp holding the user's posting key, plus any active key
+		// of its own, drain the user. A contract pulling its own balance in a
+		// nested call (caller "contract:...") is governed by the intents of the
+		// call that reached it, as before. Runs before the token limit is
+		// touched, so a refused pull never lowers it.
+		if ctx.pullRequiresCallerActive && !strings.HasPrefix(ctx.env.Caller, "contract:") &&
+			!slices.Contains(ctx.env.RequiredAuths, ctx.env.Caller) {
+			return result.Err[struct{}](errors.Join(
+				fmt.Errorf(contracts.MISSING_REQ_AUTH),
+				fmt.Errorf("active authority of %s required to pull its funds (posting authority cannot move funds)", ctx.env.Caller),
+			))
+		}
 		tokenLimit, ok := ctx.tokenLimits[asset]
 		if !ok {
 			return result.Err[struct{}](
@@ -846,10 +959,16 @@ func (ctx *contractExecutionContext) ContractCall(
 				WithIoWriteRcCost(ctx.ioWriteRcCost),
 				// The nested contract's writes are bounded like the caller's.
 				WithStateSizeBound(ctx.stateSizeBound),
+				WithStateKeySlashRefused(ctx.stateKeyNoSlash),
 				// From 0.16.0 the nested contract may create a TSS key only if
 				// it is on the caller's allowlist; before, it ran unrestricted.
 				WithTssKeyAllowlist(ctx.nestedTssKeyAllowlist()),
-				WithTssKeyAllowlistNested(ctx.tssKeyAllowlistNested))
+				WithTssKeyAllowlistNested(ctx.tssKeyAllowlistNested),
+				// NEW-GW-3: the nested context's caller is "contract:...", which
+				// the rule exempts, but carry the flag so depth never changes it.
+				WithPullRequiresCallerActive(ctx.pullRequiresCallerActive),
+				WithNestedCallOverhead(ctx.nestedCallOverhead > 0),
+				WithStrictIntentLimits(ctx.strictIntentLimits))
 
 			callPayload := payload
 			json.Unmarshal([]byte(payloadJson), &callPayload)
@@ -883,19 +1002,20 @@ func (ctx *contractExecutionContext) ContractCall(
 					if ctx.ledger != nil {
 						ctx.ledger.RestoreSavepoint(ledgerSp)
 					}
-					return result.Ok(tryOutcome(false, res.ErrorCode, *res.Error, "", res.Gas))
+					return result.Ok(tryOutcome(false, res.ErrorCode, *res.Error, "", res.Gas+ctx.nestedCallOverhead))
 				}
 				return result.Err[wasm_types.WasmResultStruct](
 					errors.Join(
 						fmt.Errorf("%s", res.ErrorCode),
 						fmt.Errorf("%s", *res.Error),
-						fmt.Errorf("%d", res.Gas),
+						fmt.Errorf("%d", res.Gas+ctx.nestedCallOverhead),
 					),
 				)
 			}
 			if tryMode {
-				return result.Ok(tryOutcome(true, "", "", res.Result, res.Gas))
+				return result.Ok(tryOutcome(true, "", "", res.Result, res.Gas+ctx.nestedCallOverhead))
 			}
+			res.Gas += ctx.nestedCallOverhead
 			return result.Ok(res)
 		},
 	))
@@ -943,7 +1063,7 @@ func (ctx *contractExecutionContext) TssCreateKey(keyId string, keyType string, 
 	}
 
 	fullKey := ctx.env.ContractId + "-" + keyId
-	_, err := ctx.callSession.TssKeys.FindKey(fullKey)
+	_, err := findTssKeyOrBlock(ctx.callSession, fullKey)
 
 	if err == mongo.ErrNoDocuments {
 		ctx.callSession.AppendTssLog(ctx.env.ContractId, tss_db.TssOp{
@@ -962,7 +1082,7 @@ func (ctx *contractExecutionContext) TssCreateKey(keyId string, keyType string, 
 
 func (ctx *contractExecutionContext) TssRenewKey(keyId string, additionalEpochs uint64) result.Result[string] {
 	fullKey := ctx.env.ContractId + "-" + keyId
-	key, err := ctx.callSession.TssKeys.FindKey(fullKey)
+	key, err := findTssKeyOrBlock(ctx.callSession, fullKey)
 
 	if err == mongo.ErrNoDocuments {
 		return result.Err[string](errors.New("key not found"))
@@ -991,7 +1111,7 @@ func (ctx *contractExecutionContext) TssRenewKey(keyId string, additionalEpochs 
 func (ctx *contractExecutionContext) TssGetKey(keyId string) result.Result[string] {
 	fullKey := ctx.env.ContractId + "-" + keyId
 
-	tssKey, err := ctx.callSession.TssKeys.FindKey(fullKey)
+	tssKey, err := findTssKeyOrBlock(ctx.callSession, fullKey)
 
 	var status string
 	if err == mongo.ErrNoDocuments {
@@ -1031,6 +1151,35 @@ func (ctx *contractExecutionContext) TssGetKey(keyId string) result.Result[strin
 	}
 
 	return result.Ok(res)
+}
+
+// findTssKeyOrBlock is FindKey for the TSS host calls (TSSKEY-READERR-1, row
+// 35). A transient read error used to give the contract a different answer on
+// that node only: TssGetKey "" instead of "active,<pub>,...", TssKeySign "fail"
+// with no sign op, TssCreateKey / TssRenewKey "runtime error". It now blocks
+// and retries until the DB answers (the G4 fail-stop rule), so every node
+// returns what the data says. "Not found" (mongo.ErrNoDocuments) and a decode
+// failure are the same on every node and are returned unchanged. A healthy
+// node's answers are byte-identical to before.
+// In a dry run (cs.SetFailFast) the read is tried once: a transient error is
+// returned (the host call then fails) and recorded on the session, so the
+// preview reports "node database unavailable" instead of hanging.
+func findTssKeyOrBlock(cs *contract_session.CallSession, fullKey string) (tss_db.TssKey, error) {
+	var key tss_db.TssKey
+	var miss error
+	keys := cs.TssKeys
+	cs.ReadRetry("TssKeys.FindKey("+fullKey+")", func() error {
+		k, err := keys.FindKey(fullKey)
+		if err != nil && !failstop.IsDeterministicMiss(err) {
+			return err
+		}
+		key, miss = k, err
+		return nil
+	})
+	if miss == nil && key.Id == "" && cs.DbErr() != nil {
+		return key, cs.DbErr()
+	}
+	return key, miss
 }
 
 // keyResharedSinceKeygen reports whether key's epoch has moved past the keygen
@@ -1078,7 +1227,7 @@ func keyResharedSinceKeygen(commitments tss_db.TssCommitments, keyId string, key
 func (ctx *contractExecutionContext) TssKeySign(keyId string, msg string) result.Result[string] {
 	fullKey := ctx.env.ContractId + "-" + keyId
 
-	keyInfo, err := ctx.callSession.TssKeys.FindKey(fullKey)
+	keyInfo, err := findTssKeyOrBlock(ctx.callSession, fullKey)
 
 	if err == mongo.ErrNoDocuments {
 		tssLog.Verbose("key sign rejected: key not found", "keyId", fullKey)

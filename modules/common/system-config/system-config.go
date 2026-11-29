@@ -554,6 +554,10 @@ func MainnetConfig() SystemConfig {
 			// return is ever written under the old fee rule. Broadcast the router
 			// update before height-57,600 and the bridge update after it.
 			PendulumSlipParityHeight: 112_096_000,
+			// Gateway settlement parity (A/B/C in params.go). 0 = INERT.
+			// Pin a FUTURE height only once the fleet is upgraded: it changes
+			// both what a vsc.actions header contains and how it is read.
+			GatewaySettlementParityHeight: 0,
 			// F6 churn cap (blocktrades Sybil mitigation, Build Map §5c): admit at
 			// most N NEW members per election so a coordinated cohort maturing on
 			// one boundary enters GRADUATED (a few seats/epoch), never an atomic
@@ -782,7 +786,36 @@ func TestnetConfig() SystemConfig {
 			BondInclusionActivationHeight: 3_870_000,
 			// M1.3 vault-rotation-v2: 0 = inert (see mainnet + params.go go-live gate).
 			VaultRotationV2ActivationHeight: 0,
-			BondInclusionSampleCount:        8,
+			// PENDULUM-SLIP-PARITY (00-README-ORDER-AND-SLIP-FEE-ACTIVATION.md,
+			// go-vsc-node #309): from this Hive L1 height the swap fee is
+			// THORChain's rule -- max(full slip fee x^2*Y/(x+X)^2, the 8 bps x m
+			// protocol tier), with NO total-fee clamp. Large swaps pay materially
+			// MORE than before, small ones slightly less.
+			//
+			// TESTNET FIRST. Pinned 2026-11-22 at 8,674,000 (~7 days out), then
+			// brought forward 2026-11-26 to 8,582,000 (~11.5 h out from the L1 head
+			// at ~8,568,195) once every testnet witness ran #327: lowering is safe
+			// only while every witness takes this release BEFORE 8,582,000, so it
+			// is checked per witness (witnessNodes git_commit) ahead of the height.
+			//
+			// COMPILE-TIME CONSENSUS VALUE, NO VERSION GATE: a fleet split across
+			// this height computes different swap fees and DIVERGES. Do not move
+			// it once the chain is near it, and do not ship a release that
+			// changes it to nodes that already passed it.
+			//
+			// PRECONDITIONS (params.go DEPLOY ORDER), all met on testnet before
+			// the height: deposit swaps must carry min_amount_out -- the BTC
+			// mapping contract that refunds to the sender (utxo-mapping #44) and
+			// Altera's DEPOSIT_SWAP_REFUNDS_ACTIVE (live since 2026-11-17) -- and
+			// Altera's swapCalc must quote the same rule (SLIP_FEE_RULE, shipped
+			// as 'both' so a quote holds under EITHER rule across the height;
+			// move it to 'on' only after the height has passed).
+			PendulumSlipParityHeight: 8_582_000,
+			// Gateway settlement parity (A/B/C in params.go). 0 = INERT.
+			// Pin a FUTURE height only once the fleet is upgraded: it changes
+			// both what a vsc.actions header contains and how it is read.
+			GatewaySettlementParityHeight: 0,
+			BondInclusionSampleCount:      8,
 			// F6 churn cap: 0 = disabled (no per-election new-member cap). Pin
 			// together with the bond activation height to bound atomic cohort
 			// entry once the gate is live.
@@ -839,11 +872,20 @@ func TestnetConfig() SystemConfig {
 		// through HBD with both bridges live, on the pool and router code that goes to
 		// mainnet (dex-contracts main 2ae12d3; router vsc1BZMfSUB3tBAUf1vvvte5861EnSKR54jWmu).
 		// Owner hive:magi.contracts. Append-only and height-staged like mainnet's
-		// additions; swap-only, so the pendulum geometry (P) keeps the two pools above.
+		// additions; swap-only until TESTNET_PENDULUM_EVM_COLLATERAL_HEIGHT, from which
+		// ETH:HBD and HBD:USDC also count in the pendulum geometry (P), as on mainnet.
 		pendulumPoolAdditions: []PendulumPoolAddition{
 			{ID: "vsc1Bmx2u1SiWvionujSpfhGxKffn9nkvwHLsG", FromHeight: params.TESTNET_PENDULUM_3POOL_HEIGHT}, // BTC:HBD
 			{ID: "vsc1Bh7AaQF7iti8PZz7wg3QMbaTM62eh1GCW8", FromHeight: params.TESTNET_PENDULUM_3POOL_HEIGHT}, // ETH:HBD
 			{ID: "vsc1BUoRhmA6px3mgfmdXbgd6nmU5NqL2shcDe", FromHeight: params.TESTNET_PENDULUM_3POOL_HEIGHT}, // HBD:USDC
+			// Mainnet parity: mainnet's ETH:HBD and HBD:USDC count as collateral
+			// (Collateral: true from EVM_MAINNET_HEIGHT), so testnet's do too from their
+			// own height. A re-listing: the entries above keep the swap gate from
+			// TESTNET_PENDULUM_3POOL_HEIGHT (poolsAt keeps the first entry of an id), and
+			// these two only admit the pools to the geometry (the collateral list skips a
+			// non-collateral entry, so the first collateral entry of the id is the one it takes).
+			{ID: "vsc1Bh7AaQF7iti8PZz7wg3QMbaTM62eh1GCW8", FromHeight: params.TESTNET_PENDULUM_EVM_COLLATERAL_HEIGHT, Collateral: true}, // ETH:HBD
+			{ID: "vsc1BUoRhmA6px3mgfmdXbgd6nmU5NqL2shcDe", FromHeight: params.TESTNET_PENDULUM_EVM_COLLATERAL_HEIGHT, Collateral: true}, // HBD:USDC
 		},
 	}
 	return conf
@@ -890,7 +932,11 @@ func DevnetConfig() SystemConfig {
 			BondInclusionActivationHeight: 0,
 			// M1.3 vault-rotation-v2: 0 = inert (see mainnet + params.go go-live gate).
 			VaultRotationV2ActivationHeight: 0,
-			BondInclusionSampleCount:        8,
+			// Gateway settlement parity (A/B/C in params.go). 0 = INERT.
+			// Pin a FUTURE height only once the fleet is upgraded: it changes
+			// both what a vsc.actions header contains and how it is read.
+			GatewaySettlementParityHeight: 0,
+			BondInclusionSampleCount:      8,
 			// F6 churn cap: 0 = disabled (no per-election new-member cap). Pin
 			// together with the bond activation height to bound atomic cohort
 			// entry once the gate is live.
@@ -960,7 +1006,11 @@ func MocknetConfig() SystemConfig {
 			BondInclusionActivationHeight: 0,
 			// M1.3 vault-rotation-v2: 0 = inert (see mainnet + params.go go-live gate).
 			VaultRotationV2ActivationHeight: 0,
-			BondInclusionSampleCount:        8,
+			// Gateway settlement parity (A/B/C in params.go). 0 = INERT.
+			// Pin a FUTURE height only once the fleet is upgraded: it changes
+			// both what a vsc.actions header contains and how it is read.
+			GatewaySettlementParityHeight: 0,
+			BondInclusionSampleCount:      8,
 			// F6 churn cap: 0 = disabled (no per-election new-member cap). Pin
 			// together with the bond activation height to bound atomic cohort
 			// entry once the gate is live.

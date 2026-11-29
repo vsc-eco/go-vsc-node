@@ -7,6 +7,7 @@ import (
 	"math"
 	"math/big"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -81,8 +82,18 @@ func (ls *ledgerSystem) PendulumDistribute(
 	if available < amount {
 		return LedgerResult{Ok: false, Msg: "insufficient pendulum nodes bucket balance"}
 	}
-	if err := ls.LedgerDb.StoreLedger(
-		ledger_db.LedgerRecord{
+	// SETTLE family: fail-stop on the write. Both rows are upserts by a
+	// deterministic id, so a retry after a partial write lands the same two
+	// rows once; returning Ok:false here left the epoch unsettled (wedge).
+	blockingRetry(fmt.Sprintf("PendulumDistribute(%s)", txID), func() error {
+		return ls.LedgerDb.StoreLedger(ledgerDistributeRows(txID, toAccount, amount, blockHeight)...)
+	})
+	return LedgerResult{Ok: true, Msg: "success"}
+}
+
+func ledgerDistributeRows(txID, toAccount string, amount int64, blockHeight uint64) []ledger_db.LedgerRecord {
+	return []ledger_db.LedgerRecord{
+		{
 			Id:          txID + "#distribute_debit#" + toAccount,
 			TxId:        txID,
 			BlockHeight: blockHeight,
@@ -91,7 +102,7 @@ func (ls *ledgerSystem) PendulumDistribute(
 			Owner:       PendulumNodesHBDBucket,
 			Type:        "pendulum_distribute",
 		},
-		ledger_db.LedgerRecord{
+		{
 			Id:          txID + "#distribute_credit#" + toAccount,
 			TxId:        txID,
 			BlockHeight: blockHeight,
@@ -100,22 +111,7 @@ func (ls *ledgerSystem) PendulumDistribute(
 			Owner:       toAccount,
 			Type:        "pendulum_distribute",
 		},
-	); err != nil {
-		log.Error(
-			"PendulumDistribute: ledger write failed",
-			"txId",
-			txID,
-			"account",
-			toAccount,
-			"amount",
-			amount,
-			"err",
-			err,
-		)
-		return LedgerResult{Ok: false, Msg: "ledger write failed"}
 	}
-
-	return LedgerResult{Ok: true, Msg: "success"}
 }
 
 const (
@@ -172,6 +168,10 @@ const (
 	// `hive` (the make-whole disbursement). NOT a meta type — GetBalance must count
 	// it so the recipient can use the funds.
 	LedgerTypeReservePayoutCredit = "reserve_payout_credit"
+	// LedgerTypeWithdrawRefund credits a withdrawal's amount back to its sender
+	// when the gateway refunds it instead of paying it (WithdrawRefundActive).
+	// Spendable, NOT a meta type. Row id = the withdrawal's id + "#refund".
+	LedgerTypeWithdrawRefund = "withdraw_refund"
 
 	// LedgerTypeRemediationCredit is the one-time write-off of a legacy negative
 	// spendable balance (see params.LEDGER_REMEDIATION_HEIGHT). NOT a meta type
@@ -998,8 +998,16 @@ func (ls *ledgerSystem) PendulumBucketBalance(bucket string, blockHeight uint64)
 	if strings.TrimSpace(bucket) == "" {
 		return 0
 	}
-	records, err := ls.LedgerDb.GetLedgerRange(bucket, 0, blockHeight, "hbd")
-	if err != nil || records == nil {
+	// BUCKET-BAL-NOFAILSTOP-1 (row 40): fail-stop. A read error used to read
+	// as an empty bucket, so PendulumDistribute refused for "insufficient
+	// balance" and the epoch never settled on this node (the H9 wedge).
+	var records *[]ledger_db.LedgerRecord
+	blockingRetry(fmt.Sprintf("PendulumBucketBalance(%s @%d)", bucket, blockHeight), func() error {
+		var err error
+		records, err = ls.LedgerDb.GetLedgerRange(bucket, 0, blockHeight, "hbd")
+		return err
+	})
+	if records == nil {
 		return 0
 	}
 	total := int64(0)
@@ -1401,7 +1409,43 @@ func (ls *ledgerSystem) IndexActions(actionUpdate ActionUpdate, extraInfo ExtraI
 			continue
 		}
 
-		if record.Type == "stake" {
+		// REPORT-REPLAY-DOUBLE-CREDIT-1 (row 7, 0.17.0): a report naming an
+		// action that is already complete is ignored (THORChain: an observed
+		// tx is marked done and every later observation of it is ignored), and
+		// an existing credit row is never re-written (re-writing it re-dated a
+		// row the incremental balance snapshot had already absorbed, counting
+		// it twice). The second check keeps the designed crash-window re-drive
+		// ("credit written, completion lost") safe: it completes the action
+		// without touching the credit.
+		creditExists := false
+		if extraInfo.ReplayGuard {
+			if record.Status == "complete" {
+				log.Warn("vsc.actions: report names an action that is already complete; ignoring it",
+					"action", id, "type", record.Type, "report", extraInfo.ActionId, "bh", extraInfo.BlockHeight)
+				continue
+			}
+			if record.Type == "stake" || record.Type == "unstake" {
+				want := record.Id + "#out"
+				blockingRetry(fmt.Sprintf("IndexActions.GetLedgersByTxId(%s)", record.Id), func() error {
+					rows, err := ls.LedgerDb.GetLedgersByTxId(record.Id)
+					if err != nil {
+						return err
+					}
+					for _, r := range rows {
+						if r.Id == want {
+							creditExists = true
+						}
+					}
+					return nil
+				})
+			}
+		}
+
+		if record.Type == "stake" && creditExists {
+			blockingRetry(fmt.Sprintf("IndexActions.ExecuteComplete(stake %s, credit already written)", id), func() error {
+				return ls.ActionsDb.ExecuteComplete(&extraInfo.ActionId, id)
+			})
+		} else if record.Type == "stake" {
 			log.Debug("Indexxing stake Ledger")
 			rec := *record
 			blockingRetry(fmt.Sprintf("IndexActions.StoreLedger(stake %s)", rec.Id), func() error {
@@ -1419,9 +1463,18 @@ func (ls *ledgerSystem) IndexActions(actionUpdate ActionUpdate, extraInfo ExtraI
 					OpIdx: -1,
 				})
 			})
-			ls.ActionsDb.ExecuteComplete(&extraInfo.ActionId, id)
+			// Fail-stop, same as the credit write above. A dropped completion
+			// leaves this action "pending" with its payout already mined, so
+			// the gateway re-selects and re-pays it every action tick.
+			blockingRetry(fmt.Sprintf("IndexActions.ExecuteComplete(stake %s)", id), func() error {
+				return ls.ActionsDb.ExecuteComplete(&extraInfo.ActionId, id)
+			})
 		}
-		if record.Type == "unstake" {
+		if record.Type == "unstake" && creditExists {
+			blockingRetry(fmt.Sprintf("IndexActions.ExecuteComplete(unstake %s, credit already written)", id), func() error {
+				return ls.ActionsDb.ExecuteComplete(&extraInfo.ActionId, id)
+			})
+		} else if record.Type == "unstake" {
 			var blockDelay uint64
 
 			//If is a neutral stake op, then set only 1 block delay
@@ -1445,7 +1498,9 @@ func (ls *ledgerSystem) IndexActions(actionUpdate ActionUpdate, extraInfo ExtraI
 					OpIdx:       -1,
 				})
 			})
-			ls.ActionsDb.ExecuteComplete(&extraInfo.ActionId, id)
+			blockingRetry(fmt.Sprintf("IndexActions.ExecuteComplete(unstake %s)", id), func() error {
+				return ls.ActionsDb.ExecuteComplete(&extraInfo.ActionId, id)
+			})
 		}
 		if record.Type != "stake" && record.Type != "unstake" {
 			// No credit leg is written here for other action types (withdraw
@@ -1453,10 +1508,106 @@ func (ls *ledgerSystem) IndexActions(actionUpdate ActionUpdate, extraInfo ExtraI
 			// is unconditional — but keep it explicit rather than relying on
 			// falling out of the branch, so adding a type without a credit
 			// cannot silently skip completion.
-			ls.ActionsDb.ExecuteComplete(&extraInfo.ActionId, id)
+			//
+			// ★ THIS IS THE GATEWAY DOUBLE-PAY SITE. A withdraw reaches here
+			// after its L1 payout has mined; this flip to "complete" is the
+			// only thing that takes it out of GetPendingActions. Dropping the
+			// write (the old code discarded the UpdateMany error) re-pays the
+			// user every ~60 s until the DB recovers. Fail-stop: a node that
+			// cannot record settlement stops processing blocks and therefore
+			// stops signing payouts, which is the circuit breaker.
+			blockingRetry(fmt.Sprintf("IndexActions.ExecuteComplete(%s %s)", record.Type, id), func() error {
+				return ls.ActionsDb.ExecuteComplete(&extraInfo.ActionId, id)
+			})
 		}
 	}
 
+	if extraInfo.WithdrawRefund {
+		ls.indexRefunds(actionUpdate, actionIds, extraInfo)
+	}
+}
+
+// indexRefunds credits back every withdrawal the gateway's header lists under
+// refunded_ops (WithdrawRefundActive, 0.17.0): the gateway did not pay it
+// because Hive never could (no such account, not a Hive destination, an amount
+// it cannot format), so its amount returns to the sender's Magi balance and the
+// action leaves the queue as "refunded". Precedent: the EVM bridge's
+// refundDroppedWithdrawal (an undeliverable withdrawal goes back to its
+// sender's L2 balance) and THORChain's refund of an inbound it cannot act on.
+//
+// Only a PENDING WITHDRAW is refunded, never one the same header also lists as
+// paid, so a header can never both pay and refund an action, and a report that
+// names an action again (replay) changes nothing. The sender is the owner of
+// the withdrawal's own debit row (<id>#in, written by IngestOplog when the
+// withdrawal executed). Same write order as the stake credit above: the credit
+// row first, then the status, both fail-stop; a crash between them re-drives
+// from the existing <id>#refund row without crediting twice.
+func (ls *ledgerSystem) indexRefunds(actionUpdate ActionUpdate, paid []string, extraInfo ExtraInfo) {
+	for _, id := range actionUpdate.RefundedOps {
+		if slices.Contains(paid, id) {
+			log.Error("vsc.actions: header lists an action as both paid and refunded; not refunding it",
+				"action", id, "report", extraInfo.ActionId, "bh", extraInfo.BlockHeight)
+			continue
+		}
+		var record *ledger_db.ActionRecord
+		blockingRetry(fmt.Sprintf("indexRefunds.Get(%s)", id), func() error {
+			r, err := ls.ActionsDb.Get(id)
+			if err != nil && err != mongo.ErrNoDocuments {
+				return err
+			}
+			record = r
+			return nil
+		})
+		if record == nil || record.Type != "withdraw" || record.Status != "pending" {
+			log.Warn("vsc.actions: refund names an action that is not a pending withdrawal; ignoring it",
+				"action", id, "report", extraInfo.ActionId, "bh", extraInfo.BlockHeight)
+			continue
+		}
+		owner, refundRowExists := "", false
+		blockingRetry(fmt.Sprintf("indexRefunds.GetLedgersByTxId(%s)", id), func() error {
+			rows, err := ls.LedgerDb.GetLedgersByTxId(id)
+			if err != nil {
+				return err
+			}
+			owner, refundRowExists = "", false
+			for _, r := range rows {
+				switch r.Id {
+				case id + "#in":
+					owner = r.Owner
+				case id + "#refund":
+					refundRowExists = true
+				}
+			}
+			return nil
+		})
+		if owner == "" {
+			// Deterministic (the same rows on every node): leave it pending and
+			// say so; reconcilePendingActions keeps reporting it.
+			log.Error("vsc.actions: refund names a withdrawal with no debit row; left pending",
+				"action", id, "report", extraInfo.ActionId, "bh", extraInfo.BlockHeight)
+			continue
+		}
+		if !refundRowExists {
+			rec := *record
+			blockingRetry(fmt.Sprintf("indexRefunds.StoreLedger(%s#refund)", id), func() error {
+				return ls.LedgerDb.StoreLedger(ledger_db.LedgerRecord{
+					Id:          rec.Id + "#refund",
+					Amount:      rec.Amount,
+					Asset:       rec.Asset,
+					Owner:       owner,
+					Type:        LedgerTypeWithdrawRefund,
+					BlockHeight: extraInfo.BlockHeight + 1,
+					BIdx:        -1,
+					OpIdx:       -1,
+				})
+			})
+		}
+		blockingRetry(fmt.Sprintf("indexRefunds.ExecuteRefunded(%s)", id), func() error {
+			return ls.ActionsDb.ExecuteRefunded(&extraInfo.ActionId, id)
+		})
+		log.Warn("vsc.actions: withdrawal refunded to its sender (Hive could not pay it)",
+			"action", id, "to", record.To, "owner", owner, "amount", record.Amount, "asset", record.Asset, "bh", extraInfo.BlockHeight)
+	}
 }
 
 func (ls *ledgerSystem) IngestOplog(oplog []OpLogEvent, options OplogInjestOptions) {
@@ -1490,8 +1641,12 @@ func (ls *ledgerSystem) IngestOplog(oplog []OpLogEvent, options OplogInjestOptio
 	}
 
 	// Reached only once every debit above landed.
+	// STOREACTION-NOFAILSTOP-1 (row 21): fail-stop, an upsert by id.
 	for _, v := range actionRecords {
-		ls.ActionsDb.StoreAction(v)
+		rec := v
+		blockingRetry("ActionsDb.StoreAction("+rec.Id+")", func() error {
+			return ls.ActionsDb.StoreAction(rec)
+		})
 	}
 
 }
@@ -1582,7 +1737,10 @@ func (ls *ledgerSystem) Deposit(deposit Deposit) string {
 	// 	le.Ls.log.Debug("ledgerExecutor", le.VirtualLedger[decodedParams.To])
 	// }
 
-	if err := ls.LedgerDb.StoreLedger(ledger_db.LedgerRecord{
+	// DEPOSIT-NOFAILSTOP-1 (H14, devnet-proven: one failed write = a real L1
+	// deposit credited on every peer but never on this node, for good):
+	// fail-stop. StoreLedger upserts by the deposit's id, safe to repeat.
+	rec := ledger_db.LedgerRecord{
 		Id:          deposit.Id,
 		BlockHeight: deposit.BlockHeight,
 		Amount:      deposit.Amount,
@@ -1591,9 +1749,10 @@ func (ls *ledgerSystem) Deposit(deposit Deposit) string {
 		Owner:       decodedParams.To,
 		Type:        "deposit",
 		TxId:        deposit.Id,
-	}); err != nil {
-		log.Error("Deposit: ledger write failed", "id", deposit.Id, "owner", decodedParams.To, "err", err)
 	}
+	blockingRetry(fmt.Sprintf("Deposit.StoreLedger(%s)", deposit.Id), func() error {
+		return ls.LedgerDb.StoreLedger(rec)
+	})
 
 	return decodedParams.To
 }

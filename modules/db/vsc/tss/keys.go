@@ -2,6 +2,7 @@ package tss_db
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"vsc-node/lib/vsclog"
 	"vsc-node/modules/db"
@@ -18,9 +19,14 @@ type tssKeys struct {
 	*db.Collection
 }
 
+// InsertKey upserts a newly created key. It RETURNS the write error
+// (TSSOP-NOFAILSTOP-1: it used to return nil whatever happened, so a failed
+// insert left the key missing on this node for good). With upsert and the
+// default ReturnDocument(Before), a fresh insert reports ErrNoDocuments: that
+// is the success path.
 func (tssKeys *tssKeys) InsertKey(id string, t TssKeyAlgo, epochs uint64) error {
 	opts := options.FindOneAndUpdate().SetUpsert(true)
-	tssKeys.FindOneAndUpdate(context.Background(), bson.M{
+	res := tssKeys.FindOneAndUpdate(context.Background(), bson.M{
 		"id": id,
 	}, bson.M{
 		"$set": bson.M{
@@ -29,6 +35,10 @@ func (tssKeys *tssKeys) InsertKey(id string, t TssKeyAlgo, epochs uint64) error 
 			"epochs": epochs,
 		},
 	}, opts)
+	if err := res.Err(); err != nil && !errors.Is(err, mongo.ErrNoDocuments) {
+		log.Warn("InsertKey failed", "keyId", id, "err", err)
+		return err
+	}
 
 	log.Verbose("key inserted", "keyId", id, "algo", t, "epochs", epochs)
 	return nil

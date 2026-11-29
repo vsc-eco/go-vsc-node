@@ -45,6 +45,10 @@ type Balances interface {
 type InterestClaims interface {
 	aggregate.Plugin
 	GetLastClaim(blockHeight uint64) *ClaimRecord
+	// GetLastClaimStrict is GetLastClaim that tells a missing claim (nil, nil)
+	// from a failed read (nil, err) (INTEREST-CLAIM-READERR-1). An undecodable
+	// record is db.ErrDecode (the same on every node).
+	GetLastClaimStrict(blockHeight uint64) (*ClaimRecord, error)
 	SaveClaim(claimRecord ClaimRecord)
 	FindClaims(fromBlock *uint64, toBlock *uint64, offset int, limit int) ([]ClaimRecord, error)
 }
@@ -112,8 +116,15 @@ type LedgerRecord struct {
 
 type BridgeActions interface {
 	aggregate.Plugin
-	StoreAction(withdraw ActionRecord)
-	ExecuteComplete(actionId *string, ids ...string)
+	StoreAction(withdraw ActionRecord) error
+	// ExecuteComplete marks actions settled. The error is load-bearing: see the
+	// implementation comment -- a dropped completion re-pays the withdrawal
+	// every action tick. Callers must fail-stop on it, not log and continue.
+	ExecuteComplete(actionId *string, ids ...string) error
+	// ExecuteRefunded marks withdrawals refunded to their sender (status
+	// "refunded", WithdrawRefundActive). Same error contract as ExecuteComplete:
+	// callers fail-stop on it.
+	ExecuteRefunded(actionId *string, ids ...string) error
 	// RevertProcessingToPending re-queues actions stranded in the legacy
 	// "processing" state (removed with the cosigner split-brain fix). One-time,
 	// idempotent rollout heal; a no-op once no action is "processing". Returns

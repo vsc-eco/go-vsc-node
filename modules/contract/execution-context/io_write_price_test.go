@@ -185,3 +185,20 @@ func TestStateSizeBound(t *testing.T) {
 		})
 	}
 }
+
+// NESTED-KEY-1 (0.17.0): a state key with "/" is stored as a nested directory
+// the loader cannot read back (silent loss after one slot). From 0.17 the write
+// is refused; below it the write goes through as before; keys without "/" are
+// unaffected at both.
+func TestStateKeyWithSlashRefusedFrom017(t *testing.T) {
+	for _, refuse := range []bool{false, true} {
+		ctx := ioCtx(t, "vscslash", contract_execution_context.WithIoWriteRcCost(1), contract_execution_context.WithStateKeySlashRefused(refuse))
+		res := ctx.SetState("dir/inner", "v")
+		if res.IsErr() != refuse {
+			t.Fatalf("refuse=%v: SetState(dir/inner) err=%v", refuse, res.IsErr())
+		}
+		if r := ctx.SetState("plainkey", "v"); r.IsErr() {
+			t.Fatalf("refuse=%v: a key without '/' was refused", refuse)
+		}
+	}
+}

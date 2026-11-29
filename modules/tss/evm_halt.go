@@ -30,10 +30,12 @@ package tss
 // While halted, the node still lends its share where refusing would trap the
 // funds the halt protects: a superseded generation's sweep to the active
 // generation and a pending generation's check signature (BTC: V-8 and BRK-2),
-// and a superseded generation's own in-flight withdrawals (scopeOwnWithdrawal,
-// EVM only): its nonces below the ceiling must be mined before its sweep, which
-// follows them, can be, and a re-sign or roll there re-signs only a
-// transaction the bridge authorized before the cut-over.
+// and a superseded generation's ROLL of its own in-flight withdrawals
+// (scopeOwnRoll, EVM only, row 46d): its nonces below the ceiling must be mined
+// before its sweep, which follows them, can be; a roll (0-value self-transfer,
+// anyone may call rollWithdrawal after WithdrawalRollWindow) clears such a
+// nonce without paying out and refunds the withdrawer when it mines. The
+// withdrawal itself (scopeOwnWithdrawal) is held by the halt.
 
 // evmKeysignHalted reports whether contract's vault keysigns are halted.
 func (tssMgr *TssManager) evmKeysignHalted(contract string) bool {
@@ -49,7 +51,14 @@ func evmSignGateDecision(verdict scopeVerdict, halted bool) bool {
 	if verdict == scopeRefuse {
 		return true
 	}
-	if halted && verdict != scopeSuccessorSweep && verdict != scopeCheckSig && verdict != scopeOwnWithdrawal {
+	// Row 46d (NEW-TSS-5): of a superseded generation's own pre-cut-over
+	// withdrawals, only the ROLL (rollWithdrawal's 0-value self-transfer at the
+	// same nonce) is exempt from the halt. It clears the nonce so the sweep that
+	// follows can mine, pays nothing out, and its mining refunds the withdrawer
+	// (confirmSpend). The withdrawal itself is now held like every other payout:
+	// the halt exists to stop payouts, and a bad withdrawal queued before the
+	// cut-over was the one it could not stop.
+	if halted && verdict != scopeSuccessorSweep && verdict != scopeCheckSig && verdict != scopeOwnRoll {
 		return true
 	}
 	return false

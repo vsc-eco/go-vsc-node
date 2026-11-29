@@ -957,6 +957,20 @@ func readBodyCapped(r io.Reader) ([]byte, error) {
 // scanned again on the next start.
 var shutdownCtx = context.Background()
 
+// estimateTransferGas is eth_estimateGas for a 1-wei ETH transfer from `from`
+// to `to` (what the recipient's code needs to accept ETH).
+func (e *ethRPC) estimateTransferGas(ctx context.Context, from, to string) (uint64, error) {
+	res, err := e.callCtx(ctx, "eth_estimateGas", fmt.Sprintf(`{"from":%q,"to":%q,"value":"0x1"}`, from, to))
+	if err != nil {
+		return 0, err
+	}
+	var hexGas string
+	if err := json.Unmarshal(res, &hexGas); err != nil {
+		return 0, err
+	}
+	return strconv.ParseUint(strings.TrimPrefix(hexGas, "0x"), 16, 64)
+}
+
 func (e *ethRPC) call(method string, params string) (json.RawMessage, error) {
 	return e.callCtx(shutdownCtx, method, params)
 }
@@ -2031,18 +2045,28 @@ func (s *l2Submitter) callWithRetry(
 		// I-44 (testnet 11-05 14:50): "not enough RCS available: A < B" says the
 		// account holds less RC than the limit; a higher limit can only be refused
 		// the same way. The escalation is for a payload that needs more than its limit.
-		if (isRcExhaustionErr(err) || isRcContentionErr(err)) && !isRcBalanceShortErr(err) {
-			next := s.cfg.RcLimit * 4
-			if rcOverride > 0 {
-				next = rcOverride * 4
-			}
+		// EVM-RC-ESCALATE-LOOSE-1 / H32 (rows 93, 111): this used to match any
+		// error containing "rc" and one of exceed / limit / insufficient / ...,
+		// or mempool / too many / priority ("source", "force", an RPC 429 all
+		// qualified), and to quadruple the limit each time up to 2^22. A call
+		// that then runs out is charged its full rc_limit, so a stray match
+		// could cost the bot millions of RC. The node has exactly one
+		// submission refusal a higher limit fixes, and it names the amount:
+		// "rc_limit insufficient for declared ops: <limit> < <needed>"
+		// (transaction-pool.go). The next attempt declares that need plus a
+		// quarter; the node has no RC-priority mempool, so nothing else
+		// escalates.
+		if need, ok := rcLimitNeeded(err); ok {
+			next := need + need/4
 			const maxRcEscalation = 1 << 22 // hard ceiling so escalation is bounded
 			if next > maxRcEscalation {
 				next = maxRcEscalation
 			}
-			rcOverride = next
-			slog.Warn("MED-99/MED-96: RC exhausted or contended — escalating RcLimit for next attempt",
-				"action", action, "newRcLimit", rcOverride)
+			if next > rcOverride {
+				rcOverride = next
+			}
+			slog.Warn("rc_limit below what the node requires for the declared ops — raising it for the next attempt",
+				"action", action, "needed", need, "newRcLimit", rcOverride)
 		}
 		if attempt < maxAttempts {
 			backoff := time.Duration(attempt) * 2 * time.Second
@@ -2269,42 +2293,30 @@ func isNonceConsumedErr(err error) bool {
 		strings.Contains(msg, "already exists")
 }
 
-// isRcExhaustionErr reports whether an L2 submission error looks like an RC /
-// resource-credit exhaustion rejection. Used by MED-99 RcLimit escalation.
-func isRcExhaustionErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "rc") &&
-		(strings.Contains(msg, "exceed") ||
-			strings.Contains(msg, "exhaust") ||
-			strings.Contains(msg, "insufficient") ||
-			strings.Contains(msg, "limit") ||
-			strings.Contains(msg, "not enough"))
-}
-
 // isRcBalanceShortErr: the node refused a call because the account holds less
 // RC than the call's limit (transaction-pool.go "not enough RCS available").
 func isRcBalanceShortErr(err error) bool {
 	return err != nil && strings.Contains(strings.ToLower(err.Error()), "not enough rcs available")
 }
 
-// isRcContentionErr reports whether an L2 submission error looks like an
-// RC-contention / mempool-priority rejection (a competing bot outbidding the
-// honest bot). MED-96 (M33-H1) — bot-local mitigation only; full anti-censorship
-// is a protocol-level priority concern.
-func isRcContentionErr(err error) bool {
+// rcLimitNeeded parses the node's one rc_limit refusal that a higher limit
+// fixes: "rc_limit insufficient for declared ops: <limit> < <needed>"
+// (modules/transaction-pool). ok=false for every other error.
+func rcLimitNeeded(err error) (uint64, bool) {
 	if err == nil {
-		return false
+		return 0, false
 	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "mempool") ||
-		strings.Contains(msg, "replacement") ||
-		strings.Contains(msg, "underpriced") ||
-		strings.Contains(msg, "priority") ||
-		strings.Contains(msg, "too many") ||
-		strings.Contains(msg, "congest")
+	const marker = "rc_limit insufficient for declared ops: "
+	msg := err.Error()
+	i := strings.Index(msg, marker)
+	if i < 0 {
+		return 0, false
+	}
+	var have, need uint64
+	if _, serr := fmt.Sscanf(msg[i+len(marker):], "%d < %d", &have, &need); serr != nil || need == 0 {
+		return 0, false
+	}
+	return need, true
 }
 
 // ---------------------------------------------------------------------------
@@ -4399,6 +4411,18 @@ func runOnce(
 	if !cfg.Paused {
 		settleWithdrawalReceipts(ctx, rpc, gql, submitter, cp, cfg)
 	}
+
+	// PAYOUT-1: send a failed swap's refund home on Ethereum (send_home.go).
+	var owedGas owedGasEstimator
+	if rpc != nil && cfg.VaultAddress != "" {
+		owedGas = func(ctx context.Context, to string) (uint64, error) {
+			return rpc.estimateTransferGas(ctx, cfg.VaultAddress, to)
+		}
+	}
+	sendHomeOwed(ctx, gql, submitter, cfg, owedGas)
+	retryHeldReturns(ctx, gql, submitter, cfg)
+	// AUTO-ROLL: roll the head withdrawal when it cannot mine (auto_roll.go).
+	rollStuckHead(ctx, gql, submitter, cfg, l1For(rpc))
 
 	// RP-9: store the headers deposits and confirmations wait on; tell the
 	// operator when a proof is needed.

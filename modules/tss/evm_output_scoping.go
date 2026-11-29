@@ -166,7 +166,10 @@ func (d evmScopeDeps) verdict(keyId string, sighash []byte) scopeVerdict {
 		if d.sweepPaysSuccessor(v.Generation, d.keyName(vaults[active].Generation), sighash) {
 			return scopeSuccessorSweep
 		}
-		if d.ownInFlightWithdrawal(v.Generation, sighash) {
+		if own, roll := d.ownInFlightWithdrawal(v.Generation, sighash); own {
+			if roll {
+				return scopeOwnRoll
+			}
 			return scopeOwnWithdrawal
 		}
 		return scopeRefuse
@@ -290,27 +293,32 @@ type evmPendingSpend struct {
 // committed key), at n below the generation's ceiling wnc-{gen} (the first
 // nonce after the withdrawals it issued while active), on this chain. At most
 // evmMaxInFlightWithdrawals records are read.
-func (d evmScopeDeps) ownInFlightWithdrawal(gen uint32, sighash []byte) bool {
+//
+// roll reports whether that transaction is the contract's rollWithdrawal (D3):
+// a 0-value transfer from the generation's own address to itself with no
+// calldata. It pays nothing out; if it mines, confirmSpend refunds the
+// withdrawer on Magi.
+func (d evmScopeDeps) ownInFlightWithdrawal(gen uint32, sighash []byte) (matched bool, roll bool) {
 	pub, ok := d.committedPub(d.keyName(gen))
 	if !ok {
-		return false
+		return false, false
 	}
 	ecpub, err := crypto.DecompressPubkey(pub)
 	if err != nil {
-		return false
+		return false, false
 	}
-	own := crypto.PubkeyToAddress(*ecpub)
+	ownAddr := crypto.PubkeyToAddress(*ecpub)
 	chainId, ok := d.chainId()
 	if !ok {
-		return false
+		return false, false
 	}
 	raw, ok, err := d.readKeyStrict("wnc-" + strconv.FormatUint(uint64(gen), 10))
 	if err != nil || !ok {
-		return false
+		return false, false
 	}
 	ceiling, err := strconv.ParseUint(string(raw), 10, 64)
 	if err != nil {
-		return false
+		return false, false
 	}
 	lo := uint64(0)
 	if ceiling > evmMaxInFlightWithdrawals {
@@ -322,16 +330,30 @@ func (d evmScopeDeps) ownInFlightWithdrawal(gen uint32, sighash []byte) bool {
 			continue
 		}
 		var ps evmPendingSpend
-		if json.Unmarshal(raw, &ps) != nil || !strings.EqualFold(ps.VaultAtQueue, own.Hex()) {
+		if json.Unmarshal(raw, &ps) != nil || !strings.EqualFold(ps.VaultAtQueue, ownAddr.Hex()) {
 			continue
 		}
 		unsigned, err := hex.DecodeString(ps.UnsignedTxHex)
 		if err != nil || !bytes.Equal(crypto.Keccak256(unsigned), sighash) {
 			continue
 		}
-		return evmTxAt(unsigned, chainId, n)
+		if !evmTxAt(unsigned, chainId, n) {
+			return false, false
+		}
+		return true, evmTxIsSelfNoop(unsigned, ownAddr)
 	}
-	return false
+	return false, false
+}
+
+// evmTxIsSelfNoop reports whether unsigned (already checked by evmTxAt) is a
+// 0-value transfer to self with no calldata: the shape rollWithdrawal signs
+// (BuildETHWithdrawalTx(chainId, nonce, tip, cap, vault, 0)).
+func evmTxIsSelfNoop(unsigned []byte, self common.Address) bool {
+	var tx evmUnsignedTx
+	if len(unsigned) < 2 || rlp.DecodeBytes(unsigned[1:], &tx) != nil {
+		return false
+	}
+	return tx.To != nil && *tx.To == self && (tx.Value == nil || tx.Value.Sign() == 0) && len(tx.Data) == 0
 }
 
 // evmTxAt reports whether unsigned is an EIP-1559 transaction on chainId at
@@ -452,6 +474,8 @@ func (tssMgr *TssManager) evmSignRefused(keyId string, sighash []byte, bh uint64
 		log.Info("EVM vault keysign is a sweep to the active generation; issuing", "keyId", keyId, "bh", bh)
 	case scopeOwnWithdrawal:
 		log.Info("EVM vault keysign re-signs a withdrawal the generation issued before its cut-over; issuing", "keyId", keyId, "bh", bh)
+	case scopeOwnRoll:
+		log.Info("EVM vault keysign is a roll (0-value self-transfer) of a withdrawal the generation issued before its cut-over; issuing", "keyId", keyId, "bh", bh)
 	}
 	return false
 }

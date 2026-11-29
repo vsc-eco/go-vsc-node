@@ -1124,3 +1124,317 @@ func FailedTxPublishesNoResultsActive(active Version) bool {
 func TssKeyAllowlistNestedActive(active Version) bool {
 	return Version0_16_0Active(active)
 }
+
+// V0_17_0 is the 0.17.0 consensus line (DEPOSIT-REFUND-1). Binaries announce it
+// from the release that sets version.go currentConsensus to 17; every rule on it
+// is inert until the chain floor reaches it.
+var V0_17_0 = Version{Major: 0, Consensus: 17, NonConsensus: 0}
+
+// Version0_17_0Active reports whether the 0.17.0 line is in force given the
+// chain-active consensus version.
+func Version0_17_0Active(active Version) bool {
+	return active.MeetsConsensusMin(V0_17_0)
+}
+
+// FailedTxDepositRefundActive (0.17.0) reports whether a Hive transaction that
+// deposits to the gateway and whose Magi operations fail sends the deposit back
+// to the sender's Hive account (DEPOSIT-REFUND-1; THORChain refunds a failed
+// inbound to its sender). Below the line the deposit stays credited on Magi,
+// apart from the failed call, so settled history re-executes to the same
+// balances. Resolve `active` at the deposit's block height.
+func FailedTxDepositRefundActive(active Version) bool {
+	return Version0_17_0Active(active)
+}
+
+// PullRequiresCallerActiveAuthActive (0.17.0, NEW-GW-3 POSTING-AUTH-DRAW)
+// reports whether a contract may pull a user account's balance (hive.draw /
+// transfer.allow intents) only when that account itself signed the
+// transaction with ACTIVE authority. Below the line PullBalance asked only that
+// SOME active signer be present, so a transaction carrying an unrelated active
+// key plus the victim's POSTING authority, with the victim as caller, moved the
+// victim's funds. Hive's own rule is that posting authority never moves funds,
+// and Magi's native vsc.transfer already requires the debited account in
+// required_auths. Pulls from a contract's own balance (nested calls, caller
+// "contract:...") are unchanged. It changes which calls succeed, so it is
+// consensus. Resolve `active` at the transaction's block height.
+func PullRequiresCallerActiveAuthActive(active Version) bool {
+	return Version0_17_0Active(active)
+}
+
+// TssHaltStrictActive (0.17.0, C-13 TSS-HALT-MISFIRE) reports whether a
+// vsc.tss_halt op must state `active` explicitly and name a known keyId.
+// Below the line an op that OMITTED `active` decoded as false and silently
+// UNHALTED, and keyId was matched exactly and case-sensitively, so "EVM" fell
+// through to the BTC branch: the emergency halt misfired in the emergency it
+// exists for. From the line such an op is refused (no flag changes) and keyId
+// is matched case-insensitively against "", "btc", "evm", "btc_solvency". It
+// changes what an op does, so it is consensus. Resolve `active` at the op's
+// block height.
+func TssHaltStrictActive(active Version) bool {
+	return Version0_17_0Active(active)
+}
+
+// ActionReportReplayGuardActive (0.17.0, REPORT-REPLAY-DOUBLE-CREDIT-1) reports
+// whether settling a vsc.actions report ignores an action that is already
+// complete and never re-writes a stake/unstake credit row that already exists.
+// Below the line IndexActions re-wrote `<id>#out` with the NEW report's height
+// whatever the action's status: a second report of the same id re-dated a row
+// the incremental balance snapshot had already absorbed, so it counted twice
+// (unbacked, withdrawable HBD; core-run-proven 0.15 + 0.16). THORChain marks an
+// observed tx done and ignores every later observation of it. It changes what
+// a report credits, so it is consensus. Resolve `active` at the report's block.
+func ActionReportReplayGuardActive(active Version) bool {
+	return Version0_17_0Active(active)
+}
+
+// ApplyCanonicalDedupActive (0.17.0, H7 TX-MALLEABILITY-1 / L2-DOUBLE-EXEC-1 /
+// NONCE-EQUAL-DOUBLE-1) reports whether block apply runs a signed L2
+// transaction at most once per block by its CONTENT: the in-block dedup key is
+// the CID of the canonical re-encoding (the bytes the signature is verified
+// over, OffchainTransaction.ToBlock), not the submitted CID, and a second
+// transaction with the same signer set and nonce in one block is skipped. The
+// decoder accepts non-canonical DAG-CBOR (a non-minimal integer, an
+// indefinite-length map) that re-canonicalises to the signed body, so one
+// signed transaction had several valid submitted CIDs and a rogue producer
+// could list two of them to run the victim's operation twice. Honest producers
+// never list either (they dedup by signer nonce), so this refuses nothing an
+// honest block carries. It changes which listed transactions run, so it is
+// consensus. Resolve `active` at the block's height.
+func ApplyCanonicalDedupActive(active Version) bool {
+	return Version0_17_0Active(active)
+}
+
+// NestedCallOverheadActive (0.17.0, EPHEM-SNAPSHOT-AMPLIFY-1 / H36) reports
+// whether every contracts.call is charged params.NESTED_CALL_OVERHEAD_GAS on
+// top of the callee's own gas. It changes what calls cost (and so which calls
+// fit their rc_limit), so it is consensus. Resolve `active` at the
+// transaction's block height.
+func NestedCallOverheadActive(active Version) bool {
+	return Version0_17_0Active(active)
+}
+
+// WithdrawHivePayableActive (0.17.0, NEW-GW-2 at admission) reports whether
+// vsc.withdraw refuses, up front, a HIVE/HBD withdrawal Hive could never pay: a
+// destination that fails hived's account-name rule, or a memo of 2048+ bytes or
+// not valid UTF-8. Below the line such a withdrawal was accepted (Magi's
+// HIVE_REGEX admits 2-character segments, and the memo was not checked), the
+// user's balance was debited, and the gateway's whole payout batch failed on
+// Hive. Refused here the user keeps the funds and gets an error. It changes
+// which withdrawals succeed, so it is consensus. Resolve `active` at the
+// withdrawal's block height.
+func WithdrawHivePayableActive(active Version) bool {
+	return Version0_17_0Active(active)
+}
+
+// WithdrawRefundActive (0.17.0, row 11 NEW-GW-2 funds + #329 C, owner 11-28:
+// "never lost, never stuck") reports whether a withdrawal the gateway can never
+// pay on Hive (no such account, a destination that is not a Hive account, an
+// amount it cannot format) is REFUNDED to its sender's Magi balance. The
+// gateway lists it under refunded_ops in the vsc.actions header and every node
+// credits it back when it ingests that header. Below the line it was settled as
+// paid with no transfer (its amount stayed in the gateway wallet) or, under
+// GatewaySettlementParityHeight, left pending for ever. It changes the header
+// and the ledger, so it is consensus: the gateway resolves it from the election
+// at the batch height, the ingest at the header's block height.
+func WithdrawRefundActive(active Version) bool {
+	return Version0_17_0Active(active)
+}
+
+// DelegatedUnstakeHoldActive (0.17.0, SC-09 / DELEG-HOLD-1) reports whether a
+// consensus_unstake payout's release-time holds (the bond-locked retiring
+// member hold and the POA exit-halt) apply to the BONDED NODE of a
+// delegated-era record. Delegated-era unstake records (0.5.0 on, every
+// unstake on mainnet today, self-unstakes included) carry Params {epoch,
+// node} and no "from", and the holds read only "from", so at release time
+// nothing was ever held: the request-time refusal alone (POA-5) could be
+// beaten by unstaking while comfortably seated, the ordering the hold exists
+// to close. It changes which payouts are released at a slot, so it is
+// consensus; resolve `active` at the slot's end height.
+func DelegatedUnstakeHoldActive(active Version) bool {
+	return Version0_17_0Active(active)
+}
+
+// StateKeySlashRefusedActive (0.17.0, NESTED-KEY-1) reports whether a contract
+// state write whose key contains "/" is refused. Such a key is stored as a
+// nested directory, and the state loader recognises a subdirectory only by the
+// protobuf codec while directory nodes are dag-pb, so after one slot every
+// nested key read as missing and the next write under the prefix dropped the
+// rest of it: silent state loss. No deployed contract in the repos writes such
+// a key. It changes which writes succeed, so it is consensus.
+func StateKeySlashRefusedActive(active Version) bool {
+	return Version0_17_0Active(active)
+}
+
+// TssContentSessionIdsActive (0.17.0, TSS-SESSION-IDX-SHIFT-1) reports whether
+// a TSS session is named by its CONTENT instead of its position in this node's
+// action list: sign-{bh}-m{sha256(msg)[:8] hex}-{keyId}, keygen-{bh}-{keyId},
+// reshare-{bh}-{keyId}, with identical actions in one tick run once. The list
+// is built per node and some entries are node-local skips (a FindKey read
+// error, a deferred reshare, the local queue), so one skip shifted the
+// position-based id of every LATER action on that node: those sessions
+// mismatched their peers', timed out, and WaitingFor blamed an honest node
+// (devnet-proven 11-25). The session id is also the tss-lib SessionNonce
+// (applySessionNonce -> SSID) and is inside every commitment's CID, so every
+// node must switch at one height. Resolve `active` from the version active at
+// the session height (TssMinimumConsensusVersion(bh)).
+func TssContentSessionIdsActive(active Version) bool {
+	return Version0_17_0Active(active)
+}
+
+// IntentLimitsStrictActive (0.17.0, INTENT-LIMIT-SCALE-1 / -OVERFLOW-UNLIMITED-1)
+// reports whether a transfer.allow limit for hive/hbd is read at the asset's own
+// 3 decimals (more fractional digits, or a `decimals` arg other than 3, allows
+// nothing) and an unparseable or overflowing limit allows nothing. Below the
+// line "10.0000" HBD allowed 100 HBD and an int64 overflow allowed everything.
+// It changes which pulls succeed, so it is consensus.
+func IntentLimitsStrictActive(active Version) bool {
+	return Version0_17_0Active(active)
+}
+
+// StakeSystemDestinationRefusedActive (0.17.0, FR-SYNC-SKEW-1) reports whether
+// vsc.stake_hbd / vsc.unstake_hbd refuse a system: destination, as transfers
+// always have. Below the line anyone could stake 0.001 HBD to
+// system:fr_balance and keep the gateway's reserve rebalance from running.
+// It changes which transactions succeed, so it is consensus.
+func StakeSystemDestinationRefusedActive(active Version) bool {
+	return Version0_17_0Active(active)
+}
+
+// DepositBehindOp0Active (0.17.0, H17 DEPOSIT-OP0-SKIP-1) reports whether a
+// gateway transfer at op 1 or later of a Hive transaction whose op 0 is an
+// account_update or a contract create / update is processed as an ordinary
+// deposit (the op-0 branch skipped the whole transaction, so it was credited
+// to nobody; an underpaid or HIVE contract fee the same). It changes ledger
+// state, so it is consensus.
+func DepositBehindOp0Active(active Version) bool {
+	return Version0_17_0Active(active)
+}
+
+// V0_18_0 is the 0.18.0 consensus line (RC-TREADMILL-1): what an account is
+// charged for a transaction it cannot pay for. Binaries announce it from the
+// release that sets version.go currentConsensus to 18; the rule on it is inert
+// until the chain floor reaches it.
+//
+// A new line rather than an addition to 0.15.0 — the other line about what a
+// call is charged — because 0.15.0 is the batch mainnet raises its floor to
+// next, and amending a line a fleet is about to activate gives the rule no
+// rollout window. Not 0.17.0 either: that line is DEPOSIT-REFUND-1, and one
+// floor rise should not activate an unrelated rule nobody tested alongside it.
+// 0.16.0 is left as the 0.17.0 batch left it, unclaimed here, in case a branch
+// in flight is holding it.
+var V0_18_0 = Version{Major: 0, Consensus: 18, NonConsensus: 0}
+
+// Version0_18_0Active reports whether the 0.18.0 line is in force given the
+// chain-active consensus version.
+func Version0_18_0Active(active Version) bool {
+	return active.MeetsConsensusMin(V0_18_0)
+}
+
+// UnaffordableRcNotChargedActive (0.18.0, RC-TREADMILL-1) reports whether an
+// account is charged only RC it actually has, and whether a slot that charged
+// it nothing leaves its RC record alone.
+//
+// Every failure path charges a flat RC — 100 for a call the engine refused, 50
+// for a transaction it could not decode — without asking whether the payer can
+// pay it. UpdateRcMap then clamps the stored frozen total to the payer's
+// ceiling (balance + the free allowance) and re-stamps it at the closing slot,
+// which re-anchors the RC_RETURN_PERIOD schedule for the whole total. For a
+// Hive account with no HBD the ceiling is the 10,000 free allowance alone, so a
+// few calls pin the total at it; from then on the account is charged RC it does
+// not have, and the re-anchor restarts its return. 10,000 RC returns at 0.069
+// RC a block, which CalculateFrozenBal's truncating divide drops to zero
+// whenever the next re-anchor lands under 15 blocks later: the account never
+// regains a single RC for as long as it keeps trying, and a retry every hour is
+// enough to hold it there for ever.
+//
+// Skipping the part of a charge the payer cannot cover costs nothing in
+// deterrence: it is the part the clamp already threw away. What changes is that
+// an account with nothing left is no longer written at all, so the return it has
+// already earned survives and its RC comes back on schedule.
+//
+// Below the line the flat charge is added verbatim, so settled history
+// re-executes to the RC it froze. Resolve `active` at the transaction's own
+// block height (the closing slot's, for a charge with no transaction height of
+// its own).
+func UnaffordableRcNotChargedActive(active Version) bool {
+	return Version0_18_0Active(active)
+}
+
+// SlotAwareRcGateActive (0.18.0, RC-SLOT-GATE-1) reports whether the RC a slot
+// has already charged an account counts against what the next transaction of
+// that slot may spend.
+//
+// A transaction's RC is charged into the engine's in-memory RC map and only
+// folded into the payer's RC record when the slot closes, so the gate in front
+// of a contract call — rcSession.CanConsume, which reads the committed record
+// and the slot's ledger — cannot see it. Every transaction of a slot is
+// therefore handed the payer's full RC as its gas budget: an account with
+// 10,000 RC can buy ten times that in execution by splitting its calls across
+// the ten blocks of one slot. The clamp in UpdateRcMap takes the account's
+// whole RC at the end of it, once, however many budgets were handed out. From
+// 0.18.0, where an unaffordable charge is skipped entirely
+// (UnaffordableRcNotChargedActive), it would get the extra calls for nothing at
+// all, so the two rules belong on one line.
+//
+// Below the line the budget is computed from the committed record alone, so
+// settled history re-executes with the gas it was given. Resolve `active` at
+// the transaction's own block height.
+func SlotAwareRcGateActive(active Version) bool {
+	return Version0_18_0Active(active)
+}
+
+// OpsGatedOnRcActive (0.18.0, RC-UNGATED-OPS-1) reports whether an operation
+// other than a contract call is refused when its payer cannot pay for it.
+//
+// A contract call is gated: without the 100 RC minimum the engine refuses it
+// before running any code. A transfer, withdraw, stake or unstake is not. Each
+// one charges a fixed RC when it is done — 100 or 200 — and nothing asks first
+// whether the payer has it, so an account with no RC left keeps transferring:
+// the charge lands on a total the clamp has already pinned at the account's
+// ceiling, where it changes nothing. RC is the only thing rationing these
+// operations, and it was rationing nothing.
+//
+// From 0.18.0 an operation whose payer cannot cover its success-path cost fails
+// before it runs, and is charged nothing for the refusal (a charge for a
+// refusal is what RC-TREADMILL-1 is about). Deposits are never gated: a deposit
+// is money arriving, it is credited when the block is read, and it is the thing
+// that gives an account RC in the first place.
+//
+// Below the line the operation runs unpriced, as it always did, so settled
+// history re-executes to the same balances. Resolve `active` at the operation's
+// own block height.
+func OpsGatedOnRcActive(active Version) bool {
+	return Version0_18_0Active(active)
+}
+
+// FrozenRcCappedAtCeilingActive (0.18.0, RC-CEILING-OVERHANG-1) reports whether
+// an account's frozen RC is capped at what the account can owe before the
+// return is applied to it.
+//
+// Frozen RC is stored as one absolute amount at one height, while the most an
+// account can owe — its ceiling — is derived from its HBD balance plus the free
+// allowance. The stored amount is clamped against that ceiling only when it is
+// written, by a slot the account was charged in. An account that moves its HBD
+// out afterwards is left owing far more than its new ceiling, and because the
+// return is `stored amount * elapsed / RC_RETURN_PERIOD`, nothing at all
+// becomes available until that whole stored total has decayed back under the
+// ceiling: for an account that had spent a large balance's worth of RC, close
+// to the full five days. It cannot be re-clamped out of that state either,
+// because the clamp runs only for an account a slot charged, and a charge needs
+// RC it no longer has.
+//
+// From 0.18.0 the stored amount is capped at the ceiling and the return is
+// applied to the capped figure, so the account owes at most what it could owe
+// and its RC comes back in proportion: an account left holding only the free
+// allowance recovers at the free tier's rate instead of not at all.
+//
+// The cap is a view of the record, not a rewrite of it, so a balance that comes
+// back brings its RC obligation back with it on the same schedule it would have
+// had — there is nothing to gain by moving a balance out and back.
+//
+// Below the line the return is applied to the stored amount as it always was,
+// so settled history re-executes to the same budgets. Resolve `active` at the
+// height the RC is being read for.
+func FrozenRcCappedAtCeilingActive(active Version) bool {
+	return Version0_18_0Active(active)
+}

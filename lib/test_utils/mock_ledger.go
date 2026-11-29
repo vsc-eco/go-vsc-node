@@ -282,6 +282,10 @@ type MockInterestClaimsDb struct {
 	Claims []ledgerDb.ClaimRecord
 }
 
+func (ic *MockInterestClaimsDb) GetLastClaimStrict(blockHeight uint64) (*ledgerDb.ClaimRecord, error) {
+	return ic.GetLastClaim(blockHeight), nil
+}
+
 func (ic *MockInterestClaimsDb) GetLastClaim(blockHeight uint64) *ledgerDb.ClaimRecord {
 	// B8: the real implementation returns nil when nothing matches, and callers
 	// branch on exactly that. The mock always returned a pointer to a zero
@@ -329,13 +333,54 @@ type MockActionsDb struct {
 	CompletedAt map[string]int
 	// LedgerRef, when set, is read to size CompletedAt.
 	LedgerRef *MockLedgerDb
+	// CompleteErrs injects transient ExecuteComplete failures, one per call,
+	// popped off the front. An injected error mutates nothing, exactly as the
+	// real UpdateMany failure does.
+	CompleteErrs []error
+	// RefundErrs injects ExecuteRefunded failures, one per call.
+	RefundErrs []error
 }
 
-func (m *MockActionsDb) StoreAction(action ledgerDb.ActionRecord) {
+func (m *MockActionsDb) StoreAction(action ledgerDb.ActionRecord) error {
 	m.Actions[action.Id] = action
+	return nil
 }
 
-func (m *MockActionsDb) ExecuteComplete(actionId *string, ids ...string) {
+// ExecuteRefunded mirrors the real one: status "refunded" (RefundErrs injects
+// failures the same way CompleteErrs does).
+func (m *MockActionsDb) ExecuteRefunded(actionId *string, ids ...string) error {
+	if len(m.RefundErrs) > 0 {
+		err := m.RefundErrs[0]
+		m.RefundErrs = m.RefundErrs[1:]
+		if err != nil {
+			return err
+		}
+	}
+	for _, id := range ids {
+		if action, ok := m.Actions[id]; ok {
+			action.Status = "refunded"
+			if actionId != nil {
+				action.TxId = *actionId
+			}
+			m.Actions[id] = action
+		}
+	}
+	return nil
+}
+
+// CompleteErrs lets a test inject transient ExecuteComplete failures: each call
+// pops one error off the front. Without it the double-pay path -- a settlement
+// write that fails, leaving a PAID action "pending" and re-selectable -- has no
+// coverage at all, which is how it survived the 2026-05 incident.
+func (m *MockActionsDb) ExecuteComplete(actionId *string, ids ...string) error {
+	if len(m.CompleteErrs) > 0 {
+		err := m.CompleteErrs[0]
+		m.CompleteErrs = m.CompleteErrs[1:]
+		if err != nil {
+			// Inject the real failure shape: nothing is mutated.
+			return err
+		}
+	}
 	for _, id := range ids {
 		if m.CompletedAt != nil {
 			// Record only the FIRST completion for an id. A later call must not
@@ -360,6 +405,7 @@ func (m *MockActionsDb) ExecuteComplete(actionId *string, ids ...string) {
 			m.Actions[id] = action
 		}
 	}
+	return nil
 }
 
 func (m *MockActionsDb) RevertProcessingToPending() ([]ledgerDb.ActionRecord, error) {
@@ -434,10 +480,31 @@ func (m *MockActionsDb) GetPendingActions(bh uint64, t ...string) ([]ledgerDb.Ac
 	return result, nil
 }
 
+// GetPendingActionsByEpoch mirrors the production query (ledger.go:
+// {"status":"pending", "data.epoch": {"$lte": epoch}, "type": {"$in": t}}).
+// It used to ignore status and match the epoch exactly
+// (MOCK-PENDING-EPOCH-NOSTATUS-1, audit row 102), so a completed action was
+// handed back again and tests could not see a re-pay / re-date.
 func (m *MockActionsDb) GetPendingActionsByEpoch(epoch uint64, t ...string) ([]ledgerDb.ActionRecord, error) {
 	result := make([]ledgerDb.ActionRecord, 0)
 	for _, action := range m.Actions {
-		if slices.Contains(t, action.Type) && action.Params != nil && action.Params["epoch"] == epoch {
+		if !slices.Contains(t, action.Type) || action.Params == nil || action.Status != "pending" {
+			continue
+		}
+		var e uint64
+		switch v := action.Params["epoch"].(type) {
+		case uint64:
+			e = v
+		case int:
+			e = uint64(v)
+		case int64:
+			e = uint64(v)
+		case float64:
+			e = uint64(v)
+		default:
+			continue
+		}
+		if e <= epoch {
 			result = append(result, action)
 		}
 	}

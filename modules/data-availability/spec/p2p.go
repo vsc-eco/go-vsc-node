@@ -6,6 +6,7 @@ import (
 	"vsc-node/lib/datalayer"
 	"vsc-node/modules/common"
 	libp2p "vsc-node/modules/p2p"
+	"vsc-node/modules/p2p/admission"
 
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -88,10 +89,43 @@ func (p P2pMessage) Valid() bool {
 var _ libp2p.PubSubServiceParams[P2pMessage] = p2pSpec{}
 
 // ValidateMessage implements libp2p.PubSubServiceParams.
+// ValidateMessage is the DA topic's flood guard (H23 DA-PIN-FLOOD-1). Every
+// data message a DA server accepts is pinned to disk and BLS-signed
+// (server/p2p.go), and before this any peer could send ~1 MiB messages without
+// limit and fill every DA node's disk. The topic must stay open to non-witness
+// authors (cmd/contract-deployer posts contract code through it), so instead
+// of a membership gate it caps BYTES: per authenticated author
+// (msg.GetFrom(), StrictSign) and in total per node. A deploy is one message
+// of at most the gossipsub size limit; the per-author budget allows several
+// back to back, and the node-wide budget bounds what a flood under many
+// fresh author keys can pin (about 340 MiB a day at the sustained rate; a
+// flood now costs a node its DA availability for honest deployers while it
+// lasts, instead of its disk). Signature messages are small and capped by
+// count. It only drops messages and decides nothing consensus depends on.
 func (p2pSpec) ValidateMessage(ctx context.Context, from peer.ID, msg *pubsub.Message, parsedMsg P2pMessage) bool {
-	// Can add a blacklist for spammers or ignore previously seen messages.
-	return true
+	author := msg.GetFrom()
+	switch parsedMsg.Type() {
+	case P2pMessageData:
+		n := float64(len(parsedMsg.Data()))
+		if !daAuthorBytes.Allow(author, n) {
+			return false
+		}
+		return daNodeBytes.Allow("", n)
+	case P2pMessageSignature:
+		return daSigCount.Allow(author, 1)
+	}
+	return false
 }
+
+var (
+	// Per author: 4 MiB burst, 64 KiB/s sustained.
+	daAuthorBytes = admission.NewLimiter(64*1024, 4*1024*1024).Named("DA bytes per author")
+	// Per node, all authors together: 16 MiB burst, 4 KiB/s sustained (about
+	// 340 MiB a day under a sustained flood; a 1 MiB deploy refills in ~4 min).
+	daNodeBytes = admission.NewLimiter(4*1024, 16*1024*1024).Named("DA bytes per node")
+	// Signature replies per author.
+	daSigCount = admission.NewLimiter(2, 60).Named("DA signatures")
+)
 
 // HandleMessage implements libp2p.PubSubServiceParams.
 func (s p2pSpec) HandleMessage(ctx context.Context, from peer.ID, msg P2pMessage, send libp2p.SendFunc[P2pMessage]) error {

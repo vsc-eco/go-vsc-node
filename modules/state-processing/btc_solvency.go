@@ -141,10 +141,11 @@ func (se *StateEngine) processBtcSolvencyVote(voter string, raw []byte, height u
 	if !counted {
 		return
 	}
-	if err := se.consensusState.SetBtcSolvency(context.Background(), next); err != nil {
-		log.Error("vsc.btc_solvency: SetBtcSolvency FAILED — vote not recorded on this node", "tx", txId, "err", err)
-		return
-	}
+	// H12 family (HALT-FLAG-WRITE-1 sibling): fail-stop. A lost vote write
+	// left this node's tally, and so its halt flag, off its peers'.
+	blockingRetry("consensusState.SetBtcSolvency(vote "+txId+")", func() error {
+		return se.consensusState.SetBtcSolvency(context.Background(), next)
+	})
 	se.refreshChainConsensusCache()
 	if next.Halted != cur.Halted {
 		log.Warn("BTC solvency watch: witnesses holding 2/3 of the weight agree; BTC vault keysigns halted changed",
@@ -165,10 +166,9 @@ func (se *StateEngine) setBtcSolvencyWatch(on bool, txId string) {
 	if !on {
 		st.Halted, st.HaltHeight, st.Votes = false, 0, consensus_state.BtcSolvencyVotes{}
 	}
-	if err := se.consensusState.SetBtcSolvency(context.Background(), st); err != nil {
-		log.Error("vsc.tss_halt btc_solvency: SetBtcSolvency FAILED — not applied on this node; re-broadcast the op", "on", on, "err", err)
-		return
-	}
+	blockingRetry("consensusState.SetBtcSolvency(switch "+txId+")", func() error {
+		return se.consensusState.SetBtcSolvency(context.Background(), st)
+	})
 	se.refreshChainConsensusCache()
 	log.Warn("BTC solvency watch switched by governance", "on", on, "tx", txId)
 }

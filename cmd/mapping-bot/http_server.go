@@ -17,6 +17,7 @@ import (
 	"time"
 	"vsc-node/cmd/mapping-bot/database"
 	"vsc-node/cmd/mapping-bot/mapper"
+	"vsc-node/modules/gql/clientkey"
 
 	"github.com/go-playground/validator/v10"
 )
@@ -175,6 +176,10 @@ type requestBody struct {
 	Instruction string `json:"instruction,omitempty" validate:"required"`
 }
 
+// registerLimiter bounds address registrations: 20 per client and 600 across
+// all clients per minute, far above a wallet's needs (one per deposit address).
+var registerLimiter = clientkey.NewRateLimiter(20, 600, time.Minute, 4096)
+
 func requestHandler(
 	globalCtx context.Context,
 	bot *mapper.Bot,
@@ -192,6 +197,15 @@ func requestHandler(
 		// validate incoming request + parse for vsc address
 		if r.Method != http.MethodPost {
 			writeResponse(w, http.StatusMethodNotAllowed, "only POST allowed")
+			return
+		}
+		// BOT-REGISTER-FLOOD-1 (H31, row 66): this endpoint is unauthenticated
+		// by design (wallets register deposit addresses), and every request
+		// inserts an address record the bot then watches; nothing bounded it.
+		// A per-client limit (proxy-aware client IP, clientkey.Of) and a global
+		// one keep one sender from filling the store.
+		if !registerLimiter.Allow(clientkey.Of(r)) {
+			writeResponse(w, http.StatusTooManyRequests, "too many requests")
 			return
 		}
 
@@ -220,7 +234,7 @@ func requestHandler(
 		// A refund to an address on this chain needs the contract's sendHome, which
 		// only the BTC contract has; the other chains take a hive: refund_to only.
 		chainParams := mapper.AddressRefundParams(bot.Chain)
-		if err := mapper.ValidateInstruction(requestBody.Instruction, mainnet, chainParams); err != nil {
+		if err := mapper.ValidateInstructionFor(requestBody.Instruction, mainnet, chainParams, bot.ProvesSenders()); err != nil {
 			writeResponse(w, http.StatusBadRequest, err.Error())
 			return
 		}

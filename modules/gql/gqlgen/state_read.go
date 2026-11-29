@@ -119,13 +119,25 @@ func (r *queryResolver) getStateByKeysOn(ctx context.Context, contractID string,
 }
 
 // simulateContractCallsOn is simulateContractCalls reading from local.
-func (r *queryResolver) simulateContractCallsOn(ctx context.Context, input SimulateContractCallsInput, local *datalayer.DataLayer) ([]SimulateContractCallResult, error) {
-	if !simulateRateLimiter.Allow() {
+func (r *queryResolver) simulateContractCallsOn(ctx context.Context, input SimulateContractCallsInput, local *datalayer.DataLayer) (outResults []SimulateContractCallResult, outErr error) {
+	if !simulateRateLimiter.Allow(ctx) {
 		return nil, fmt.Errorf("rate limit exceeded: max %d simulation requests per minute", simulateRateLimit)
 	}
 
 	if len(input.Calls) > 10 {
 		return nil, fmt.Errorf("maximum 10 calls per simulation")
+	}
+
+	// DRYRUN-PAYLOAD-CAP-1 (row 78): the chain refuses a call whose payload is
+	// over params.MAX_CONTRACT_PAYLOAD_SIZE before it fetches the contract
+	// (TxVscCallContract.ExecuteTx, 100 RC charged), so a preview must never
+	// report success for one. It did on the release tree (devnet d20 11-29: a
+	// 9,002-byte payload previewed as success). On 11-25 the old RC price only
+	// happened to refuse it ("cost limit exceeded"); there was never a size check.
+	for i, call := range input.Calls {
+		if len(call.Payload) > params.MAX_CONTRACT_PAYLOAD_SIZE {
+			return nil, fmt.Errorf("call %d: payload is %d bytes; the chain refuses a contract call payload over %d bytes", i, len(call.Payload), params.MAX_CONTRACT_PAYLOAD_SIZE)
+		}
 	}
 
 	// Pentest finding F14: the resolver previously accepted any
@@ -149,10 +161,23 @@ func (r *queryResolver) simulateContractCallsOn(ctx context.Context, input Simul
 		}
 	}
 
-	// Get latest block info
-	highestBlock, err := r.HiveBlocks.GetHighestBlock()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get highest block: %w", err)
+	// Block context: the newest block the state engine has PROCESSED, the same
+	// state the ledger and contract sessions below read (H26, row 53). It used
+	// to be the newest STORED Hive block, which runs ahead of the processed state
+	// whenever the node is catching up, so a height- or time-sensitive call
+	// previewed against a block whose effects the state did not contain yet.
+	// Falls back to the newest stored block only when nothing is processed yet
+	// (a node at start-up).
+	highestBlock := uint64(0)
+	if r.StateEngine != nil {
+		highestBlock = r.StateEngine.LastProcessedHeight()
+	}
+	if highestBlock == 0 {
+		h, err := r.HiveBlocks.GetHighestBlock()
+		if err != nil {
+			return nil, fmt.Errorf("failed to get highest block: %w", err)
+		}
+		highestBlock = h
 	}
 	block, err := r.HiveBlocks.GetBlock(highestBlock)
 	if err != nil {
@@ -173,6 +198,14 @@ func (r *queryResolver) simulateContractCallsOn(ctx context.Context, input Simul
 	// Create sessions from live DB state
 	ledgerSession := ledgerSystem.NewSession(r.StateEngine.LedgerState)
 	callSession := contract_session.NewCallSession(local, r.Contracts, r.ContractsState, r.TssKeys, r.TssCommitments, blockHeight, nil)
+	// A dry run never blocks on a stalled database (see CallSession.failFast),
+	// and a run that met a transient DB error is not reported as an answer.
+	callSession.SetFailFast()
+	defer func() {
+		if dbErr := callSession.DbErr(); dbErr != nil {
+			outResults, outErr = nil, fmt.Errorf("node database unavailable, retry the preview: %w", dbErr)
+		}
+	}()
 
 	results := make([]SimulateContractCallResult, 0, len(input.Calls))
 	// What the simulated calls added to each contract's output (DryRunOverBound).
@@ -279,7 +312,13 @@ func (r *queryResolver) simulateContractCallsOn(ctx context.Context, input Simul
 			// swap fails aborted in the dry run, where the real call catches the
 			// failure and credits the deposit (SIM-TRY-1). Read-only (reverted
 			// like the rest), never the state root.
-			activeVersion = r.StateEngine.ActiveConsensusVersion(blockHeight)
+			// One attempt, like every other read of a dry run: the blocking
+			// read held the preview for as long as Mongo was down.
+			v, verr := r.StateEngine.ActiveConsensusVersionOnce(blockHeight)
+			if verr != nil {
+				return nil, fmt.Errorf("node database unavailable, retry the preview: %w", verr)
+			}
+			activeVersion = v
 			ctxOpts = append(ctxOpts, stateEngine.ContractCallGates(r.StateEngine.SystemConfig(), blockHeight, activeVersion)...)
 		}
 		ctxValue := contract_execution_context.New(
