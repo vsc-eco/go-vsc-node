@@ -872,11 +872,20 @@ func TestnetConfig() SystemConfig {
 		// through HBD with both bridges live, on the pool and router code that goes to
 		// mainnet (dex-contracts main 2ae12d3; router vsc1BZMfSUB3tBAUf1vvvte5861EnSKR54jWmu).
 		// Owner hive:magi.contracts. Append-only and height-staged like mainnet's
-		// additions; swap-only, so the pendulum geometry (P) keeps the two pools above.
+		// additions; swap-only until TESTNET_PENDULUM_EVM_COLLATERAL_HEIGHT, from which
+		// ETH:HBD and HBD:USDC also count in the pendulum geometry (P), as on mainnet.
 		pendulumPoolAdditions: []PendulumPoolAddition{
 			{ID: "vsc1Bmx2u1SiWvionujSpfhGxKffn9nkvwHLsG", FromHeight: params.TESTNET_PENDULUM_3POOL_HEIGHT}, // BTC:HBD
 			{ID: "vsc1Bh7AaQF7iti8PZz7wg3QMbaTM62eh1GCW8", FromHeight: params.TESTNET_PENDULUM_3POOL_HEIGHT}, // ETH:HBD
 			{ID: "vsc1BUoRhmA6px3mgfmdXbgd6nmU5NqL2shcDe", FromHeight: params.TESTNET_PENDULUM_3POOL_HEIGHT}, // HBD:USDC
+			// Mainnet parity: mainnet's ETH:HBD and HBD:USDC count as collateral
+			// (Collateral: true from EVM_MAINNET_HEIGHT), so testnet's do too from their
+			// own height. A re-listing: the entries above keep the swap gate from
+			// TESTNET_PENDULUM_3POOL_HEIGHT (poolsAt keeps the first entry of an id), and
+			// these two only admit the pools to the geometry (the collateral list skips a
+			// non-collateral entry, so the first collateral entry of the id is the one it takes).
+			{ID: "vsc1Bh7AaQF7iti8PZz7wg3QMbaTM62eh1GCW8", FromHeight: params.TESTNET_PENDULUM_EVM_COLLATERAL_HEIGHT, Collateral: true}, // ETH:HBD
+			{ID: "vsc1BUoRhmA6px3mgfmdXbgd6nmU5NqL2shcDe", FromHeight: params.TESTNET_PENDULUM_EVM_COLLATERAL_HEIGHT, Collateral: true}, // HBD:USDC
 		},
 	}
 	return conf

@@ -388,6 +388,16 @@ var EVM_MAINNET_HEIGHT uint64 = 111_820_000
 // past it: a height already passed makes the addition live the moment a node upgrades.
 var TESTNET_PENDULUM_3POOL_HEIGHT uint64 = 8_192_650
 
+// TESTNET_PENDULUM_EVM_COLLATERAL_HEIGHT is the testnet Hive L1 block from which the
+// testnet ETH:HBD and HBD:USDC pools also count as pendulum collateral (geometry P),
+// as mainnet's do from EVM_MAINNET_HEIGHT (MainnetConfig, Collateral: true). Until
+// it they stay swap-only, as since TESTNET_PENDULUM_3POOL_HEIGHT. Testnet only and
+// consensus input: every testnet node must run a build carrying it before the
+// height, or it computes a different fee split at the first swap after it. Pinned
+// 2026-11-29 from testnet head 8,667,593 (13:17 UTC) + ~132,400 blocks (~4.6 days at
+// 3 s, ~2026-12-04 01:20 CET). Re-pin if the rollout slips past it.
+var TESTNET_PENDULUM_EVM_COLLATERAL_HEIGHT uint64 = 8_800_000
+
 var CONTRACT_CALL_MAX_RECURSION_DEPTH = 20
 
 // NESTED_CALL_OVERHEAD_GAS is the gas a contracts.call (nested or try/catch)

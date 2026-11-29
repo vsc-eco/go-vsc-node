@@ -300,17 +300,19 @@ func TestMainnetConfig_StarproIsSwapOnly(t *testing.T) {
 	}
 }
 
-func TestTestnetConfig_ThreePoolsSwapFromTheirHeightAndNeverCount(t *testing.T) {
+func TestTestnetConfig_ThreePoolsSwapFromTheirHeight_EvmPoolsCountFromTheirs(t *testing.T) {
 	c := TestnetConfig().(*config)
 	h := params.TESTNET_PENDULUM_3POOL_HEIGHT
-	if h == 0 {
-		t.Fatal("the testnet 3-pool addition must be gated on a height")
+	hc := params.TESTNET_PENDULUM_EVM_COLLATERAL_HEIGHT
+	if h == 0 || hc <= h {
+		t.Fatal("the testnet 3-pool addition and the EVM collateral re-listing must be gated on heights, the second after the first")
 	}
-	pools := []string{
-		"vsc1Bmx2u1SiWvionujSpfhGxKffn9nkvwHLsG", // BTC:HBD
+	btc := "vsc1Bmx2u1SiWvionujSpfhGxKffn9nkvwHLsG" // BTC:HBD
+	evm := []string{
 		"vsc1Bh7AaQF7iti8PZz7wg3QMbaTM62eh1GCW8", // ETH:HBD
 		"vsc1BUoRhmA6px3mgfmdXbgd6nmU5NqL2shcDe", // HBD:USDC
 	}
+	pools := append([]string{btc}, evm...)
 	base := []string{"vsc1BbGEc5XXqptJj7dC6AkToRZb4tJ6vi44Rn", "vsc1BYVWLFJRb13GuGZd721LoJ4suxnZZghLV7"}
 	for _, p := range pools {
 		if has(c.PendulumPoolWhitelistAt(h-1), p) {
@@ -320,15 +322,30 @@ func TestTestnetConfig_ThreePoolsSwapFromTheirHeightAndNeverCount(t *testing.T) 
 			t.Fatalf("%s must swap from height %d", p, h)
 		}
 	}
-	for _, at := range []uint64{0, h - 1, h, 1 << 40} {
+	for _, at := range []uint64{0, h - 1, h, hc - 1, hc, 1 << 40} {
 		swap, coll := c.PendulumPoolWhitelistAt(at), c.PendulumCollateralPoolsAt(at)
 		for _, b := range base {
 			if !has(swap, b) || !has(coll, b) {
 				t.Fatalf("height %d: the base pool %s must keep both privileges (swap %v, collateral %v)", at, b, swap, coll)
 			}
 		}
-		if len(coll) != 2 {
-			t.Fatalf("height %d: collateral must stay exactly the two base pools, got %v", at, coll)
+		want := 2
+		if at >= hc {
+			want = 4
+		}
+		if len(coll) != want {
+			t.Fatalf("height %d: collateral must be %d pools, got %v", at, want, coll)
+		}
+		for _, e := range evm {
+			if has(coll, e) != (at >= hc) {
+				t.Fatalf("height %d: %s collateral = %v, want %v", at, e, has(coll, e), at >= hc)
+			}
+		}
+		if has(coll, btc) {
+			t.Fatalf("height %d: the second BTC:HBD pool must never count as collateral", at)
+		}
+		if at >= h && len(swap) != 5 {
+			t.Fatalf("height %d: the swap gate must hold the 2 base + 3 campaign pools once each, got %v", at, swap)
 		}
 	}
 }
