@@ -128,7 +128,7 @@ func TestAnnounce_APendingTransactionIsAnnouncedAgainUntilItIsNot(t *testing.T) 
 
 // A pool read that fails says nothing about the transaction: it is kept and
 // announced again. After reannounceFor it is given up whatever the pool says.
-func TestAnnounce_KeptWhenThePoolCannotBeReadAndDroppedAfterAnHour(t *testing.T) {
+func TestAnnounce_KeptWhenThePoolCannotBeReadAndDroppedAfterReannounceFor(t *testing.T) {
 	w := newAnnounceWorld() // "x" absent from pending: unknown
 	w.a.add("x", "acct-a", 1, tx(10))
 	w.tick(7*reannounceEvery + 2*time.Second)
@@ -288,5 +288,36 @@ func TestAnnounce_ConcurrentUse(t *testing.T) {
 		if n != 1 {
 			t.Fatalf("%s announced %d times, want once", id, n)
 		}
+	}
+}
+
+// TX-GOSSIP-STALL (18ah, N1 owner 11-28 "in this release"): a node that was
+// offline longer than an hour, or that missed the last resend, never received a
+// transaction that is still pending, and refused every later one from the same
+// account. While it is pending it is now announced again for up to 24 h, never
+// more than reannounceMaxWait apart, so a node that comes back has it within
+// one gap (CometBFT resends its mempool to a peer that reconnects; pubsub has
+// no per-peer send, so a bounded resend schedule gives the same guarantee).
+func TestAnnounce_StillPendingAfterTwoHoursIsStillAnnounced(t *testing.T) {
+	const maxGap = 4 * time.Minute
+	w := newAnnounceWorld()
+	w.pending["x"] = true
+	w.a.add("x", "acct-a", 1, tx(10))
+	w.tick(2 * time.Hour)
+	before := len(w.sent)
+	w.tick(30 * time.Minute)
+	got := len(w.sent) - before
+	if got < int((30*time.Minute)/maxGap) {
+		t.Fatalf("%d announces in the third half hour of a pending tx, want at least %d (one per %v)", got, int((30*time.Minute)/maxGap), maxGap)
+	}
+	for i := 1; i < len(w.sent); i++ {
+		if gap := w.sent[i].at - w.sent[i-1].at; gap > maxGap+reannounceEvery {
+			t.Fatalf("a %v gap between announces %d and %d, want at most %v", gap, i-1, i, maxGap)
+		}
+	}
+	w.pending["x"] = false
+	w.tick(2 * maxGap)
+	if len(w.a.held) != 0 {
+		t.Fatal("kept after it settled")
 	}
 }

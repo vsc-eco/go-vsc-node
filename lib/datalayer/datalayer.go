@@ -408,9 +408,14 @@ func (dl *DataLayer) HashObject(data interface{}) (*cid.Cid, error) {
 }
 
 func (dl *DataLayer) Get(cid cid.Cid, options *common_types.GetOptions) (format.Node, error) {
+	return dl.GetCtx(context.Background(), cid, options)
+}
+
+// GetCtx is Get with a context (see GetDagCtx).
+func (dl *DataLayer) GetCtx(ctx context.Context, cid cid.Cid, options *common_types.GetOptions) (format.Node, error) {
 	//This is using direct bitswap access which may not use a block store.
 	//Thus, it will not store anything upon request.
-	block, err := dl.blockServ.GetBlock(context.Background(), cid)
+	block, err := dl.blockServ.GetBlock(ctx, cid)
 	if err != nil {
 		return nil, err
 	}
@@ -444,7 +449,16 @@ func (dl *DataLayer) GetObject(cid cid.Cid, v interface{}, options common_types.
 }
 
 func (dl *DataLayer) GetDag(cid cid.Cid) (*dagCbor.Node, error) {
-	block, err := dl.blockServ.GetBlock(context.Background(), cid)
+	return dl.GetDagCtx(context.Background(), cid)
+}
+
+// GetDagCtx is GetDag with a context, so a caller that must keep retrying (a
+// consensus fetch that may not skip) can still regain control between
+// attempts: DAG-STALL-WARN-BLIND-1, the fetch used to hang in
+// GetBlock(context.Background()) for as long as no peer held the CID, and the
+// stall warning in the retry loop never ran.
+func (dl *DataLayer) GetDagCtx(ctx context.Context, cid cid.Cid) (*dagCbor.Node, error) {
+	block, err := dl.blockServ.GetBlock(ctx, cid)
 	//Make sure it is stored
 	// dl.blockServ.AddBlock(context.Background(), block)
 	if err != nil {

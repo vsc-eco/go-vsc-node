@@ -159,17 +159,46 @@ func (se *StateEngine) handleAdmitVote(payload []byte, voterAccount, txID string
 	// Already-seated candidate, or a UBO that already holds a seat: the vote is
 	// moot. Checked BEFORE opening a proposal so a duplicate never accumulates
 	// votes that could not be applied.
-	if _, exists, err := se.poaSeats.GetSeat(candidate); err != nil {
-		log.Error("vsc.admit_vote: seat read failed; ignoring this vote (it can be recast)", "tx", txID, "err", err)
+	// POA-VOTE-READERR-1 (row 38): fail-stop on both seat reads. Dropping the
+	// vote on a read error ("it can be recast") made this node's seat set
+	// diverge when the dropped vote was the deciding one. GetSeat /
+	// GetSeatByUbo already return exists=false, err=nil for "no seat".
+	// An undecodable seat document is deterministic (the same bytes on every
+	// node), so it is not retried: the vote is ignored on every node alike.
+	var candidateSeated, seatUnreadable bool
+	blockingRetry("poaSeats.GetSeat("+candidate+")", func() error {
+		var err error
+		_, candidateSeated, err = se.poaSeats.GetSeat(candidate)
+		if isDeterministicReadMiss(err) {
+			seatUnreadable = true
+			return nil
+		}
+		return err
+	})
+	if seatUnreadable {
+		log.Error("vsc.admit_vote: candidate seat record does not decode; ignoring this vote", "tx", txID, "candidate", candidate)
 		return
-	} else if exists {
+	}
+	if candidateSeated {
 		log.Debug("vsc.admit_vote: candidate already holds a seat; ignoring", "tx", txID, "candidate", candidate)
 		return
 	}
-	if held, exists, err := se.poaSeats.GetSeatByUbo(uboId); err != nil {
-		log.Error("vsc.admit_vote: ubo read failed; ignoring this vote (it can be recast)", "tx", txID, "err", err)
+	var held poaseats.Seat
+	var uboSeated bool
+	blockingRetry("poaSeats.GetSeatByUbo("+uboId+")", func() error {
+		var err error
+		held, uboSeated, err = se.poaSeats.GetSeatByUbo(uboId)
+		if isDeterministicReadMiss(err) {
+			seatUnreadable = true
+			return nil
+		}
+		return err
+	})
+	if seatUnreadable {
+		log.Error("vsc.admit_vote: ubo seat record does not decode; ignoring this vote", "tx", txID, "ubo", uboId)
 		return
-	} else if exists {
+	}
+	if uboSeated {
 		log.Warn("vsc.admit_vote: beneficial owner already holds a seat; ignoring",
 			"tx", txID, "candidate", candidate, "held_by", held.Account)
 		return
@@ -328,10 +357,27 @@ func (se *StateEngine) poaSeatElectorate(height uint64) ([]governance.Member, bo
 	if se.poaSeats == nil {
 		return nil, false
 	}
-	seats, err := se.poaSeats.GetSeatsAtHeight(height)
-	if err != nil {
-		log.Error("poa: seat electorate read failed; refusing to tally against a partial set",
-			"height", height, "err", err)
+	// POA-VOTE-READERR-1 (row 38), the electorate read: fail-stop, like the two
+	// seat reads in handleAdmitVote. Refusing to tally on a TRANSIENT error
+	// dropped the vote on this node only; when it was the deciding vote, this
+	// node's seat registry diverged from its peers' (devnet d18 11-29 on the
+	// release tree: magi-5 kept 5 seats, every peer seated the 6th, until the
+	// vote was recast). Blocking keeps the rule above (never a partial
+	// electorate): the tally waits for a complete read. A seat document that
+	// does not decode is the same on every node, so it still refuses everywhere.
+	var seats []poaseats.Seat
+	var unreadable bool
+	blockingRetry(fmt.Sprintf("poaSeats.GetSeatsAtHeight(%d) [electorate]", height), func() error {
+		var err error
+		seats, err = se.poaSeats.GetSeatsAtHeight(height)
+		if isDeterministicReadMiss(err) {
+			unreadable = true
+			return nil
+		}
+		return err
+	})
+	if unreadable {
+		log.Error("poa: seat electorate does not decode; refusing to tally (the same on every node)", "height", height)
 		return nil, false
 	}
 	if len(seats) == 0 {

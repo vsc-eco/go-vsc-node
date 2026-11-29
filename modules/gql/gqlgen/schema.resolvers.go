@@ -498,7 +498,11 @@ func (r *queryResolver) GetAccountRc(ctx context.Context, account string, height
 	// either side of it.
 	var capped bool
 	if r.StateEngine != nil {
-		capped = r.StateEngine.RcSystem.FrozenCapped(highestHeight)
+		// The display read: RcSystem.FrozenCapped resolves the version through
+		// the engine's fail-stop election read, which would hold this API call
+		// for as long as Mongo is down (ActiveConsensusVersion: "API/display
+		// paths must NOT use this"). A blip shows the uncapped figure instead.
+		capped = consensusversion.FrozenRcCappedAtCeilingActive(r.StateEngine.DisplayActiveConsensusVersion(highestHeight))
 	}
 	frozenAmount := rc_system.EffectiveFrozenBal(rcRecord.BlockHeight, rcRecord.Amount, maxRcs, highestHeight, capped)
 	//Cap frozen to max available RCs

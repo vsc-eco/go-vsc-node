@@ -504,8 +504,8 @@ func MainnetConfig() SystemConfig {
 		bootstrapPeers: MAINNET_BOOTSTRAP,
 		network:        "mainnet",
 		netId:          "vsc-mainnet",
-		// A21: no EVM bridge yet; one ships here (oracleParams
-		// EvmBridgeContracts + EvmBridgeFromHeight), never per operator.
+		// A21: the EVM bridge ships here (oracleParams EvmBridgeContracts +
+		// EvmBridgeFromHeight), never per operator.
 		evmBridgesBaked: true,
 		// No stable pool listed yet: a listing names the deployed pool's
 		// contract id and ships in a node release with a FromHeight.
@@ -541,16 +541,23 @@ func MainnetConfig() SystemConfig {
 			// no keygen replacement and the vault freezes as the committee churns.
 			// Same cutover discipline as BondInclusionActivationHeight above.
 			VaultRotationV2ActivationHeight: 0,
-			// PENDULUM-SLIP-PARITY: 0 = INERT, today's fee math (the 1/16 slip
-			// leg and the 1% total-fee clamp). Deliberately NOT pinned here --
-			// testnet activates first (see TestnetConfig below), and mainnet
-			// needs the witness fleet coordinated onto the release that carries
-			// the height before it is chosen: this is a compile-time consensus
-			// value with no version gate, so a mixed fleet across the height
-			// charges different swap fees and diverges. Pin it only with the
-			// params.go DEPLOY ORDER preconditions satisfied on mainnet.
-			PendulumSlipParityHeight: 0,
-			BondInclusionSampleCount: 8,
+			BondInclusionSampleCount:        8,
+			// PENDULUM-SLIP-PARITY: from this Hive L1 block the pendulum charges
+			// THORChain's swap fee (max(full slip fee, protocol tier), no 1% total-fee
+			// clamp). COMPILE-TIME CONSENSUS VALUE, NO VERSION GATE: every mainnet
+			// witness must run it before the height, or the fleet splits at the first
+			// swap after it. 112,096,000 is ~Sun 2026-11-29 21:30 CET (head 112,008,791
+			// at 2026-11-26 20:50 CET, 3 s blocks).
+			// DEPLOY ORDER (params.go): the router with the round-trip return floor
+			// (dex-contracts 3c27336) must be active at or before this height and the
+			// EVM bridge update (account-mapping 2d17950) at or after it, so no held
+			// return is ever written under the old fee rule. Broadcast the router
+			// update before height-57,600 and the bridge update after it.
+			PendulumSlipParityHeight: 112_096_000,
+			// Gateway settlement parity (A/B/C in params.go). 0 = INERT.
+			// Pin a FUTURE height only once the fleet is upgraded: it changes
+			// both what a vsc.actions header contains and how it is read.
+			GatewaySettlementParityHeight: 0,
 			// F6 churn cap (blocktrades Sybil mitigation, Build Map §5c): admit at
 			// most N NEW members per election so a coordinated cohort maturing on
 			// one boundary enters GRADUATED (a few seats/epoch), never an atomic
@@ -614,6 +621,19 @@ func MainnetConfig() SystemConfig {
 				// "DASH": "vsc1...", // deploy dash-mapping-contract and add contract ID
 				// "LTC":  "vsc1...", // deploy ltc-mapping-contract and add contract ID
 			},
+			// Ethereum headers come from the ZK header verifier (proofs submitted
+			// straight to it), never from the oracle's BLS relay. ETH has no
+			// ChainContracts entry, so the relay skips it anyway; listed as on
+			// testnet. zk-header-verifier main c9d720f, deployed 2026-11-19 by
+			// hive:vsc.dao (zk_header_verifier_mainnet).
+			ZKVerifierChains: map[string]string{
+				"ETH": "vsc1BhQyZEM73tdE9oafqkwzjD6uSoPLriN68z",
+			},
+			// The EVM bridge: account-mapping main 7a1ea97 (evm-mapping-contract,
+			// production build), deployed 2026-11-19 by hive:vsc.dao
+			// (evm_mapping_mainnet), inited chain 1 with the verifier above.
+			EvmBridgeContracts:  map[string]string{"ETH": "vsc1BqoXD32CWWx9UBfh18TnN7Es85RBut2Uhr"},
+			EvmBridgeFromHeight: map[string]uint64{"ETH": params.EVM_MAINNET_HEIGHT},
 			// Unused (params.OracleParams.BtcL1BaseURL): the N4 solvency watch
 			// reads each witness's own bitcoind, as the council asked.
 			BtcL1BaseURL: "https://mempool.space/api",
@@ -653,6 +673,10 @@ func MainnetConfig() SystemConfig {
 		tssKeyContractAllowlist: []string{
 			"vsc1BdrQ6EtbQ64rq2PkPd21x4MaLnVRcJj85d", // BTC mapping contract
 		},
+		// Append-only. The EVM bridge's vault is its "primary" TSS key.
+		tssKeyContractAllowlistAdditions: []TssKeyContractAddition{
+			{ID: "vsc1BqoXD32CWWx9UBfh18TnN7Es85RBut2Uhr", FromHeight: params.EVM_MAINNET_HEIGHT}, // EVM bridge (ETH)
+		},
 		// Append-only. Collateral stays false for community pools: they may
 		// trade, but their reserve must not enter P.
 		pendulumPoolAdditions: []PendulumPoolAddition{
@@ -678,6 +702,23 @@ func MainnetConfig() SystemConfig {
 				ID:         "vsc1BirUSGK2jm1zDQgVmuUysJ8UFKnTrnGXQf",
 				FromHeight: params.PENDULUM_WHITELIST_V3_HEIGHT,
 				Collateral: false,
+			},
+			{
+				// ETH:HBD (eth_hbd_lp): deployed 2026-11-19 by hive:vsc.dao from
+				// dex-contracts a5f184f (code bafkreicbojeey..., the testnet
+				// ETH:HBD pool's code), owner hive:vsc.dao. Collateral like the
+				// two DAO pools (owner decision 2026-11-19).
+				ID:         "vsc1BfKKwFx6uHWMyiaXyjcT8cvMRRfXTvXd6z",
+				FromHeight: params.EVM_MAINNET_HEIGHT,
+				Collateral: true,
+			},
+			{
+				// HBD:USDC (usdc_hbd_lp): same deploy, code and owner as ETH:HBD;
+				// a constant-product pool, not StableSwap. Collateral (owner
+				// decision 2026-11-19).
+				ID:         "vsc1Bo8BqNty9d4s1BuadHSJ1Lc3G4fAyzwHpr",
+				FromHeight: params.EVM_MAINNET_HEIGHT,
+				Collateral: true,
 			},
 		},
 	}
@@ -770,7 +811,11 @@ func TestnetConfig() SystemConfig {
 			// as 'both' so a quote holds under EITHER rule across the height;
 			// move it to 'on' only after the height has passed).
 			PendulumSlipParityHeight: 8_582_000,
-			BondInclusionSampleCount: 8,
+			// Gateway settlement parity (A/B/C in params.go). 0 = INERT.
+			// Pin a FUTURE height only once the fleet is upgraded: it changes
+			// both what a vsc.actions header contains and how it is read.
+			GatewaySettlementParityHeight: 0,
+			BondInclusionSampleCount:      8,
 			// F6 churn cap: 0 = disabled (no per-election new-member cap). Pin
 			// together with the bond activation height to bound atomic cohort
 			// entry once the gate is live.
@@ -827,11 +872,20 @@ func TestnetConfig() SystemConfig {
 		// through HBD with both bridges live, on the pool and router code that goes to
 		// mainnet (dex-contracts main 2ae12d3; router vsc1BZMfSUB3tBAUf1vvvte5861EnSKR54jWmu).
 		// Owner hive:magi.contracts. Append-only and height-staged like mainnet's
-		// additions; swap-only, so the pendulum geometry (P) keeps the two pools above.
+		// additions; swap-only until TESTNET_PENDULUM_EVM_COLLATERAL_HEIGHT, from which
+		// ETH:HBD and HBD:USDC also count in the pendulum geometry (P), as on mainnet.
 		pendulumPoolAdditions: []PendulumPoolAddition{
 			{ID: "vsc1Bmx2u1SiWvionujSpfhGxKffn9nkvwHLsG", FromHeight: params.TESTNET_PENDULUM_3POOL_HEIGHT}, // BTC:HBD
 			{ID: "vsc1Bh7AaQF7iti8PZz7wg3QMbaTM62eh1GCW8", FromHeight: params.TESTNET_PENDULUM_3POOL_HEIGHT}, // ETH:HBD
 			{ID: "vsc1BUoRhmA6px3mgfmdXbgd6nmU5NqL2shcDe", FromHeight: params.TESTNET_PENDULUM_3POOL_HEIGHT}, // HBD:USDC
+			// Mainnet parity: mainnet's ETH:HBD and HBD:USDC count as collateral
+			// (Collateral: true from EVM_MAINNET_HEIGHT), so testnet's do too from their
+			// own height. A re-listing: the entries above keep the swap gate from
+			// TESTNET_PENDULUM_3POOL_HEIGHT (poolsAt keeps the first entry of an id), and
+			// these two only admit the pools to the geometry (the collateral list skips a
+			// non-collateral entry, so the first collateral entry of the id is the one it takes).
+			{ID: "vsc1Bh7AaQF7iti8PZz7wg3QMbaTM62eh1GCW8", FromHeight: params.TESTNET_PENDULUM_EVM_COLLATERAL_HEIGHT, Collateral: true}, // ETH:HBD
+			{ID: "vsc1BUoRhmA6px3mgfmdXbgd6nmU5NqL2shcDe", FromHeight: params.TESTNET_PENDULUM_EVM_COLLATERAL_HEIGHT, Collateral: true}, // HBD:USDC
 		},
 	}
 	return conf
@@ -878,7 +932,11 @@ func DevnetConfig() SystemConfig {
 			BondInclusionActivationHeight: 0,
 			// M1.3 vault-rotation-v2: 0 = inert (see mainnet + params.go go-live gate).
 			VaultRotationV2ActivationHeight: 0,
-			BondInclusionSampleCount:        8,
+			// Gateway settlement parity (A/B/C in params.go). 0 = INERT.
+			// Pin a FUTURE height only once the fleet is upgraded: it changes
+			// both what a vsc.actions header contains and how it is read.
+			GatewaySettlementParityHeight: 0,
+			BondInclusionSampleCount:      8,
 			// F6 churn cap: 0 = disabled (no per-election new-member cap). Pin
 			// together with the bond activation height to bound atomic cohort
 			// entry once the gate is live.
@@ -948,7 +1006,11 @@ func MocknetConfig() SystemConfig {
 			BondInclusionActivationHeight: 0,
 			// M1.3 vault-rotation-v2: 0 = inert (see mainnet + params.go go-live gate).
 			VaultRotationV2ActivationHeight: 0,
-			BondInclusionSampleCount:        8,
+			// Gateway settlement parity (A/B/C in params.go). 0 = INERT.
+			// Pin a FUTURE height only once the fleet is upgraded: it changes
+			// both what a vsc.actions header contains and how it is read.
+			GatewaySettlementParityHeight: 0,
+			BondInclusionSampleCount:      8,
 			// F6 churn cap: 0 = disabled (no per-election new-member cap). Pin
 			// together with the bond activation height to bound atomic cohort
 			// entry once the gate is live.

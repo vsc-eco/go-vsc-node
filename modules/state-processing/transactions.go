@@ -450,6 +450,21 @@ func (t *TxVSCWithdraw) ExecuteTx(
 		}
 	}
 
+	// NEW-GW-2 at admission (0.17.0): refuse a Hive-side withdrawal Hive could
+	// never pay, before the user is debited (it used to freeze every payout).
+	if (t.Asset == "hive" || t.Asset == "hbd") &&
+		consensusversion.WithdrawHivePayableActive(se.ActiveConsensusVersion(t.Self.BlockHeight)) {
+		dest := strings.TrimPrefix(t.To, "hive:")
+		switch {
+		case strings.Contains(dest, ":") || !common.IsValidHiveAccountName(dest):
+			return TxResult{Success: false, Ret: "Invalid to: not a Hive account name", RcUsed: 50}
+		case len(t.Memo) >= common.HiveMaxMemoSize:
+			return TxResult{Success: false, Ret: "Invalid memo: Hive takes at most 2047 bytes", RcUsed: 50}
+		case !utf8.ValidString(t.Memo):
+			return TxResult{Success: false, Ret: "Invalid memo: not valid UTF-8", RcUsed: 50}
+		}
+	}
+
 	amount, err := common.ParseAssetAmount(t.Amount, t.Asset)
 
 	if err != nil {
@@ -529,6 +544,19 @@ func (t *TxStakeHbd) ExecuteTx(
 		return TxResult{
 			Success: false,
 			Ret:     "Invalid to/from",
+			RcUsed:  50,
+		}
+	}
+	// FR-SYNC-SKEW-1 (row 20, 0.17.0): a system: account is protocol
+	// bookkeeping, never a user destination. A 0.001 HBD stake to
+	// system:fr_balance refreshed that record's height and so kept the
+	// gateway's liquid/savings rebalance suppressed indefinitely. Transfer
+	// already refuses system: destinations (ledger_session.go ExecuteTransfer).
+	if strings.HasPrefix(t.To, "system:") &&
+		consensusversion.StakeSystemDestinationRefusedActive(se.ActiveConsensusVersion(t.Self.BlockHeight)) {
+		return TxResult{
+			Success: false,
+			Ret:     "invalid destination",
 			RcUsed:  50,
 		}
 	}
@@ -617,6 +645,19 @@ func (t *TxUnstakeHbd) ExecuteTx(
 		return TxResult{
 			Success: false,
 			Ret:     "Invalid to/from",
+			RcUsed:  50,
+		}
+	}
+	// FR-SYNC-SKEW-1 (row 20, 0.17.0): a system: account is protocol
+	// bookkeeping, never a user destination. A 0.001 HBD stake to
+	// system:fr_balance refreshed that record's height and so kept the
+	// gateway's liquid/savings rebalance suppressed indefinitely. Transfer
+	// already refuses system: destinations (ledger_session.go ExecuteTransfer).
+	if strings.HasPrefix(t.To, "system:") &&
+		consensusversion.StakeSystemDestinationRefusedActive(se.ActiveConsensusVersion(t.Self.BlockHeight)) {
+		return TxResult{
+			Success: false,
+			Ret:     "invalid destination",
 			RcUsed:  50,
 		}
 	}
@@ -1105,13 +1146,25 @@ func (tx *TransactionContainer) Type() string {
 // stopped advancing, with nothing saying why.
 const dagFetchStallWarnAfter = 2 * time.Minute
 
+// dagFetchAttemptTimeout bounds one content-fetch attempt in getDagOrBlock.
+// Generous next to a normal fetch (milliseconds from a connected peer), well
+// under dagFetchStallWarnAfter so the warning fires on time.
+var dagFetchAttemptTimeout = 30 * time.Second
+
 func getDagOrBlock(da *datalayer.DataLayer, c cid.Cid, what string) *dagCbor.Node {
 	var node *dagCbor.Node
 	start := time.Now()
 	warned := false
 	blockingRetry(what, func() error {
 		var err error
-		node, err = da.GetDag(c)
+		// DAG-STALL-WARN-BLIND-1 (row 87b, devnet-proven: 206 s stall, zero
+		// log lines): a deadline per ATTEMPT, not on the wait. The fetch still
+		// retries for as long as it takes (fail-stop, never a skip), but each
+		// attempt now returns, so the stall warning below runs and names the
+		// missing CID.
+		ctx, cancel := context.WithTimeout(context.Background(), dagFetchAttemptTimeout)
+		node, err = da.GetDagCtx(ctx, c)
+		cancel()
 		if err == nil && node == nil {
 			err = fmt.Errorf("GetDag returned nil node for %s", c)
 		}
@@ -1347,7 +1400,17 @@ func (tx *OffchainTransaction) Encode() ([]byte, error) {
 }
 
 func (tx *OffchainTransaction) Decode(rawData []byte) error {
-	dagNode, _ := dagCbor.Decode(rawData, mh.SHA2_256, -1)
+	// NIL-DECODE-PANIC-1 (row 97): the decode error was dropped, so an input
+	// that is not DAG-CBOR (fuzz: the single byte 0xff) left dagNode nil and
+	// MarshalJSON panicked. No production caller today; a future one would
+	// have been a remote crash.
+	dagNode, err := dagCbor.Decode(rawData, mh.SHA2_256, -1)
+	if err != nil {
+		return fmt.Errorf("offchain transaction is not DAG-CBOR: %w", err)
+	}
+	if dagNode == nil {
+		return fmt.Errorf("offchain transaction decoded to nothing")
+	}
 
 	bytes, err := dagNode.MarshalJSON()
 	if err != nil {

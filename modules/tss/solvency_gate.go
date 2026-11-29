@@ -8,8 +8,10 @@ import (
 
 	"vsc-node/lib/datalayer"
 	"vsc-node/modules/common/consensusversion"
+	"vsc-node/modules/db/vsc/contracts"
 
 	"github.com/ipfs/go-cid"
+	"go.mongodb.org/mongo-driver/mongo"
 )
 
 // btcKeysignFrozen reports whether THIS node should refuse to ISSUE a BTC TSS
@@ -210,7 +212,15 @@ func (tssMgr *TssManager) contractStateReaderAtStrict(contractID string, bh uint
 	if tssMgr.contractState == nil || tssMgr.da == nil {
 		return fail(fmt.Errorf("contract state reader unavailable"))
 	}
-	output, err := tssMgr.contractState.GetLastOutput(contractID, bh)
+	// H13 BTC-SCOPE-NT6-DEFEATED-1: the STRICT read. GetLastOutput returns
+	// (ContractOutput{}, nil) on any FindOne error, which this reader then took
+	// for "no vault registry" and fell OPEN to legacy gen-0 signing on a
+	// transient Mongo error. Only a genuinely absent output (ErrNoDocuments) is
+	// absence; any other read error fails closed (caller retries next tick).
+	output, err := tssMgr.contractState.GetLastOutputStrict(contractID, bh)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		output, err = contracts.ContractOutput{}, nil
+	}
 	if err != nil {
 		return fail(fmt.Errorf("get last output for %s@%d: %w", contractID, bh, err))
 	}

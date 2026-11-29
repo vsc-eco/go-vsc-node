@@ -36,6 +36,12 @@ func TestWitness(t *testing.T) {
 
 	assert.NoError(t, witness.SetWitnessUpdate(info))
 
+	// WITNESS-UPSERT-ERR-1 (row 68): an announcement without a consensus key is
+	// the named, deterministic ErrNoConsensusKey (callers must not retry it).
+	noKey := info
+	noKey.Metadata.DidKeys = nil
+	assert.ErrorIs(t, witness.SetWitnessUpdate(noKey), witnesses.ErrNoConsensusKey)
+
 	testData := map[string]interface{}{
 		"Hello": []byte("hello world"),
 	}

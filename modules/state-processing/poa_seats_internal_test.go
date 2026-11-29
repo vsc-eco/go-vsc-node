@@ -45,6 +45,11 @@ type fakeSeats struct {
 	// getSeatErr, when set, is returned by every GetSeat.
 	getSeatErr error
 	readAttempts   int
+	// failAtHeightFor fails the next N GetSeatsAtHeight reads AT that height,
+	// then recovers (one node's transient error on one specific read).
+	failAtHeightFor map[uint64]int
+	// seatsAtHeightErr, when set, is returned by every GetSeatsAtHeight.
+	seatsAtHeightErr error
 }
 
 func newFakeSeats() *fakeSeats { return &fakeSeats{seats: map[string]poaseats.Seat{}} }
@@ -57,6 +62,13 @@ func (f *fakeSeats) GetSeatsAtHeight(height uint64) ([]poaseats.Seat, error) {
 	if f.failReadsFor > 0 {
 		f.failReadsFor--
 		return nil, errors.New("transient read failure")
+	}
+	if f.seatsAtHeightErr != nil {
+		return nil, f.seatsAtHeightErr
+	}
+	if f.failAtHeightFor[height] > 0 {
+		f.failAtHeightFor[height]--
+		return nil, errors.New("transient read failure at this height")
 	}
 	out := make([]poaseats.Seat, 0, len(f.seats))
 	for _, s := range f.seats {

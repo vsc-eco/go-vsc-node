@@ -30,6 +30,12 @@ func (f *fixedOutputState) GetLastOutput(string, uint64) (contracts.ContractOutp
 	return contracts.ContractOutput{StateMerkle: f.stateMerkle}, nil
 }
 
+// GetLastOutputStrict: the reader uses the strict read since H13 (fail-closed
+// on a transient output read error).
+func (f *fixedOutputState) GetLastOutputStrict(string, uint64) (contracts.ContractOutput, error) {
+	return contracts.ContractOutput{StateMerkle: f.stateMerkle}, nil
+}
+
 // failingDagServ fails every read of one CID, the way a corrupt or unreadable
 // block does on the full data layer.
 type failingDagServ struct {

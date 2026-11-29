@@ -50,7 +50,7 @@ type MockContractStateDb struct {
 	Outputs map[string]contracts.ContractOutput
 }
 
-func (m *MockContractStateDb) IngestOutput(inputArgs contracts.IngestOutputArgs) {
+func (m *MockContractStateDb) IngestOutput(inputArgs contracts.IngestOutputArgs) error {
 	// Convert IngestOutputArgs to ContractOutput
 	output := contracts.ContractOutput{
 		Id:          inputArgs.Id,
@@ -63,6 +63,7 @@ func (m *MockContractStateDb) IngestOutput(inputArgs contracts.IngestOutputArgs)
 	}
 
 	m.Outputs[output.Id] = output
+	return nil
 }
 
 func (m *MockContractStateDb) GetLastOutput(contractId string, height uint64) (contracts.ContractOutput, error) {

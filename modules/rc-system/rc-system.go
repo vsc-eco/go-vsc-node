@@ -3,6 +3,7 @@ package rc_system
 import (
 	"math"
 	"strings"
+	"vsc-node/lib/failstop"
 	"vsc-node/modules/common/consensusversion"
 	rcDb "vsc-node/modules/db/vsc/rcs"
 	ledgerSystem "vsc-node/modules/ledger-system"
@@ -82,7 +83,22 @@ func (rcs *RcSystem) ceiling(account string, blockHeight uint64) int64 {
 // account's ceiling — which is every caller that is about to subtract the
 // result from it. Below the 0.18.0 line the ceiling is ignored.
 func (rcs *RcSystem) frozenOwed(account string, blockHeight uint64, ceiling int64) int64 {
-	rcRecord, _ := rcs.RcDb.GetRecord(account, blockHeight)
+	// RC-GETRECORD-ERR-1 / RC-FROZEN-READERR-1 (row 34, devnet-proven: one
+	// read fault on one node froze its RC at 100 while peers had 600):
+	// fail-stop on a transient read; "no record" (ErrNoDocuments) is still
+	// zero frozen, as before.
+	var rcRecord rcDb.RcRecord
+	failstop.Retry("rcs.GetRecord("+account+")", func() error {
+		r, err := rcs.RcDb.GetRecord(account, blockHeight)
+		if err != nil && !failstop.IsDeterministicMiss(err) {
+			return err
+		}
+		rcRecord = r
+		if err != nil {
+			rcRecord = rcDb.RcRecord{}
+		}
+		return nil
+	})
 
 	// review2 MEDIUM #107: route through the overflow/negative/underflow-safe
 	// shared helper instead of an inline int64(diff*uint64(amount)/period).

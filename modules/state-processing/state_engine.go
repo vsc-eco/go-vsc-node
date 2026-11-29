@@ -9,11 +9,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/vsc-eco/hivego"
 	"math"
 	"os"
 	"runtime/debug"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,6 +30,7 @@ import (
 	"vsc-node/modules/common/params"
 	systemconfig "vsc-node/modules/common/system-config"
 	contract_session "vsc-node/modules/contract/session"
+	"vsc-node/modules/db"
 	"vsc-node/modules/db/vsc/consensus_state"
 	"vsc-node/modules/db/vsc/contracts"
 	"vsc-node/modules/db/vsc/elections"
@@ -75,19 +76,22 @@ type StateEngine struct {
 	da    *DataLayer.DataLayer
 
 	//db access
-	witnessDb      witnesses.Witnesses
-	electionDb     elections.Elections
-	contractDb     contracts.Contracts
-	contractState  contracts.ContractState
-	txDb           transactions.Transactions
-	hiveBlocks     hive_blocks.HiveBlocks
-	vscBlocks      vscBlocks.VscBlocks
-	claimDb        ledgerDb.InterestClaims
-	rcDb           rcDb.RcDb
-	nonceDb        nonces.Nonces
-	tssRequests    tss_db.TssRequests
-	tssKeys        tss_db.TssKeys
-	tssCommitments tss_db.TssCommitments
+	witnessDb  witnesses.Witnesses
+	electionDb elections.Elections
+	// electionStoredEpoch: epoch+1 of the last election stored (atomic, read
+	// by the p2p flood guards; see ElectionsStoredMark).
+	electionStoredEpoch atomic.Uint64
+	contractDb          contracts.Contracts
+	contractState       contracts.ContractState
+	txDb                transactions.Transactions
+	hiveBlocks          hive_blocks.HiveBlocks
+	vscBlocks           vscBlocks.VscBlocks
+	claimDb             ledgerDb.InterestClaims
+	rcDb                rcDb.RcDb
+	nonceDb             nonces.Nonces
+	tssRequests         tss_db.TssRequests
+	tssKeys             tss_db.TssKeys
+	tssCommitments      tss_db.TssCommitments
 	// heldShareCheck overrides heldShareOfFundedVault (POA-1) in tests; nil in
 	// production.
 	heldShareCheck func(account string, height uint64) (bool, error)
@@ -138,6 +142,10 @@ type StateEngine struct {
 	//Temporary output state as things are being processed.
 	TempOutputs     map[string]*contract_session.TempOutput
 	ContractResults map[string][]ContractResult
+	// contractOutputBytes is contractResultBytes summed over ContractResults
+	// per contract (slot_object_bounds.go). Kept by AppendOutput, emptied
+	// with ContractResults by Flush.
+	contractOutputBytes map[string]int
 
 	//First Tx of batch
 	firstTxHeight uint64
@@ -401,7 +409,15 @@ func (se *StateEngine) maybeMarkVaultCheckSig(keyId string, key tss_db.TssKey, m
 		return
 	}
 	if bytes.Equal(msg, m) {
-		se.tssKeys.SetSignatureVerified(keyId)
+		// TSSKEY-WRITE-1 (row 47): fail-stop. A lost BRK-2 check-sig flag made
+		// this node withhold its co-signature at activation.
+		blockingRetry("tssKeys.SetSignatureVerified("+keyId+")", func() error {
+			err := se.tssKeys.SetSignatureVerified(keyId)
+			if isDeterministicReadMiss(err) {
+				return nil
+			}
+			return err
+		})
 	}
 }
 
@@ -426,8 +442,26 @@ func (se *StateEngine) maybeMarkVaultCheckSig(keyId string, key tss_db.TssKey, m
 
 // Finalizes state into pseudo block
 
+// lastClaimOrBlock is GetLastClaim for consensus paths
+// (INTEREST-CLAIM-READERR-1, row 43): a transient read error blocks and retries
+// (it used to read as "no claim", so that node distributed interest over a
+// different window), a genuine absence is nil, an undecodable record nil as
+// before (the same on every node).
+func (se *StateEngine) lastClaimOrBlock(height uint64, what string) *ledgerDb.ClaimRecord {
+	var out *ledgerDb.ClaimRecord
+	blockingRetry(fmt.Sprintf("claimDb.GetLastClaim(%d) [%s]", height, what), func() error {
+		r, err := se.claimDb.GetLastClaimStrict(height)
+		if err != nil && !isDeterministicReadMiss(err) {
+			return err
+		}
+		out = r
+		return nil
+	})
+	return out
+}
+
 func (se *StateEngine) claimHBDInterest(blockHeight uint64, amount int64, txId string) {
-	lastClaim := se.claimDb.GetLastClaim(blockHeight - 1)
+	lastClaim := se.lastClaimOrBlock(blockHeight-1, "interest claim")
 
 	claimHeight := uint64(0)
 	if lastClaim != nil {
@@ -491,9 +525,11 @@ func (se *StateEngine) memoElectionIsCurrent() bool {
 }
 
 func (se *StateEngine) computeSchedule(slotHeight uint64) ([]WitnessSlot, elections.ElectionResult) {
-	lastElection, err := se.electionDb.GetElectionByHeight(slotHeight)
-
-	if err != nil {
+	// SCHEDULE-READERR-1 (row 41): a transient election read used to give an
+	// EMPTY schedule, and the node dropped that L2 block for good. Fail-stop;
+	// "no election yet" (deterministic) still returns no schedule.
+	lastElection, ok := se.electionByHeightOrBlock(slotHeight, "computeSchedule")
+	if !ok {
 		return nil, elections.ElectionResult{}
 	}
 
@@ -512,7 +548,30 @@ func (se *StateEngine) computeSchedule(slotHeight uint64) ([]WitnessSlot, electi
 
 	randBlock := roundInfo.StartHeight - 1
 
-	hiveBlock, err := se.hiveBlocks.GetBlock(randBlock)
+	// SCHEDULE-SEED-READERR-1 (row 27, executed: 105 of 120 slots differ): a
+	// transient read of the round-start block used to fall back to the fixed
+	// genesis seed on this node only. Fail-stop on it; a block that is not
+	// stored (ErrNoDocuments: a chain younger than one round, as the comment
+	// below says) keeps the default seed. The other source of a missing block,
+	// a provider hole, is closed in the streamer (H18 contiguity check).
+	var hiveBlock hive_blocks.HiveBlock
+	var err error
+	if roundInfo.StartHeight == 0 {
+		// The first round has no block before it: StartHeight-1 underflows to
+		// MaxUint64, which the store cannot even encode (the same error on
+		// every node, not a transient one), so it never reached the fail-stop
+		// retry before. Default seed, as before (devnet 11-28: every node
+		// halted at genesis retrying GetBlock(18446744073709551615)).
+		err = mongo.ErrNoDocuments
+	} else {
+		blockingRetry(fmt.Sprintf("hiveBlocks.GetBlock(%d) [schedule seed]", randBlock), func() error {
+			hiveBlock, err = se.hiveBlocks.GetBlock(randBlock)
+			if err != nil && !isDeterministicReadMiss(err) {
+				return err
+			}
+			return nil
+		})
+	}
 
 	hash := crypto.SHA256.New()
 	if err != nil {
@@ -581,17 +640,31 @@ func (se *StateEngine) ProcessBlock(block hive_blocks.HiveBlock) {
 	keyLifecycleActive := consensusversion.TssKeyLifecycleActive(se.ActiveConsensusVersion(block.BlockNumber))
 	if !keyLifecycleActive || !se.chainProcessingSuspended() {
 		keyLifecycleStart := time.Now()
-		if electionData, elecErr := se.electionAtHeight(block.BlockNumber); elecErr == nil {
+		// KEY-DEPRECATE-HEIGHT-DRIFT-1 (H12, row 48): every read here was
+		// raw, so a transient error skipped this block's deprecation /
+		// retirement on that node only: its key's DeprecatedHeight (and so its
+		// retirement and share deletion) drifted from its peers'. Fail-stop
+		// reads; a deterministic miss behaves as before.
+		if electionData, elecErr := se.electionAtHeightOrBlock(block.BlockNumber, "key lifecycle"); elecErr == nil {
 			currentEpoch := electionData.Epoch
 
 			// Phase 1: deprecate active keys that have reached their expiry epoch.
-			if deprecating, err := se.tssKeys.FindDeprecatingKeys(currentEpoch); err == nil {
+			var deprecating []tss_db.TssKey
+			var err error
+			blockingRetry(fmt.Sprintf("tssKeys.FindDeprecatingKeys(%d)", currentEpoch), func() error {
+				deprecating, err = se.tssKeys.FindDeprecatingKeys(currentEpoch)
+				if err != nil && !isDeterministicReadMiss(err) {
+					return err
+				}
+				return nil
+			})
+			if err == nil {
 				for _, k := range deprecating {
 					k.Status = tss_db.TssKeyDeprecated
 					if tss_db.KeyRetirementEnabled {
 						k.DeprecatedHeight = int64(block.BlockNumber)
 					}
-					se.tssKeys.SetKey(k)
+					se.setKeyOrBlock(k, "deprecate/retire")
 					tssLog.Info(
 						"key deprecated",
 						"keyId",
@@ -607,10 +680,19 @@ func (se *StateEngine) ProcessBlock(block hive_blocks.HiveBlock) {
 
 		// Phase 2: retire deprecated keys whose grace period has elapsed (block-height based).
 		if tss_db.KeyRetirementEnabled {
-			if retiring, err := se.tssKeys.FindNewlyRetired(block.BlockNumber); err == nil {
+			var retiring []tss_db.TssKey
+			var err error
+			blockingRetry(fmt.Sprintf("tssKeys.FindNewlyRetired(%d)", block.BlockNumber), func() error {
+				retiring, err = se.tssKeys.FindNewlyRetired(block.BlockNumber)
+				if err != nil && !isDeterministicReadMiss(err) {
+					return err
+				}
+				return nil
+			})
+			if err == nil {
 				for _, k := range retiring {
 					k.Status = tss_db.TssKeyRetired
-					se.tssKeys.SetKey(k)
+					se.setKeyOrBlock(k, "deprecate/retire")
 					tssLog.Info(
 						"key retired",
 						"keyId",
@@ -763,29 +845,72 @@ func (se *StateEngine) ProcessBlock(block hive_blocks.HiveBlock) {
 							"unstake_amt",
 							frSync.UnstakedAmount,
 						)
-					} else if err := se.LedgerState.LedgerDb.StoreLedger(ledgerDb.LedgerRecord{
-						Id:          MakeTxId(tx.TransactionID, 0),
-						Amount:      amt,
-						BlockHeight: blockInfo.BlockHeight + 1,
-						Owner:       params.FR_VIRTUAL_ACCOUNT,
-						//Fractional reserve update
-						Asset: "hbd_savings",
-						Type:  "fr_sync",
-					}); err != nil {
-						log.Error("fr_sync: ledger write failed", "txId", tx.TransactionID, "amount", amt, "err", err)
+					} else {
+						// H12 family: fail-stop (upsert by id). A lost write left
+						// this node's fractional-reserve balance off its peers'.
+						frRec := ledgerDb.LedgerRecord{
+							Id:          MakeTxId(tx.TransactionID, 0),
+							Amount:      amt,
+							BlockHeight: blockInfo.BlockHeight + 1,
+							Owner:       params.FR_VIRTUAL_ACCOUNT,
+							//Fractional reserve update
+							Asset: "hbd_savings",
+							Type:  "fr_sync",
+						}
+						blockingRetry("fr_sync.StoreLedger("+tx.TransactionID+")", func() error {
+							return se.LedgerState.LedgerDb.StoreLedger(frRec)
+						})
 					}
 				}
 
-				if Id == "vsc.actions" && RequiredAuths[0] == se.sconf.GatewayWallet() &&
-					!se.chainProcessingSuspended() {
-					var actionUpdate ledgerSystem.ActionUpdate
-					err := json.Unmarshal(cj.Json, &actionUpdate)
+				// SETTLEMENT. This is where a mined gateway payout stops being
+				// re-payable: IndexActions flips each listed action to
+				// "complete", and GetPendingActions selects purely on
+				// status == "pending". Every way of NOT reaching IndexActions
+				// here costs settlement for the WHOLE FLEET -- all nodes agree,
+				// so all nodes re-select the paid actions on the next action
+				// tick and pay them again, every ~60 s, indefinitely. Two such
+				// ways existed and are gated off below
+				// (params.GatewaySettlementParityHeight documents all three).
+				if Id == "vsc.actions" && RequiredAuths[0] == se.sconf.GatewayWallet() {
+					settlementParity := se.gatewaySettlementParity(block.BlockNumber)
 
-					if err == nil {
-						se.LedgerSystem.IndexActions(actionUpdate, ledgerSystem.ExtraInfo{
-							BlockHeight: block.BlockNumber,
-							ActionId:    tx.TransactionID,
-						})
+					// B: a processing suspension must stop new user intent, not
+					// the bookkeeping that records payouts the gateway is still
+					// making -- and it IS still making them, nothing in
+					// modules/gateway checks suspension. vsc.fr_sync directly
+					// above has no such gate either. Pre-parity behaviour is
+					// preserved exactly.
+					if !settlementParity && se.chainProcessingSuspended() {
+						log.Error("vsc.actions: settlement SKIPPED because chain processing is suspended; these payouts stay pending and the gateway will re-pay them",
+							"txId", tx.TransactionID, "bh", block.BlockNumber)
+					} else {
+						actionUpdate, settle, err := SettleActionHeader(cj.Json, settlementParity)
+						if err != nil {
+							if settle {
+								log.Error("vsc.actions: header decode failed but the ops list survived; settling from it (parity)",
+									"txId", tx.TransactionID, "bh", block.BlockNumber,
+									"ops", len(actionUpdate.Ops), "err", err)
+							} else {
+								// Not recoverable here. Logged loudly because
+								// the consequence is a repeated payout, and
+								// reconcilePendingActions will report every
+								// action this stranded in "pending".
+								log.Error("vsc.actions: UNDECODABLE header -- settlement LOST for every action in it; the gateway will re-pay them each tick",
+									"txId", tx.TransactionID, "bh", block.BlockNumber,
+									"parity", settlementParity, "err", err)
+							}
+						}
+
+						if settle {
+							se.LedgerSystem.IndexActions(actionUpdate, ledgerSystem.ExtraInfo{
+								BlockHeight: block.BlockNumber,
+								ActionId:    tx.TransactionID,
+								ReplayGuard: consensusversion.ActionReportReplayGuardActive(se.ActiveConsensusVersion(block.BlockNumber)),
+								// row 11 / #329 C (0.17.0): refunded_ops are credited back.
+								WithdrawRefund: consensusversion.WithdrawRefundActive(se.ActiveConsensusVersion(block.BlockNumber)),
+							})
+						}
 					}
 				}
 
@@ -838,50 +963,66 @@ func (se *StateEngine) ProcessBlock(block hive_blocks.HiveBlock) {
 				if Id == "vsc.tss_halt" && RequiredAuths[0] == se.sconf.GatewayWallet() &&
 					se.btcKeysignHaltActive(blockInfo.BlockHeight) {
 					var h struct {
-						Active bool   `json:"active"`
+						Active *bool  `json:"active"`
 						KeyId  string `json:"keyId"` // "evm" from 0.13.0 (N2); otherwise BTC-global
 					}
-					if err := json.Unmarshal(cj.Json, &h); err != nil {
-						log.Warn("vsc.tss_halt: malformed payload; ignoring", "tx", tx.TransactionID, "err", err)
+					strictHalt := consensusversion.TssHaltStrictActive(se.ActiveConsensusVersion(blockInfo.BlockHeight))
+					decodeErr := json.Unmarshal(cj.Json, &h)
+					haltOn := h.Active != nil && *h.Active // below 0.17.0 a missing field reads as false, as before
+					if decodeErr == nil && strictHalt {
+						// C-13 (0.17.0): refuse an op that does not say what it does.
+						k := strings.ToLower(strings.TrimSpace(h.KeyId))
+						switch {
+						case h.Active == nil:
+							decodeErr = fmt.Errorf("missing \"active\" (refusing rather than reading it as an un-halt)")
+						case k != "" && k != "btc" && k != "evm" && k != "btc_solvency":
+							decodeErr = fmt.Errorf("unknown keyId %q", h.KeyId)
+						default:
+							if k == "btc" {
+								k = ""
+							}
+							h.KeyId = k
+						}
+					}
+					if decodeErr != nil {
+						log.Warn("vsc.tss_halt: malformed payload; ignoring", "tx", tx.TransactionID, "err", decodeErr)
 					} else if se.consensusState == nil {
 						log.Warn("vsc.tss_halt: no consensus state; ignoring", "tx", tx.TransactionID)
 					} else if h.KeyId == "btc_solvency" && se.btcSolvencyWatchActive(blockInfo.BlockHeight) {
 						// N4 escape hatch (THORChain StopSolvencyCheck): active:false turns
 						// the BTC solvency watch off and lifts its halt; active:true turns it
 						// back on. Before 0.13.0 the op is the BTC halt below, as on 0.12.
-						se.setBtcSolvencyWatch(h.Active, tx.TransactionID)
+						se.setBtcSolvencyWatch(haltOn, tx.TransactionID)
 					} else if h.KeyId == "evm" && consensusversion.EvmVaultRotationActive(se.ActiveConsensusVersion(blockInfo.BlockHeight)) {
 						// N2: the EVM bridges' vault keysign halt (modules/tss/evm_halt.go).
 						// Only from 0.13.0, the line whose sign gate reads it; before it
 						// the op keeps its old meaning (the BTC halt below), exactly as
 						// the 0.12 build applies it, so every node agrees on both flags.
 						height := uint64(0)
-						if h.Active {
+						if haltOn {
 							height = blockInfo.BlockHeight
 						}
-						if err := se.consensusState.SetEvmKeysignHalt(context.Background(), h.Active, height); err != nil {
-							log.Error("vsc.tss_halt: SetEvmKeysignHalt FAILED — EVM halt NOT applied on this node; re-broadcast the op", "active", h.Active, "err", err)
-						} else {
-							se.refreshChainConsensusCache()
-							log.Info("vsc.tss_halt applied to the EVM bridges", "active", h.Active,
-								"height", blockInfo.BlockHeight, "tx", tx.TransactionID)
-						}
+						// HALT-FLAG-WRITE-1 (row 46): fail-stop instead of "re-broadcast
+						// the op" (the failed node kept the OLD flag until someone did).
+						// A whole-value set, safe to repeat.
+						blockingRetry("consensusState.SetEvmKeysignHalt", func() error {
+							return se.consensusState.SetEvmKeysignHalt(context.Background(), haltOn, height)
+						})
+						se.refreshChainConsensusCache()
+						log.Info("vsc.tss_halt applied to the EVM bridges", "active", haltOn,
+							"height", blockInfo.BlockHeight, "tx", tx.TransactionID)
 					} else {
 						height := uint64(0)
-						if h.Active {
+						if haltOn {
 							height = blockInfo.BlockHeight
 						}
-						if err := se.consensusState.SetBtcKeysignHalt(context.Background(), h.Active, height); err != nil {
-							// ERROR, not Warn: this node did NOT apply the emergency BTC
-							// keysign halt (write failed) and will keep signing until a
-							// later op succeeds — operators must alert + re-broadcast the
-							// idempotent vsc.tss_halt op (pruned-methodology F1 write-path).
-							log.Error("vsc.tss_halt: SetBtcKeysignHalt FAILED — halt NOT applied on this node; re-broadcast the op", "active", h.Active, "err", err)
-						} else {
-							se.refreshChainConsensusCache()
-							log.Info("vsc.tss_halt applied", "active", h.Active, "keyId", h.KeyId,
-								"height", blockInfo.BlockHeight, "tx", tx.TransactionID)
-						}
+						// HALT-FLAG-WRITE-1: fail-stop (see above).
+						blockingRetry("consensusState.SetBtcKeysignHalt", func() error {
+							return se.consensusState.SetBtcKeysignHalt(context.Background(), haltOn, height)
+						})
+						se.refreshChainConsensusCache()
+						log.Info("vsc.tss_halt applied", "active", haltOn, "keyId", h.KeyId,
+							"height", blockInfo.BlockHeight, "tx", tx.TransactionID)
 					}
 				}
 
@@ -1030,10 +1171,26 @@ func (se *StateEngine) ProcessBlock(block hive_blocks.HiveBlock) {
 					// zero-values below 0.5.0, keeping historical rows byte-identical.
 					inputData.DelegationModeEffective, inputData.DelegationModeMaturityEpoch =
 						se.computeDelegationTimelock(acct, blockInfo.BlockHeight, rawJson.VscNode.DelegationMode)
-					se.witnessDb.SetWitnessUpdate(inputData)
+					// WITNESS-UPSERT-ERR-1 (H40, row 68): the error was
+					// swallowed, so a failed write left this node's witness
+					// table (peer ids, gateway keys, delegation mode, the
+					// inputs of schedules / elections / TSS readiness) behind
+					// its peers'. Fail-stop it like every consensus write.
+					blockingRetry("witnessDb.SetWitnessUpdate("+inputData.Account+")", func() error {
+						err := se.witnessDb.SetWitnessUpdate(inputData)
+						if errors.Is(err, witnesses.ErrNoConsensusKey) || isDeterministicReadMiss(err) {
+							// Same on every node for the same op: not stored
+							// anywhere, as before. Never retried (a retry on a
+							// user's malformed announcement would halt the chain).
+							log.Warn("witness announcement not stored", "account", inputData.Account, "err", err)
+							return nil
+						}
+						return err
+					})
 				}
 			}
 			se.profiler.Record(PhaseTxParseAccountUpdate, time.Since(accountUpdateStart))
+			se.depositTransfersBehindOp0(tx, block, blockInfo, false)
 			se.profiler.Record(PhaseTxParse, time.Since(parseStart))
 			continue
 		}
@@ -1229,6 +1386,7 @@ func (se *StateEngine) ProcessBlock(block hive_blocks.HiveBlock) {
 							"hbd",
 						)
 						if !hasFee {
+							se.depositTransfersBehindOp0(tx, block, blockInfo, false)
 							se.profiler.Record(PhaseTxParseCreateContract, time.Since(createContractStart))
 							se.profiler.Record(PhaseTxParse, time.Since(parseStart))
 							continue
@@ -1264,11 +1422,15 @@ func (se *StateEngine) ProcessBlock(block hive_blocks.HiveBlock) {
 								OpIdx:       int64(1),
 							})
 						}
+						// H17: the fee op (op 1) is booked above; any other
+						// gateway transfer of this tx is an ordinary deposit.
+						se.depositTransfersBehindOp0(tx, block, blockInfo, true)
 
 					} else {
 						runSystemOpSafely(cj.Id, txSelf, func() {
 							parsedTx.ExecuteTx(se)
 						})
+						se.depositTransfersBehindOp0(tx, block, blockInfo, false)
 					}
 					se.profiler.Record(PhaseTxParseCreateContract, time.Since(createContractStart))
 					se.profiler.Record(PhaseTxParse, time.Since(parseStart))
@@ -1339,6 +1501,10 @@ func (se *StateEngine) ProcessBlock(block hive_blocks.HiveBlock) {
 								})
 							}
 						}
+						// H17: an accepted fee (op 1) is booked above; an
+						// underpaid / HIVE fee and any other gateway transfer
+						// of this tx are ordinary deposits.
+						se.depositTransfersBehindOp0(tx, block, blockInfo, hasFee)
 					}
 					se.profiler.Record(PhaseTxParseUpdateContract, time.Since(updateContractStart))
 					se.profiler.Record(PhaseTxParse, time.Since(parseStart))
@@ -1452,144 +1618,8 @@ func (se *StateEngine) ProcessBlock(block hive_blocks.HiveBlock) {
 			}
 
 			//# Start parsing gateway transfer operations
-			if op.Type == "transfer" {
-
-				if op.Value["from"] == se.sconf.GatewayWallet() {
-					continue
-				}
-
-				//TODO: Finish up support for directly handling staked transfers
-
-				// review2 MEDIUM #86: these came from untrusted L1 op
-				// payloads via bare type assertions; a malformed transfer
-				// (amount not an object, missing fields) panicked and
-				// crashed block processing. Comma-ok and skip the op.
-				amountMap, ok := op.Value["amount"].(map[string]interface{})
-				if !ok {
-					continue
-				}
-
-				var token string
-				if amountMap["nai"] == "@@000000021" {
-					token = "hive"
-
-				} else if amountMap["nai"] == "@@000000013" {
-					token = "hbd"
-				}
-
-				// review2 LOW #104: an unrecognised NAI left token == "",
-				// and the op was still credited as an empty-asset deposit.
-				// Skip transfers whose asset we don't track.
-				//
-				// Defense-in-depth (milo review follow-up): Hive L1
-				// transfers today only carry HIVE/HBD, so token == ""
-				// should be unreachable for a real op — but if the L1
-				// ever diverges, a transfer of an untracked asset TO the
-				// gateway would be silently dropped, leaving funds in the
-				// multisig with no L2 credit and no refund trail. Do not
-				// credit it (no empty-asset record), but make it loud and
-				// auditable so operators can refund manually. State
-				// transition is unchanged (still skipped) — log only, so
-				// this stays deterministic.
-				if token == "" {
-					if toStr, _ := op.Value["to"].(string); toStr == "vsc.gateway" {
-						fromStr, _ := op.Value["from"].(string)
-						log.Warn(
-							"review2 #104: untracked-asset transfer to gateway stranded — NOT credited, manual refund required",
-							"tx",
-							tx.TransactionID,
-							"op",
-							opIndex,
-							"from",
-							fromStr,
-							"nai",
-							amountMap["nai"],
-							"amount",
-							amountMap["amount"],
-							"blockHeight",
-							blockInfo.BlockHeight,
-						)
-					}
-					continue
-				}
-
-				// review7 C7-a: removed a dead transfer_to_savings branch here —
-				// it was nested inside `op.Type == "transfer"`, so the inner
-				// `op.Type == "transfer_to_savings"` check was always false. The
-				// transfer_to_savings case is now handled at the top of the op
-				// loop (isUnsupportedGatewaySavingsDeposit), not silently here.
-				amtStr, ok := amountMap["amount"].(string)
-				if !ok {
-					continue // review2 #86
-				}
-				amt, err := strconv.ParseInt(amtStr, 10, 64)
-				if err != nil {
-					log.Warn(
-						"skipping transfer with unparseable amount",
-						"tx",
-						tx.TransactionID,
-						"op",
-						opIndex,
-						"amount",
-						amtStr,
-						"err",
-						err,
-					)
-					continue
-				}
-
-				if op.Value["to"] == "vsc.gateway" {
-					fromStr, ok := op.Value["from"].(string)
-					if !ok {
-						continue // review2 #86
-					}
-					// memo is optional on L1; default to "" rather than panic.
-					depositMemo, _ := op.Value["memo"].(string)
-					depositedFrom := "hive:" + fromStr
-					leDeposit := ledgerSystem.Deposit{
-						Id:     MakeTxId(tx.TransactionID, opIndex),
-						Asset:  token,
-						Amount: amt,
-						From:   depositedFrom,
-						Memo:   depositMemo,
-
-						BlockHeight: blockInfo.BlockHeight,
-
-						HivePrefixRecipientFix: consensusversion.HivePrefixRecipientActive(se.ActiveConsensusVersion(blockInfo.BlockHeight)),
-
-						BIdx:  int64(tx.Index),
-						OpIdx: int64(opIndex),
-					}
-					depositedTo := se.LedgerSystem.Deposit(leDeposit)
-
-					// create deposit payload for indexing
-					depositPayload := make(map[string]interface{})
-					depositPayload["from"] = depositedFrom
-					depositPayload["to"] = depositedTo
-					depositPayload["amount"] = amt
-					depositPayload["asset"] = token
-					depositPayload["memo"] = depositMemo
-					depositPayload["type"] = "deposit"
-
-					txSelf := TxSelf{
-						TxId:                 tx.TransactionID,
-						BlockHeight:          blockInfo.BlockHeight,
-						BlockId:              blockInfo.BlockId,
-						Timestamp:            blockInfo.Timestamp,
-						Index:                tx.Index,
-						OpIndex:              opIndex,
-						RequiredAuths:        []string{},
-						RequiredPostingAuths: []string{},
-					}
-					opList = append(opList, TxDeposit{
-						Self:   txSelf,
-						From:   depositedFrom,
-						To:     depositedTo,
-						Amount: amt,
-						Asset:  token,
-						Memo:   depositMemo,
-					})
-				}
+			if dep, ok := se.parseGatewayDeposit(tx, opIndex, op, blockInfo); ok {
+				opList = append(opList, dep)
 			}
 			//# End parsing gateway transfer operations
 
@@ -2014,7 +2044,7 @@ func (se *StateEngine) ProcessBlock(block hive_blocks.HiveBlock) {
 									keyInfo.ExpiryEpoch = commitment.Epoch + keyInfo.Epochs
 								}
 								se.tssLogSync(block.BlockNumber, "key activated", "keyId", keyInfo.Id, "epoch", keyInfo.Epoch, "expiryEpoch", keyInfo.ExpiryEpoch, "blockHeight", block.BlockNumber, "pubKey", keyInfo.PublicKey)
-								se.tssKeys.SetKey(keyInfo)
+								se.setKeyOrBlock(keyInfo, "commitment")
 								// BRK-2 (check-SIGNATURE-before-activate, deploy
 								// precondition g): the instant a v2 BTC-vault key becomes
 								// node-active, enqueue its canonical check-signature so the
@@ -2066,7 +2096,7 @@ func (se *StateEngine) ProcessBlock(block hive_blocks.HiveBlock) {
 									keyInfo.ExpiryEpoch = commitment.Epoch + keyInfo.Epochs
 								}
 								se.tssLogSync(block.BlockNumber, "key epoch updated", "keyId", keyInfo.Id, "epoch", keyInfo.Epoch, "expiryEpoch", keyInfo.ExpiryEpoch)
-								se.tssKeys.SetKey(keyInfo)
+								se.setKeyOrBlock(keyInfo, "commitment")
 							}
 						}
 					}
@@ -2086,55 +2116,7 @@ func (se *StateEngine) ProcessBlock(block hive_blocks.HiveBlock) {
 		}
 
 		//Do not push empty tx packets
-		if len(opList) > 0 {
-			se.TxBatch = append(se.TxBatch, TxPacket{
-				TxId: tx.TransactionID,
-				Ops:  opList,
-			})
-
-			self := opList[0].TxSelf()
-
-			opDataList := make([]transactions.TransactionOperation, 0)
-			opTypesSet := make(map[string]bool)
-			for _, vscTx := range opList {
-				txData := vscTx.ToData()
-
-				opDataList = append(opDataList, transactions.TransactionOperation{
-					RequiredAuths: vscTx.TxSelf().RequiredAuths,
-					Type:          vscTx.Type(),
-					Idx:           int64(vscTx.TxSelf().OpIndex),
-					Data:          txData,
-				})
-				opTypesSet[vscTx.Type()] = true
-			}
-
-			opTypes := make([]string, 0)
-
-			for k := range opTypesSet {
-				opTypes = append(opTypes, k)
-			}
-
-			var defaultStatus string
-			if slices.Contains(opTypes, "deposit") && len(opTypes) == 1 {
-				defaultStatus = "CONFIRMED"
-			} else {
-				defaultStatus = "INCLUDED"
-			}
-
-			blkIdx := int64(self.Index)
-			se.txDb.Ingest(transactions.IngestTransactionUpdate{
-				Id:                   self.TxId,
-				RequiredAuths:        self.RequiredAuths,
-				RequiredPostingAuths: self.RequiredPostingAuths,
-				Status:               defaultStatus,
-				Type:                 "hive",
-				OpTypes:              opTypes,
-				Ops:                  opDataList,
-				AnchoredBlock:        &block.BlockID,
-				AnchoredHeight:       &block.BlockNumber,
-				AnchoredIndex:        &blkIdx,
-			})
-		}
+		se.queueTxPacket(tx, opList, block)
 		se.profiler.Record(PhaseTxParse, time.Since(parseStart))
 	}
 
@@ -2168,6 +2150,7 @@ func (se *StateEngine) ProcessBlock(block hive_blocks.HiveBlock) {
 		if se.IsLiveSynced(int(block.BlockNumber)) {
 			se.scanNegativeBalances(se.slotStatus.SlotHeight)
 			se.reconcileCompletedActions(se.slotStatus.SlotHeight)
+			se.reconcilePendingActions(se.slotStatus.SlotHeight)
 		}
 
 		se.RcMap = make(map[string]int64)
@@ -2479,13 +2462,13 @@ func (se *StateEngine) buildTickInputs(tickHeight uint64) rewards.TickInputs {
 	if se == nil || se.electionDb == nil || tickHeight == 0 {
 		return rewards.TickInputs{}
 	}
-	election, err := se.electionDb.GetElectionByHeight(tickHeight)
-	if err != nil {
-		// Transient electionDb error: skip scoring this tick. The signer
-		// path will retry on the next settlement attempt; logged for
-		// operator visibility into per-node DB outages.
-		log.Warn("pendulum reductions: election lookup failed; tick skipped",
-			"tick_height", tickHeight, "err", err)
+	// TICK-EVIDENCE-SKIP-1 (row 40): fail-stop on a transient read. A skipped
+	// tick gave this node different reductions from its peers, so its
+	// re-derivation of the settlement mismatched, the settlement was refused
+	// and the election deferred (the H9 wedge). Absent / undecodable records
+	// are deterministic (identical on every node) and keep today's result.
+	election, ok := se.electionByHeightOrBlock(tickHeight, "buildTickInputs")
+	if !ok {
 		return rewards.TickInputs{}
 	}
 	if len(election.Members) == 0 {
@@ -2524,7 +2507,12 @@ func (se *StateEngine) buildTickInputs(tickHeight uint64) rewards.TickInputs {
 			closedOnly := consensusversion.SettlementClosedSlotsActive(se.ActiveConsensusVersion(tickHeight))
 			firstSlot, lastSlot := tickSlotRange(fromBlock, tickHeight, slotLen, closedOnly)
 			if lastSlot >= firstSlot {
-				blocks, err := se.vscBlocks.GetBlocksInSlotRange(firstSlot, lastSlot)
+				var blocks []vscBlocks.VscHeaderRecord
+				var err error
+				blockingRetry(fmt.Sprintf("vsc_blocks.GetBlocksInSlotRange(%d..%d)", firstSlot, lastSlot), func() error {
+					blocks, err = se.vscBlocks.GetBlocksInSlotRange(firstSlot, lastSlot)
+					return err
+				})
 				if err != nil {
 					log.Warn(
 						"pendulum reductions: vsc_blocks slot-range lookup failed; block production/attestation skipped this tick",
@@ -2597,15 +2585,20 @@ func (se *StateEngine) buildTickInputs(tickHeight uint64) rewards.TickInputs {
 		if keygenScoringEnabled {
 			commitTypes = append(commitTypes, "keygen")
 		}
-		commits, err := se.tssCommitments.FindCommitments(
-			nil,
-			commitTypes,
-			nil,
-			&from,
-			&to,
-			0,
-			0,
-		)
+		var commits []tss_db.TssCommitment
+		var err error
+		blockingRetry(fmt.Sprintf("tss_commitments.FindCommitments(%d..%d)", from, to), func() error {
+			commits, err = se.tssCommitments.FindCommitments(
+				nil,
+				commitTypes,
+				nil,
+				&from,
+				&to,
+				0,
+				0,
+			)
+			return err
+		})
 		if err != nil {
 			log.Warn("pendulum reductions: tss_commitments lookup failed; TSS reductions skipped this tick",
 				"tick_height", tickHeight, "from_block", from, "to_block", to, "err", err)
@@ -2665,7 +2658,16 @@ func (se *StateEngine) committeeAccountsForEpoch(epoch uint64) []string {
 	if se == nil || se.electionDb == nil {
 		return nil
 	}
-	res := se.electionDb.GetElection(epoch)
+	var res *elections.ElectionResult
+	blockingRetry(fmt.Sprintf("elections.GetElectionStrict(%d)", epoch), func() error {
+		r, err := se.electionDb.GetElectionStrict(epoch)
+		if isDeterministicReadMiss(err) {
+			res = nil
+			return nil
+		}
+		res = r
+		return err
+	})
 	if res == nil || len(res.Members) == 0 {
 		return nil
 	}
@@ -2680,8 +2682,8 @@ func (se *StateEngine) committeeAccountsAtHeight(height uint64) []string {
 	if se == nil || se.electionDb == nil {
 		return nil
 	}
-	res, err := se.electionDb.GetElectionByHeight(height)
-	if err != nil || len(res.Members) == 0 {
+	res, ok := se.electionByHeightOrBlock(height, "committeeAccountsAtHeight")
+	if !ok || len(res.Members) == 0 {
 		return nil
 	}
 	out := make([]string, 0, len(res.Members))
@@ -2739,6 +2741,18 @@ func (se *StateEngine) ExecuteBatch() {
 
 	ledgerSession := ledgerSystem.NewSession(se.LedgerState)
 
+	// The chain-active version by the transaction's block height, read once
+	// per height in this batch (ActiveConsensusVersion reads the election).
+	versionByHeight := make(map[uint64]consensusversion.Version)
+	versionAt := func(h uint64) consensusversion.Version {
+		v, seen := versionByHeight[h]
+		if !seen {
+			v = se.ActiveConsensusVersion(h)
+			versionByHeight[h] = v
+		}
+		return v
+	}
+
 	for idx, tx := range se.TxBatch {
 		// Invalid tx (unknown op type / undecodable payload): execute NO op and
 		// mark it FAILED. This is the explicit second failure location for txs
@@ -2785,6 +2799,16 @@ func (se *StateEngine) ExecuteBatch() {
 
 		outputs := make([]ContractIdResult, 0)
 		ok := true
+		// The first call op of the transaction: the contract a size-bound
+		// failure is recorded under (slot_object_bounds.go), with the output
+		// it had before the transaction.
+		var boundCall struct {
+			set        bool
+			contractId string
+			txId       string
+			meta       contracts.ContractMetadata
+			stateCid   string
+		}
 		for idx, vscTx := range tx.Ops {
 			log.Verbose("executing tx", "bh", vscTx.TxSelf().BlockHeight)
 
@@ -2857,7 +2881,17 @@ func (se *StateEngine) ExecuteBatch() {
 				if ok {
 					contractId = contractCall.ContractId
 					if lastTmpOut, exist := se.TempOutputs[contractId]; !exist {
-						contractOutput, err := se.contractState.GetLastOutput(contractCall.ContractId, lastBlockBh)
+						// STATE-READERR-1: strict read, fail-stop on a transient error
+						// (see contract_session.go GetContractSession).
+						var contractOutput contracts.ContractOutput
+						var err error
+						blockingRetry("contractState.GetLastOutputStrict("+contractCall.ContractId+")", func() error {
+							contractOutput, err = se.contractState.GetLastOutputStrict(contractCall.ContractId, lastBlockBh)
+							if err != nil && !isDeterministicReadMiss(err) {
+								return err
+							}
+							return nil
+						})
 						if err == nil {
 							lastContractMeta = contractOutput.Metadata
 							lastStateCid = contractOutput.StateMerkle
@@ -2867,6 +2901,13 @@ func (se *StateEngine) ExecuteBatch() {
 						lastStateCid = lastTmpOut.Cid
 					}
 				}
+			}
+			if vscTx.Type() == "call" && !boundCall.set {
+				boundCall.set = true
+				boundCall.contractId = contractId
+				boundCall.txId = MakeTxId(tx.TxId, idx)
+				boundCall.meta = lastContractMeta
+				boundCall.stateCid = lastStateCid
 			}
 			execOpStart := time.Now()
 			result := executeTxSafely(vscTx, se, ledgerSession, rcSession, callSession, payer)
@@ -2905,51 +2946,9 @@ func (se *StateEngine) ExecuteBatch() {
 						},
 					}}
 					// Append previous output here if not already to make sure the error symbol and message is included in contract output
-					if _, exist := se.TempOutputs[contractId]; !exist {
-						se.TempOutputs[contractId] = &contract_session.TempOutput{
-							Metadata: lastContractMeta,
-							Cid:      lastStateCid,
-
-							Deletions: make(map[string]bool),
-							Cache:     make(map[string][]byte),
-						}
-					}
+					se.ensureTempOutput(contractId, lastContractMeta, lastStateCid)
 				} else {
-					logs := callSession.PopLogs()
-					// Sort log keys for deterministic output ordering across nodes.
-					// Cross-contract calls produce logs from multiple contracts;
-					// unsorted map iteration causes different output order → CID mismatch.
-					logIds := make([]string, 0, len(logs))
-					for id := range logs {
-						logIds = append(logIds, id)
-					}
-					sort.Strings(logIds)
-					for _, id := range logIds {
-						log := logs[id]
-						if id == contractId {
-							outputs = append(outputs, ContractIdResult{
-								ContractId: contractId,
-								Output: ContractResult{
-									TxId:    txId,
-									Ret:     result.Ret,
-									Success: result.Success,
-									Logs:    log.Logs,
-									TssOps:  log.TssOps,
-								},
-							})
-						} else {
-							outputs = append(outputs, ContractIdResult{
-								ContractId: id,
-								Output: ContractResult{
-									TxId:    txId,
-									Ret:     "",
-									Success: result.Success,
-									Logs:    log.Logs,
-									TssOps:  log.TssOps,
-								},
-							})
-						}
-					}
+					outputs = append(outputs, CallOutputs(txId, contractId, result.Ret, result.Success, callSession.PopLogs())...)
 				}
 			}
 			if !result.Success {
@@ -2962,12 +2961,43 @@ func (se *StateEngine) ExecuteBatch() {
 				break
 			}
 		}
+		bounded := false
+		if len(tx.Ops) > 0 {
+			active := versionAt(tx.Ops[0].TxSelf().BlockHeight)
+			// Consensus 0.16.0: a failed transaction publishes none of its
+			// calls' successful results. A call that ran before the operation
+			// that failed otherwise leaves its result here (only a failing call
+			// replaced the set), so a reverted transaction's output and side
+			// effects are all dropped together.
+			if !ok && consensusversion.FailedTxPublishesNoResultsActive(active) {
+				outputs = failedResultsOnly(outputs)
+			}
+			// Consensus 0.16.0: a transaction that would take a
+			// contract's output for this block, or the block's ledger record,
+			// over its bound fails like any failed call: state and ledger
+			// reverted, the RC it used still charged, the reason recorded under
+			// its first call. appendOutput keeps failed results inside the bound.
+			bounded = consensusversion.SlotObjectSizeBoundActive(active)
+			if bounded && ok {
+				if reason := se.slotObjectsOverBound(outputs, ledgerSession.PendingOpBytes()); reason != "" {
+					log.Debug("TRANSACTION REVERTING - size bound", "tx", tx.TxId, "reason", reason)
+					ok = false
+					ledgerSession.Revert()
+					outputs = outputs[:0]
+					if boundCall.set {
+						outputs = append(outputs, ContractIdResult{ContractId: boundCall.contractId, Output: outputTooLarge(boundCall.txId, reason)})
+						se.ensureTempOutput(boundCall.contractId, boundCall.meta, boundCall.stateCid)
+					}
+					se.recordTxFailure(tx.TxId, reason)
+				}
+			}
+		}
 		if !ok {
-			// DEPOSIT-REFUND-1: after the revert, so the refund is kept.
+			// DEPOSIT-REFUND-1: after every revert above (a failed op, or the 0.16.0 size bound), so the refund is kept.
 			se.refundFailedTxDeposits(ledgerSession, tx)
 		}
 		for _, out := range outputs {
-			se.AppendOutput(out.ContractId, out.Output)
+			se.appendOutput(out.ContractId, out.Output, bounded)
 		}
 		if ok && callSession != nil {
 			callSession.Commit()
@@ -3080,6 +3110,23 @@ func isGuardedAccount(account string) bool {
 	return strings.HasPrefix(account, "hive:")
 }
 
+// unstakeBondedAccount is the account whose bond a matured consensus_unstake
+// draws on, for the release-time holds below: the legacy record's "from" (the
+// signer unstaking its own bond) or, from 0.17.0 (delegatedHold), a
+// delegated-era record's "node" (the node whose bond the delegator's stake is
+// part of; delegated records carry no "from"). "" = nothing to check.
+func unstakeBondedAccount(record ledgerDb.ActionRecord, delegatedHold bool) string {
+	if from, ok := record.Params["from"].(string); ok && from != "" {
+		return from
+	}
+	if delegatedHold {
+		if node, ok := record.Params["node"].(string); ok && node != "" {
+			return node
+		}
+	}
+	return ""
+}
+
 func (se *StateEngine) UpdateBalances(startBlock, endBlock uint64) {
 	stopUpdateBalances := se.profiler.Start(PhaseUpdateBalances)
 	defer stopUpdateBalances()
@@ -3114,6 +3161,10 @@ func (se *StateEngine) UpdateBalances(startBlock, endBlock uint64) {
 
 	completeIds := make([]string, 0)
 	ledgerRecords := make([]ledgerDb.LedgerRecord, 0)
+	// SC-09 / DELEG-HOLD-1 (0.17.0): resolve the bonded account of a
+	// delegated-era record too (see unstakeBondedAccount).
+	delegatedHold := len(records) > 0 &&
+		consensusversion.DelegatedUnstakeHoldActive(se.ActiveConsensusVersion(endBlock))
 	for _, record := range records {
 		// #11 F4 (front-run hold-release): a matured consensus_unstake whose BONDED
 		// account is still a bond-locked retiring committee member is HELD — not paid
@@ -3129,8 +3180,8 @@ func (se *StateEngine) UpdateBalances(startBlock, endBlock uint64) {
 		// false → normal release). The bonded account is From (carried in Params by
 		// the unstake action); the record's To is only the payout destination. A
 		// pre-this-change record has no "from" → treated as not-locked (inert).
-		if from, ok := record.Params["from"].(string); ok && from != "" &&
-			se.IsBondLockedRetiringMember(from, endBlock) {
+		bonded := unstakeBondedAccount(record, delegatedHold)
+		if bonded != "" && se.IsBondLockedRetiringMember(bonded, endBlock) {
 			continue
 		}
 
@@ -3150,8 +3201,8 @@ func (se *StateEngine) UpdateBalances(startBlock, endBlock uint64) {
 		// consensus 0.7.0 and for accounts with no seat.
 		// POA-10: blocking reads, so a read error cannot hold the payout on one
 		// node while its peers pay it.
-		if from, ok := record.Params["from"].(string); ok && from != "" {
-			if halted, _, _ := se.PoaExitHaltOrBlock(from, endBlock); halted {
+		if bonded != "" {
+			if halted, _, _ := se.PoaExitHaltOrBlock(bonded, endBlock); halted {
 				continue
 			}
 		}
@@ -3172,12 +3223,24 @@ func (se *StateEngine) UpdateBalances(startBlock, endBlock uint64) {
 	// pass re-attempt them — record IDs are deterministic (record.Id+"#out"),
 	// so the retry is idempotent and cannot double-pay. Completing them on a
 	// failed write would strand the HIVE permanently.
-	if err := se.LedgerState.LedgerDb.StoreLedger(ledgerRecords...); err != nil {
-		log.Error("consensus_unstake: ledger write failed; leaving actions pending for retry",
-			"epoch", epoch, "count", len(ledgerRecords), "err", err)
-	} else {
-		se.LedgerState.ActionDb.ExecuteComplete(nil, completeIds...)
-	}
+	//
+	// CONSENSUS-UNSTAKE-RETRY-REDATE-1 (row 26): the write is retried HERE, at
+	// this endBlock, until it lands (fail-stop). Deferring a failed write to
+	// a later pass re-wrote the same "#out" ids with that later endBlock, so
+	// rows of a partial write that had already landed were re-dated into a
+	// later block and counted a second time by the incremental balance pass
+	// (an unbacked unstake credit). An upsert by id at the SAME height is
+	// idempotent.
+	blockingRetry(fmt.Sprintf("consensus_unstake.StoreLedger(epoch %d, %d record(s))", epoch, len(ledgerRecords)), func() error {
+		return se.LedgerState.LedgerDb.StoreLedger(ledgerRecords...)
+	})
+	// Fail-stop on the completion write for the same reason: these actions
+	// are now PAID (their consensus_unstake ledger records landed), and the
+	// status flip is the only thing that stops GetPendingActionsByEpoch
+	// re-selecting them. Losing it re-pays the bond.
+	blockingRetry(fmt.Sprintf("consensus_unstake.ExecuteComplete(epoch %d, %d action(s))", epoch, len(completeIds)), func() error {
+		return se.LedgerState.ActionDb.ExecuteComplete(nil, completeIds...)
+	})
 	// se.LedgerExecutor.Ls.LedgerDb.StoreLedger(ledgerRecords...)
 	// se.LedgerExecutor.Ls.ActionsDb.ExecuteComplete(nil, completeIds...)
 
@@ -3219,7 +3282,7 @@ func (se *StateEngine) UpdateBalances(startBlock, endBlock uint64) {
 	// The last-claim record is slot-constant (depends only on endBlock) —
 	// read it once instead of once per account (previously a full
 	// ledger_claims scan per account).
-	claimRecord := se.claimDb.GetLastClaim(endBlock)
+	claimRecord := se.lastClaimOrBlock(endBlock, "balance snapshot")
 	exists := claimRecord != nil
 	var claimRecordC ledgerDb.ClaimRecord
 	if exists {
@@ -3332,8 +3395,10 @@ func (se *StateEngine) UpdateBalances(startBlock, endBlock uint64) {
 				// claimRecord == nil with needsClaimUpdate true is ALWAYS an
 				// error condition: it requires HBD_CLAIM_HEIGHT != 0, i.e. this
 				// account has claimed before, so a record must exist.
-				// GetLastClaim returns nil on ANY Mongo failure, so this is a
-				// transient read blip, never a new claim.
+				// (Row 43: the read is now GetLastClaimStrict via
+				// lastClaimOrBlock, so a transient failure blocks instead of
+				// reaching here; nil now means no record at all, the
+				// inconsistent-state case below, never a read blip.)
 				//
 				// Carry the accrual forward; do NOT reset hbdAvg and do NOT
 				// invent a claim height.
@@ -3488,7 +3553,13 @@ func blockingRetry(what string, read func() error, stallHook ...func(time.Durati
 	delay := baseDelay
 	stall := time.Duration(0)
 	for attempt := 1; ; attempt++ {
-		if err := read(); err == nil {
+		if err := read(); err == nil || isEncodeError(err) {
+			if err != nil {
+				// Deterministic (see isEncodeError): the same on every node,
+				// so giving up keeps them identical; retrying would halt all.
+				log.Error("DB op cannot be encoded (same on every node); not retrying", "op", what, "err", err)
+				return
+			}
 			if attempt > 1 {
 				log.Error("DB read recovered; resuming slot", "op", what, "attempts", attempt)
 				if len(stallHook) > 0 && stall > 0 {
@@ -3598,7 +3669,21 @@ func (se *StateEngine) UpdateRcMap(blockHeight uint64) {
 		}
 		rcAccountStart := time.Now()
 		//Get the last rc record
-		rcRecord, _ := se.rcDb.GetRecord(k, blockHeight-1)
+		// RC-GETRECORD-ERR-1: fail-stop on a transient read (a read error
+		// used to read as "no prior record", dropping the frozen RC carried
+		// from earlier blocks from this node's checkpoint for good).
+		var rcRecord rcDb.RcRecord
+		blockingRetry("rcDb.GetRecord("+k+")", func() error {
+			r, err := se.rcDb.GetRecord(k, blockHeight-1)
+			if err != nil && !isDeterministicReadMiss(err) {
+				return err
+			}
+			rcRecord = r
+			if err != nil {
+				rcRecord = rcDb.RcRecord{}
+			}
+			return nil
+		})
 
 		// The account's ceiling: its balance (+ free amount for Hive accounts).
 		// Read before the frozen total is carried forward, because from 0.18.0
@@ -3646,16 +3731,53 @@ func (se *StateEngine) UpdateRcMap(blockHeight uint64) {
 
 // Append a contract output to the output map
 func (se *StateEngine) AppendOutput(contractId string, out ContractResult) {
+	se.appendOutput(contractId, out, false)
+}
+
+// appendOutput appends one result to its contract's output for the block.
+// With bounded (consensus 0.16.0) a failed result is kept
+// inside params.MAX_CONTRACT_OUTPUT_BYTES (boundFailedResult); one that no
+// longer fits at all is not added: the transaction's failure stays in the
+// block's ledger record and the node's transaction index. A successful result
+// was checked before its state was committed (slotObjectsOverBound).
+func (se *StateEngine) appendOutput(contractId string, out ContractResult, bounded bool) {
+	if se.contractOutputBytes == nil {
+		se.contractOutputBytes = make(map[string]int)
+	}
+	if bounded && !out.Success {
+		var fits bool
+		out, fits = boundFailedResult(out, se.contractOutputBytes[contractId])
+		if !fits {
+			return
+		}
+	}
 	if se.ContractResults[contractId] == nil {
 		se.ContractResults[contractId] = make([]ContractResult, 0)
 	}
 	se.ContractResults[contractId] = append(se.ContractResults[contractId], out)
+	se.contractOutputBytes[contractId] += contractResultBytes(out)
+}
+
+// ensureTempOutput gives contractId a temporary output when it has none in
+// this block yet, at the metadata and state it had before the transaction,
+// so MakeOutputs records a failed call's result for a contract whose state
+// did not change.
+func (se *StateEngine) ensureTempOutput(contractId string, meta contracts.ContractMetadata, stateCid string) {
+	if _, exist := se.TempOutputs[contractId]; !exist {
+		se.TempOutputs[contractId] = &contract_session.TempOutput{
+			Metadata:  meta,
+			Cid:       stateCid,
+			Deletions: make(map[string]bool),
+			Cache:     make(map[string][]byte),
+		}
+	}
 }
 
 func (se *StateEngine) Flush() {
 	stopFlush := se.profiler.Start(PhaseFlush)
 	defer stopFlush()
 	se.ContractResults = make(map[string][]ContractResult)
+	se.contractOutputBytes = make(map[string]int)
 	se.TempOutputs = make(map[string]*contract_session.TempOutput)
 	se.TxOutput = make(map[string]TxOutput)
 	se.TxOutIds = make([]string, 0)
@@ -3787,6 +3909,9 @@ func (se *StateEngine) LastProcessedHeight() uint64 {
 	}
 	return se.lastProcessedHeight.Load()
 }
+
+// SetLastProcessedHeightForTest sets the processed height (tests only).
+func (se *StateEngine) SetLastProcessedHeightForTest(h uint64) { se.lastProcessedHeight.Store(h) }
 
 // WaitForProcessedHeight blocks until LastProcessedHeight >= height, the
 // context is canceled, or the deadline elapses. Polls every 25ms; the
@@ -4469,4 +4594,326 @@ func (se *StateEngine) evmVaultGenOfKey(keyId string, bh uint64) (uint32, bool) 
 		}
 	}
 	return 0, false
+}
+
+// isDeterministicReadMiss reports a read result that is the same on every
+// node with the same chain state: the record is absent, or it is there but
+// does not decode. Anything else (timeouts, connection loss, server errors)
+// is a local fault that must be retried, never read as "absent".
+func isDeterministicReadMiss(err error) bool {
+	return errors.Is(err, mongo.ErrNoDocuments) || errors.Is(err, db.ErrDecode) || isEncodeError(err)
+}
+
+// isEncodeError: the driver could not ENCODE the query or document
+// (mongo.MarshalError, e.g. a height of MaxUint64 "overflows int64"). It is
+// produced client-side from the value alone, so every node gets the same error
+// for the same input, and retrying can never succeed: a fail-stop retry on it
+// would halt the whole chain (devnet 11-28: every node at genesis retried
+// GetBlock(18446744073709551615) forever). It is treated as the deterministic
+// outcome it is, which is what the code did before fail-stop.
+func isEncodeError(err error) bool {
+	var me mongo.MarshalError
+	return err != nil && errors.As(err, &me)
+}
+
+// electionByHeightOrBlock is GetElectionByHeight for consensus paths: it
+// fail-stops on a transient read error (blockingRetry) and reports ok=false
+// only for a deterministic miss (no election yet below that height, or an
+// undecodable record).
+func (se *StateEngine) electionByHeightOrBlock(height uint64, what string) (elections.ElectionResult, bool) {
+	var res elections.ElectionResult
+	ok := true
+	blockingRetry(fmt.Sprintf("elections.GetElectionByHeight(%d) [%s]", height, what), func() error {
+		r, err := se.electionDb.GetElectionByHeight(height)
+		if err == nil {
+			res, ok = r, true
+			return nil
+		}
+		if isDeterministicReadMiss(err) {
+			ok = false
+			return nil
+		}
+		return err
+	})
+	return res, ok
+}
+
+// electionOrBlock is GetElection for consensus paths: fail-stop on a
+// transient read, nil only for a deterministic miss.
+func (se *StateEngine) electionOrBlock(epoch uint64, what string) *elections.ElectionResult {
+	var res *elections.ElectionResult
+	blockingRetry(fmt.Sprintf("elections.GetElectionStrict(%d) [%s]", epoch, what), func() error {
+		r, err := se.electionDb.GetElectionStrict(epoch)
+		if err == nil {
+			res = r
+			return nil
+		}
+		if isDeterministicReadMiss(err) {
+			res = nil
+			return nil
+		}
+		return err
+	})
+	return res
+}
+
+// setKeyOrBlock writes a TSS key row on a consensus path, fail-stop
+// (TSSKEY-WRITE-1, row 47): a dropped activation or epoch update left this
+// node with a key state its peers do not have (not active -> it does not sign
+// or reshare for it). SetKey is a $set by id, safe to repeat; a key that is
+// not there at all is a deterministic miss and is not retried.
+func (se *StateEngine) setKeyOrBlock(k tss_db.TssKey, what string) {
+	blockingRetry("tssKeys.SetKey("+k.Id+") ["+what+"]", func() error {
+		err := se.tssKeys.SetKey(k)
+		if isDeterministicReadMiss(err) {
+			return nil
+		}
+		return err
+	})
+}
+
+// parseGatewayDeposit is the general op loop's handling of a Hive transfer at
+// opIndex: a transfer TO the gateway is credited (LedgerSystem.Deposit, memo
+// honoured) and returned as the TxDeposit the transaction packet carries; any
+// other op returns false. Extracted unchanged (H17, row 107) so the transfers
+// behind an op-0 account_update / contract create or update use exactly the
+// same path.
+func (se *StateEngine) parseGatewayDeposit(tx hive_blocks.Tx, opIndex int, op hivego.Operation, blockInfo struct {
+	BlockHeight uint64
+	BlockId     string
+	Timestamp   string
+}) (TxDeposit, bool) {
+	if op.Type == "transfer" {
+
+		if op.Value["from"] == se.sconf.GatewayWallet() {
+			return TxDeposit{}, false
+		}
+
+		//TODO: Finish up support for directly handling staked transfers
+
+		// review2 MEDIUM #86: these came from untrusted L1 op
+		// payloads via bare type assertions; a malformed transfer
+		// (amount not an object, missing fields) panicked and
+		// crashed block processing. Comma-ok and skip the op.
+		amountMap, ok := op.Value["amount"].(map[string]interface{})
+		if !ok {
+			return TxDeposit{}, false
+		}
+
+		var token string
+		if amountMap["nai"] == "@@000000021" {
+			token = "hive"
+
+		} else if amountMap["nai"] == "@@000000013" {
+			token = "hbd"
+		}
+
+		// review2 LOW #104: an unrecognised NAI left token == "",
+		// and the op was still credited as an empty-asset deposit.
+		// Skip transfers whose asset we don't track.
+		//
+		// Defense-in-depth (milo review follow-up): Hive L1
+		// transfers today only carry HIVE/HBD, so token == ""
+		// should be unreachable for a real op — but if the L1
+		// ever diverges, a transfer of an untracked asset TO the
+		// gateway would be silently dropped, leaving funds in the
+		// multisig with no L2 credit and no refund trail. Do not
+		// credit it (no empty-asset record), but make it loud and
+		// auditable so operators can refund manually. State
+		// transition is unchanged (still skipped) — log only, so
+		// this stays deterministic.
+		if token == "" {
+			if toStr, _ := op.Value["to"].(string); toStr == "vsc.gateway" {
+				fromStr, _ := op.Value["from"].(string)
+				log.Warn(
+					"review2 #104: untracked-asset transfer to gateway stranded — NOT credited, manual refund required",
+					"tx",
+					tx.TransactionID,
+					"op",
+					opIndex,
+					"from",
+					fromStr,
+					"nai",
+					amountMap["nai"],
+					"amount",
+					amountMap["amount"],
+					"blockHeight",
+					blockInfo.BlockHeight,
+				)
+			}
+			return TxDeposit{}, false
+		}
+
+		// review7 C7-a: removed a dead transfer_to_savings branch here —
+		// it was nested inside `op.Type == "transfer"`, so the inner
+		// `op.Type == "transfer_to_savings"` check was always false. The
+		// transfer_to_savings case is now handled at the top of the op
+		// loop (isUnsupportedGatewaySavingsDeposit), not silently here.
+		amtStr, ok := amountMap["amount"].(string)
+		if !ok {
+			return TxDeposit{}, false // review2 #86
+		}
+		amt, err := strconv.ParseInt(amtStr, 10, 64)
+		if err != nil {
+			log.Warn(
+				"skipping transfer with unparseable amount",
+				"tx",
+				tx.TransactionID,
+				"op",
+				opIndex,
+				"amount",
+				amtStr,
+				"err",
+				err,
+			)
+			return TxDeposit{}, false
+		}
+
+		if op.Value["to"] == "vsc.gateway" {
+			fromStr, ok := op.Value["from"].(string)
+			if !ok {
+				return TxDeposit{}, false // review2 #86
+			}
+			// memo is optional on L1; default to "" rather than panic.
+			depositMemo, _ := op.Value["memo"].(string)
+			depositedFrom := "hive:" + fromStr
+			leDeposit := ledgerSystem.Deposit{
+				Id:     MakeTxId(tx.TransactionID, opIndex),
+				Asset:  token,
+				Amount: amt,
+				From:   depositedFrom,
+				Memo:   depositMemo,
+
+				BlockHeight: blockInfo.BlockHeight,
+
+				HivePrefixRecipientFix: consensusversion.HivePrefixRecipientActive(se.ActiveConsensusVersion(blockInfo.BlockHeight)),
+
+				BIdx:  int64(tx.Index),
+				OpIdx: int64(opIndex),
+			}
+			depositedTo := se.LedgerSystem.Deposit(leDeposit)
+
+			// create deposit payload for indexing
+			depositPayload := make(map[string]interface{})
+			depositPayload["from"] = depositedFrom
+			depositPayload["to"] = depositedTo
+			depositPayload["amount"] = amt
+			depositPayload["asset"] = token
+			depositPayload["memo"] = depositMemo
+			depositPayload["type"] = "deposit"
+
+			txSelf := TxSelf{
+				TxId:                 tx.TransactionID,
+				BlockHeight:          blockInfo.BlockHeight,
+				BlockId:              blockInfo.BlockId,
+				Timestamp:            blockInfo.Timestamp,
+				Index:                tx.Index,
+				OpIndex:              opIndex,
+				RequiredAuths:        []string{},
+				RequiredPostingAuths: []string{},
+			}
+			return TxDeposit{
+				Self:   txSelf,
+				From:   depositedFrom,
+				To:     depositedTo,
+				Amount: amt,
+				Asset:  token,
+				Memo:   depositMemo,
+			}, true
+		}
+	}
+	return TxDeposit{}, false
+}
+
+// queueTxPacket queues a Hive transaction's Magi operations for the slot's
+// batch and indexes the transaction. Extracted unchanged from ProcessBlock
+// (H17, row 107) so the deposits behind an op-0 account_update / contract op
+// are queued exactly like any other transaction's.
+func (se *StateEngine) queueTxPacket(tx hive_blocks.Tx, opList []VSCTransaction, block hive_blocks.HiveBlock) {
+	if len(opList) > 0 {
+		se.TxBatch = append(se.TxBatch, TxPacket{
+			TxId: tx.TransactionID,
+			Ops:  opList,
+		})
+
+		self := opList[0].TxSelf()
+
+		opDataList := make([]transactions.TransactionOperation, 0)
+		opTypesSet := make(map[string]bool)
+		for _, vscTx := range opList {
+			txData := vscTx.ToData()
+
+			opDataList = append(opDataList, transactions.TransactionOperation{
+				RequiredAuths: vscTx.TxSelf().RequiredAuths,
+				Type:          vscTx.Type(),
+				Idx:           int64(vscTx.TxSelf().OpIndex),
+				Data:          txData,
+			})
+			opTypesSet[vscTx.Type()] = true
+		}
+
+		opTypes := make([]string, 0)
+
+		for k := range opTypesSet {
+			opTypes = append(opTypes, k)
+		}
+
+		var defaultStatus string
+		if slices.Contains(opTypes, "deposit") && len(opTypes) == 1 {
+			defaultStatus = "CONFIRMED"
+		} else {
+			defaultStatus = "INCLUDED"
+		}
+
+		blkIdx := int64(self.Index)
+		se.txDb.Ingest(transactions.IngestTransactionUpdate{
+			Id:                   self.TxId,
+			RequiredAuths:        self.RequiredAuths,
+			RequiredPostingAuths: self.RequiredPostingAuths,
+			Status:               defaultStatus,
+			Type:                 "hive",
+			OpTypes:              opTypes,
+			Ops:                  opDataList,
+			AnchoredBlock:        &block.BlockID,
+			AnchoredHeight:       &block.BlockNumber,
+			AnchoredIndex:        &blkIdx,
+		})
+	}
+}
+
+// depositTransfersBehindOp0 (H17 DEPOSIT-OP0-SKIP-1, row 107/96, 0.17.0
+// consensusversion.DepositBehindOp0Active). A Hive transaction whose op 0 is an
+// account_update or a contract create / update was handled by its op-0 branch
+// and skipped whole, so a transfer to the gateway at op 1 or later was credited
+// to nobody (the HBD sat at vsc.gateway with no record), and so was an
+// underpaid or HIVE-denominated contract fee (hasFeePaymentOp refused it). From
+// the line every such transfer the branch did not consume (op1Consumed: the fee
+// op the branch accepted and booked) is processed exactly as the general op
+// loop processes any deposit: credited per its memo (an empty memo credits the
+// sender, as for every deposit) and queued in the transaction's packet.
+// Nothing else of the transaction changes.
+func (se *StateEngine) depositTransfersBehindOp0(tx hive_blocks.Tx, block hive_blocks.HiveBlock, blockInfo struct {
+	BlockHeight uint64
+	BlockId     string
+	Timestamp   string
+}, op1Consumed bool) {
+	if !consensusversion.DepositBehindOp0Active(se.ActiveConsensusVersion(blockInfo.BlockHeight)) {
+		return
+	}
+	opList := make([]VSCTransaction, 0)
+	for opIndex := 1; opIndex < len(tx.Operations); opIndex++ {
+		if opIndex == 1 && op1Consumed {
+			continue
+		}
+		op := tx.Operations[opIndex]
+		fromStr, _ := op.Value["from"].(string)
+		toStr, _ := op.Value["to"].(string)
+		if isUnsupportedGatewaySavingsDeposit(op.Type, fromStr, toStr) {
+			continue
+		}
+		if dep, ok := se.parseGatewayDeposit(tx, opIndex, op, blockInfo); ok {
+			opList = append(opList, dep)
+		}
+	}
+	se.queueTxPacket(tx, opList, block)
 }

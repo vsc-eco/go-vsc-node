@@ -3,6 +3,7 @@ package test_utils
 import (
 	"context"
 	"fmt"
+	"go.mongodb.org/mongo-driver/mongo"
 	"sync"
 	"time"
 
@@ -192,7 +193,11 @@ func (m *MockHiveBlockDb) GetBlock(blockNum uint64) (hive_blocks.HiveBlock, erro
 			return block, nil
 		}
 	}
-	return hive_blocks.HiveBlock{}, fmt.Errorf("block not found")
+	// Same "absent" signal as production (hive_blocks.GetBlock and the HAF
+	// source return mongo.ErrNoDocuments): consensus callers fail-stop on any
+	// OTHER error, so a mock that reported absence as a generic error would
+	// read as a DB outage and block for ever.
+	return hive_blocks.HiveBlock{}, fmt.Errorf("block not found: %w", mongo.ErrNoDocuments)
 }
 
 // GetMetadata implements hive_blocks.HiveBlocks.

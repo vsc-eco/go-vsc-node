@@ -183,9 +183,18 @@ import (
 //     the whole storage operation that took it past its rc_limit. A new line
 //     because mainnet runs 0.14.0. Inert until 0.15.0 is chain-active, so
 //     settled history re-executes at the price it was charged.
-//   - 0.17.0 (consensusversion.V0_17_0): DEPOSIT-REFUND-1. A Hive transaction
-//     that deposits to the gateway and whose Magi operations fail sends the
-//     deposit back to the sender's Hive account.
+//   - 0.16.0 (consensusversion.V0_16_0): bounds on what a block hands to other
+//     nodes (SlotObjectSizeBoundActive, BlockL2TxCapActive), kept within the
+//     per-message fetch limit; a failed transaction publishes none of its
+//     calls' results (FailedTxPublishesNoResultsActive); a contract reached
+//     through contracts.call is held to the caller's TSS key allowlist
+//     (TssKeyAllowlistNestedActive). A line of its own after 0.15.0, so a
+//     network already on 0.15.0 switches these on at one agreed height. Inert
+//     until 0.16.0 is chain-active, so settled history re-executes identically.
+//   - 0.17.0 (consensusversion.V0_17_0): DEPOSIT-REFUND-1 and the 11-28 fix
+//     phase (NEW-GW-3 pull auth, H7 canonical dedup, report-replay guard,
+//     C-13 halt, nested-call overhead, withdraw payability, TSS content
+//     session ids). Inert until 0.17.0 is chain-active.
 //   - 0.18.0 (consensusversion.V0_18_0): RC-TREADMILL-1. An account is charged
 //     only RC it actually has, and a slot that charged it nothing leaves its RC
 //     record alone. Every failure path charges a flat RC without asking whether

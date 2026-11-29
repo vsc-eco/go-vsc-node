@@ -149,6 +149,14 @@ func (b *Bot) callContractL2(
 const (
 	// simulateRcCap is the most simulateContractCalls accepts per call.
 	simulateRcCap uint64 = 100_000
+	// aboveCapMax / aboveCapReserve bound an op the dry run could not measure
+	// (row 111): at most 4x the cap is declared, and 30,000 RC always stay with
+	// the bot for confirmSpend and the rotation steps.
+	aboveCapMax     uint64 = 4 * simulateRcCap
+	aboveCapReserve uint64 = 30_000
+	// callAboveCapCeiling: map / confirmSpend above the cap (the path a crafted
+	// deposit can reach, row 96d) declare at most 2x the cap.
+	callAboveCapCeiling uint64 = 2 * simulateRcCap
 	// dryRunRcFloor keeps a sized limit from being cut too fine for a call whose
 	// cost moves a little between the dry run and the block it lands in.
 	dryRunRcFloor uint64 = 20_000
@@ -233,7 +241,7 @@ func (b *Bot) sizeCallByDryRun(ctx context.Context, caller, action, payload stri
 	}
 	if !sim.Success {
 		if sim.Err == "gas_limit_hit" {
-			if sized, serr := b.sizeAboveDryRunCap(ctx, caller, action, vaultOpRcLimit); serr == nil && sized > configured {
+			if sized, serr := b.sizeAboveDryRunCap(ctx, caller, action, callAboveCapCeiling); serr == nil && sized > configured {
 				return sized
 			}
 		}
@@ -254,12 +262,24 @@ func (b *Bot) sizeAboveDryRunCap(ctx context.Context, caller, action string, cei
 		b.L.Warn("vault op needs more than the dry-run cap and RC is unreadable; declaring the rc ceiling", "action", action)
 		return ceiling, nil
 	}
-	if available <= int64(simulateRcCap) {
-		return 0, fmt.Errorf("%s needs more than %d RC (the dry-run cap) and the bot holds %d: fund the bot account", action, simulateRcCap, available)
+	// BOT-RC-ALLIN-1 / H32 (row 111): this used to declare ALL the RC the DID
+	// holds. A call that runs out is charged its FULL rc_limit, so one op that
+	// needed more than everything (or a crafted deposit whose map hits the
+	// dry-run cap, row 96d) froze the bot's RC for days, with nothing left for
+	// confirmSpend or a rotation. Now it declares at most aboveCapMax and keeps
+	// aboveCapReserve back (the EVM keeper keeps 30,000 the same way,
+	// sendHomeRcReserve).
+	spendable := available - int64(aboveCapReserve)
+	if spendable <= int64(simulateRcCap) {
+		return 0, fmt.Errorf("%s needs more than %d RC (the dry-run cap) and the bot holds %d (keeping %d back): fund the bot account", action, simulateRcCap, available, aboveCapReserve)
 	}
-	if uint64(available) > ceiling {
-		return ceiling, nil
+	declared := uint64(spendable)
+	if declared > aboveCapMax {
+		declared = aboveCapMax
 	}
-	b.L.Warn("vault op needs more than the dry-run cap; declaring the RC the bot holds", "action", action, "rc", available)
-	return uint64(available), nil
+	if declared > ceiling {
+		declared = ceiling
+	}
+	b.L.Warn("op needs more than the dry-run cap; declaring a bounded rc_limit", "action", action, "rc", available, "declared", declared)
+	return declared, nil
 }

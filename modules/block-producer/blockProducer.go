@@ -25,6 +25,8 @@ import (
 	"vsc-node/lib/vsclog"
 	a "vsc-node/modules/aggregate"
 	"vsc-node/modules/common"
+	"vsc-node/modules/common/consensusversion"
+	"vsc-node/modules/common/params"
 	systemconfig "vsc-node/modules/common/system-config"
 	"vsc-node/modules/db/vsc/contracts"
 	"vsc-node/modules/db/vsc/elections"
@@ -35,6 +37,7 @@ import (
 	safetyslash "vsc-node/modules/incentive-pendulum/safety_slash"
 	ledgerSystem "vsc-node/modules/ledger-system"
 	libp2p "vsc-node/modules/p2p"
+	"vsc-node/modules/p2p/admission"
 	rcSystem "vsc-node/modules/rc-system"
 	stateEngine "vsc-node/modules/state-processing"
 	transactionpool "vsc-node/modules/transaction-pool"
@@ -79,6 +82,16 @@ type BlockProducer struct {
 
 	electionsDb elections.Elections
 
+	// memberPeers binds pubsub authors to election accounts for the block
+	// topic's flood guard (p2p.go ValidateMessage). Rebuilt on BlockTick.
+	memberPeers admission.PeerAccounts
+	// memberPeersAt is the height memberPeers was last rebuilt at.
+	memberPeersAt atomic.Uint64
+	// memberPeersMark is StateEngine.ElectionsStoredMark at that rebuild.
+	memberPeersMark atomic.Uint64
+	// producing: a produceAfterProcessed run is in flight.
+	producing atomic.Bool
+
 	// startupHead is the chain head observed at the first BlockTick of this
 	// process (0 until set). It is the crash/replay floor for block production:
 	// this process only produces slots strictly above it. A previous process
@@ -118,6 +131,7 @@ func (bp *BlockProducer) BlockTick(bh uint64, headHeight *uint64) {
 		return
 	}
 	bp.bh.Store(bh)
+	bp.refreshMemberPeers(bh)
 	if headHeight == nil {
 		vlog.Warn("HeadHeight is nil")
 		return
@@ -147,7 +161,7 @@ func (bp *BlockProducer) BlockTick(bh uint64, headHeight *uint64) {
 
 	if witnessSlot != nil {
 		if witnessSlot.Account == bp.config.Get().HiveUsername && bh%CONSENSUS_SPECS.SlotLength == 0 {
-			bp.ProduceBlock(witnessSlot.SlotHeight)
+			bp.produceAfterProcessed(witnessSlot.SlotHeight)
 		}
 	}
 }
@@ -457,8 +471,18 @@ func (bp *BlockProducer) generateTransactions(slotHeight uint64) []vscBlocks.Vsc
 	})
 	rcSession := bp.rcSystem.NewSession(ledgerSession)
 
+	// From consensus 0.16.0 a block carries at most params.MAX_BLOCK_L2_TXS
+	// wallet transactions; the rest wait for the next block.
+	txCap := 0
+	if consensusversion.BlockL2TxCapActive(bp.StateEngine.ActiveConsensusVersion(slotHeight)) {
+		txCap = params.MAX_BLOCK_L2_TXS
+	}
 	sequencedTxs := make([]transactions.TransactionRecord, 0)
 	for _, preRecord := range preOrder {
+		if txCap > 0 && len(sequencedTxs) >= txCap {
+			vlog.Debug("block transaction cap reached", "cap", txCap, "left_in_pool", len(preOrder)-len(sequencedTxs))
+			break
+		}
 		keyId := transactionpool.HashKeyAuths(preRecord.RequiredAuths)
 		payer := preRecord.RequiredAuths[0]
 
@@ -522,6 +546,12 @@ func (bp *BlockProducer) ProduceBlock(bh uint64) {
 	// signature collection window. BlockTick only fires after the Hive block is
 	// processed by the state engine, so state is already current; the wait
 	// served no purpose. Removed so GenerateBlock runs immediately.
+	// CORRECTION (SLOT-OUTPUT-SKEW-1, 11-28): ticks fire BEFORE
+	// StateEngine.ProcessBlock (hive/block-consumer/consumer.go), so state was
+	// NOT current: a Magi op in the slot-height L1 block was executed on every
+	// co-signer (they wait for processed >= slot) but not yet here, and every
+	// co-signer refused the block. BlockTick now hands production to
+	// produceAfterProcessed, which waits for the slot height to be processed.
 
 	genBlock, transactions, comps, err := bp.GenerateBlock(bh, generateBlockParams{
 		PopulateTxs: true,
@@ -759,6 +789,15 @@ func (bp *BlockProducer) HandleBlockMsg(msg p2pMessage) (string, error) {
 			return "", errors.New("invalid transaction entry type")
 		}
 		txStrs = append(txStrs, s)
+	}
+
+	// From consensus 0.16.0 a block may carry at most params.MAX_BLOCK_L2_TXS
+	// wallet transactions: every one adds an entry to the block and to its
+	// ledger record, and a block too big to fetch stops every node that did
+	// not sign it. An honest producer takes no more
+	// (generateTransactions); a signer does not sign a block that has more.
+	if len(txStrs) > params.MAX_BLOCK_L2_TXS && consensusversion.BlockL2TxCapActive(bp.StateEngine.ActiveConsensusVersion(msg.SlotHeight)) {
+		return "", fmt.Errorf("block carries %d wallet transactions, over the %d limit", len(txStrs), params.MAX_BLOCK_L2_TXS)
 	}
 
 	blockTxs := []vscBlocks.VscBlockTx{}
@@ -1117,6 +1156,13 @@ func (bp *BlockProducer) MakeOplog(bh uint64, session *datalayer.Session) *vscBl
 // in-memory accumulators.
 const composeStateWaitTimeout = 2 * time.Second
 
+// producerStateWaitTimeout bounds how long the producer waits for its own
+// state engine to process the slot height (produceAfterProcessed). Longer than
+// the co-signers' composeStateWaitTimeout because the producer starts waiting
+// at the tick, before the slot-boundary ExecuteBatch runs; well inside the
+// 30 s slot.
+const producerStateWaitTimeout = 10 * time.Second
+
 func (bp *BlockProducer) MakeOutputs(session *datalayer.Session) []vscBlocks.VscBlockTx {
 
 	vlog.Verbose(
@@ -1391,4 +1437,62 @@ func New(
 		se.SetSlashReverseSink(bp.PendingGovOps)
 	}
 	return bp
+}
+
+// refreshMemberPeers rebuilds the block topic's author map on the first tick,
+// every 10 blocks, and at once when a new election is stored, so a member's
+// re-announced peer id is picked up within 30 s and a new committee is known
+// from its first block. It holds the current and the previous committee. A
+// read error keeps the previous map.
+func (bp *BlockProducer) refreshMemberPeers(bh uint64) {
+	if bp.StateEngine == nil {
+		return
+	}
+	last := bp.memberPeersAt.Load()
+	mark := bp.StateEngine.ElectionsStoredMark()
+	if last != 0 && bh < last+10 && mark == bp.memberPeersMark.Load() {
+		return
+	}
+	bp.memberPeersMark.Store(mark)
+	m, err := bp.StateEngine.ElectionMemberPeers(bh)
+	if err != nil {
+		vlog.Verbose("block topic member map not refreshed", "bh", bh, "err", err)
+		return
+	}
+	bp.memberPeers.Store(m)
+	bp.memberPeersAt.Store(bh)
+}
+
+// produceAfterProcessed runs ProduceBlock(slot) once the state engine has
+// processed the slot-height L1 block, off the sync tick goroutine (the tick
+// runs before StateEngine.ProcessBlock for the same block, so waiting inside
+// it would deadlock). Co-signers re-derive the block under exactly this
+// condition (HandleBlockMsg -> WaitForProcessedHeight), so producer and
+// co-signers now compose from the same state. Until the slot's block lands the
+// state engine runs no per-block ExecuteBatch and the oplog is height-scoped,
+// so state processed past the slot does not leak into it. At most one
+// production runs at a time; the goroutine is counted in the consumer's
+// in-flight work (devnet pacemaker).
+func (bp *BlockProducer) produceAfterProcessed(slot uint64) {
+	if !bp.producing.CompareAndSwap(false, true) {
+		vlog.Warn("block production for the previous slot still running; skipping this one", "slot", slot)
+		return
+	}
+	run := func() {
+		defer bp.producing.Store(false)
+		ctx, cancel := context.WithTimeout(context.Background(), producerStateWaitTimeout)
+		err := bp.StateEngine.WaitForProcessedHeight(ctx, slot)
+		cancel()
+		if err != nil {
+			vlog.Error("not producing: the state engine did not process the slot height in time",
+				"slot", slot, "lastProcessed", bp.StateEngine.LastProcessedHeight(), "err", err)
+			return
+		}
+		bp.ProduceBlock(slot)
+	}
+	if bp.hiveConsumer != nil {
+		bp.hiveConsumer.Go(run)
+	} else {
+		go run()
+	}
 }

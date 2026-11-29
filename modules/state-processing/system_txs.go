@@ -1,9 +1,11 @@
 package state_engine
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 	"vsc-node/lib/datalayer"
@@ -65,26 +67,41 @@ func (output *ContractOutput) Ingest(se *StateEngine, txSelf TxSelf, slotHeight 
 	if se.sconf.OnMainnet() || se.sconf.ConsensusParams().TssIndexed(txSelf.BlockHeight) {
 		// for testnet, index only above tss index height
 		tssOps := output.TssOps
+		// Consensus 0.16.0: a failed result's TSS operations ran in a call the
+		// transaction reverted, so they start nothing.
+		skipFailed := consensusversion.FailedTxPublishesNoResultsActive(se.ActiveConsensusVersion(txSelf.BlockHeight))
 		for _, res := range output.Results {
+			if skipFailed && !res.Ok {
+				continue
+			}
 			tssOps = append(tssOps, res.TssOps...)
 		}
 
 		for _, tssOp := range tssOps {
 			switch tssOp.Type {
 			case "create":
+				// TSSOP-NOFAILSTOP-1 (row 37, devnet-proven): a transient FindKey
+				// error used to skip the insert, and InsertKey's own error was
+				// dropped, so the key was NEVER written on this node: it never
+				// keygens, reshares or signs for it, and its missing actions
+				// shift every later TSS session id (row 30). Fail-stop on both.
 				tssLog.Verbose("creating TSS key", "keyId", tssOp.KeyId, "algo", tssOp.Args, "epochs", tssOp.Epochs)
-				_, err := se.tssKeys.FindKey(tssOp.KeyId)
-
-				if err == mongo.ErrNoDocuments {
-					se.tssKeys.InsertKey(tssOp.KeyId, tss_db.TssKeyAlgo(tssOp.Args), tssOp.Epochs)
+				if _, found := se.findKeyBlocking(tssOp.KeyId); !found {
+					keyId, algo, epochs := tssOp.KeyId, tss_db.TssKeyAlgo(tssOp.Args), tssOp.Epochs
+					blockingRetry("tssKeys.InsertKey("+keyId+")", func() error {
+						return se.tssKeys.InsertKey(keyId, algo, epochs)
+					})
 				}
 			case "renew":
-				key, err := se.tssKeys.FindKey(tssOp.KeyId)
-				renewable := err == nil && tssOp.Epochs > 0 &&
+				// TSSOP-NOFAILSTOP-1: a read error used to skip the renew (the key
+				// then expired EARLY on this node only). Fail-stop on the key
+				// read, the election read and the write.
+				key, found := se.findKeyBlocking(tssOp.KeyId)
+				renewable := found && tssOp.Epochs > 0 &&
 					(key.Status == tss_db.TssKeyActive || key.Status == tss_db.TssKeyDeprecated)
 				if renewable {
-					electionData, elecErr := se.electionDb.GetElectionByHeight(txSelf.BlockHeight)
-					if elecErr == nil {
+					electionData, elecOk := se.electionByHeightOrBlock(txSelf.BlockHeight, "tss renew")
+					if elecOk {
 						maxExpiry := electionData.Epoch + tss_db.MaxKeyEpochs
 						// base on current epoch so you can't renew infinitely into the future
 						newExpiry := electionData.Epoch + tssOp.Epochs
@@ -106,14 +123,31 @@ func (output *ContractOutput) Ingest(se *StateEngine, txSelf TxSelf, slotHeight 
 							"status",
 							key.Status,
 						)
-						se.tssKeys.SetKey(key)
+						renewed := key
+						blockingRetry("tssKeys.SetKey(renew "+renewed.Id+")", func() error {
+							err := se.tssKeys.SetKey(renewed)
+							if isDeterministicReadMiss(err) {
+								return nil
+							}
+							return err
+						})
 					}
 				}
 			case "sign":
-				se.tssRequests.SetSignedRequest(tss_db.TssRequest{
+				// TSSREQ-WRITE-1 (row 47): fail-stop; the request is an upsert by
+				// (key_id, msg). A lost write meant this node never joined the
+				// signing of a request its peers sign.
+				req := tss_db.TssRequest{
 					KeyId:  tssOp.KeyId,
 					Status: "unsigned",
 					Msg:    tssOp.Args,
+				}
+				blockingRetry("tssRequests.SetSignedRequest("+req.KeyId+")", func() error {
+					err := se.tssRequests.SetSignedRequest(req)
+					if isDeterministicReadMiss(err) {
+						return nil
+					}
+					return err
 				})
 				// if err == mongo.ErrNoDocuments {
 				// 	se.tssKeys.InsertKey(tssOp.KeyId, tss_db.TssKeyAlgo(tssOp.Args))
@@ -138,7 +172,11 @@ func (output *ContractOutput) Ingest(se *StateEngine, txSelf TxSelf, slotHeight 
 		}
 	}()
 	//Set output history
-	se.contractState.IngestOutput(contracts.IngestOutputArgs{
+	// CONTRACT-OUTPUT-WRITE-NOFAILSTOP-1 (row 36): fail-stop. A lost write left
+	// the PREVIOUS output as this node's GetLastOutput, so it executed the
+	// contract from stale state (CID mismatch, could not co-sign) until the
+	// contract's next output. An upsert by output id, safe to repeat.
+	ingestArgs := contracts.IngestOutputArgs{
 		Id:         output.Id,
 		ContractId: output.ContractId,
 
@@ -151,7 +189,11 @@ func (output *ContractOutput) Ingest(se *StateEngine, txSelf TxSelf, slotHeight 
 		AnchoredHeight: slotHeight,
 		AnchoredId:     txSelf.TxId,
 		AnchoredIndex:  int64(txSelf.Index),
+	}
+	blockingRetry("contractState.IngestOutput("+ingestArgs.Id+")", func() error {
+		return se.contractState.IngestOutput(ingestArgs)
 	})
+
 }
 
 type TxCreateContract struct {
@@ -193,12 +235,14 @@ func (tx *TxCreateContract) ExecuteTx(se *StateEngine) TxResult {
 		}
 	}
 
-	election, err := se.electionDb.GetElectionByHeight(tx.Self.BlockHeight)
-
-	if err != nil {
+	// CONTRACT-TX-READERR-1 (H12, row 45): a transient read failed the create
+	// on that node only, so its fee was refunded there and credited to the DAO
+	// on every other node. Fail-stop; a deterministic miss fails as before.
+	election, elecOk := se.electionByHeightOrBlock(tx.Self.BlockHeight, "create_contract")
+	if !elecOk {
 		return TxResult{
 			Success: false,
-			Ret:     fmt.Sprintf("failed to get election at height %d: %v", tx.Self.BlockHeight, err),
+			Ret:     fmt.Sprintf("failed to get election at height %d", tx.Self.BlockHeight),
 		}
 	}
 
@@ -427,8 +471,8 @@ func (tx *TxUpdateContract) ExecuteTx(se *StateEngine, hasFee bool) UpdateContra
 				Err:     "runtime name is invalid",
 			}
 		}
-		election, err := se.electionDb.GetElectionByHeight(tx.Self.BlockHeight)
-		if err != nil {
+		election, elecOk := se.electionByHeightOrBlock(tx.Self.BlockHeight, "update_contract") // row 45
+		if !elecOk {
 			return UpdateContractResult{
 				Success: false,
 				Err:     "failed to get election",
@@ -629,7 +673,11 @@ func (se *StateEngine) getDagNodeBlocking(c cid.Cid, what string) *dagCbor.Node 
 	)
 	delay := baseDelay
 	for attempt := 1; ; attempt++ {
-		node, err := se.da.Get(c, nil)
+		// DAG-STALL-WARN-BLIND-1 sibling: a deadline per attempt so the loop
+		// below logs (and retries) instead of hanging silently.
+		ctx, cancel := context.WithTimeout(context.Background(), dagFetchAttemptTimeout)
+		node, err := se.da.GetCtx(ctx, c, nil)
+		cancel()
 		if err == nil && node != nil {
 			dagNode, decErr := dagCbor.Decode(node.RawData(), mh.SHA2_256, -1)
 			if decErr == nil {
@@ -673,13 +721,19 @@ func (tx *TxElectionResult) ExecuteTx(se *StateEngine) {
 			elecResult.NetId = tx.NetId
 			elecResult.Data = tx.Data
 
-			//Store
-			se.electionDb.StoreElection(elecResult)
+			//Store. ELECTION-STORE-NOFAILSTOP-1: fail-stop (upsert by epoch,
+			// safe to repeat); the result used to be dropped entirely.
+			blockingRetry("elections.StoreElection(genesis)", func() error {
+				return se.electionDb.StoreElection(elecResult)
+			})
 			se.onElectionStored(elecResult)
 		}
 	} else {
 		//Validate normally
-		prevElection := se.electionDb.GetElection(tx.Epoch - 1)
+		// ELECTION-STORE family: a transient read of the previous election
+		// used to read as "no previous election" and the node ignored this
+		// election for good (same wedge as a lost store). Fail-stop on it.
+		prevElection := se.electionOrBlock(tx.Epoch-1, "election_result prev")
 		if prevElection == nil {
 			log.Debug("election ignored: no previous election", "epoch", tx.Epoch)
 			return
@@ -910,9 +964,13 @@ func (tx *TxElectionResult) ExecuteTx(se *StateEngine) {
 				}
 			}
 
-			if err := se.electionDb.StoreElection(elecResult); err != nil {
-				log.Error("failed to store election", "epoch", tx.Epoch, "err", err)
-			}
+			// ELECTION-STORE-NOFAILSTOP-1 (HIGH, devnet-proven: one failed write
+			// left the node on the old committee for 5 epochs, no recovery):
+			// fail-stop. StoreElection is an upsert by epoch, safe to repeat,
+			// and onElectionStored below must only run once it has landed.
+			blockingRetry(fmt.Sprintf("elections.StoreElection(epoch %d)", tx.Epoch), func() error {
+				return se.electionDb.StoreElection(elecResult)
+			})
 			// The election may have become active (or changed) at this height —
 			// drop the key-lifecycle deprecation gate, the schedule memo and the
 			// height election cache, and refresh the latest-election mirror the
@@ -1088,9 +1146,10 @@ func (t *TxProposeBlock) Validate(se *StateEngine) bool {
 // ValidateDetailed mirrors Validate but exposes the skip-vs-invalid
 // distinction needed by the principal-slash detectors.
 func (t *TxProposeBlock) ValidateDetailed(se *StateEngine) BlockValidationOutcome {
-	elecResult, err := se.electionAtHeight(t.Self.BlockHeight)
+	elecResult, err := se.electionAtHeightOrBlock(t.Self.BlockHeight, "propose_block validation")
 	if err != nil {
-		// Election lookup failure is environmental, not fault of producer.
+		// Only a deterministic miss reaches here now (row 42): the same on
+		// every node. Not the producer's fault.
 		return BlockValidationOutcome{Kind: BlockSkip, Reason: "election lookup failed: " + err.Error()}
 	}
 	memberDids := make([]dids.BlsDID, 0)
@@ -1182,10 +1241,12 @@ func (t *TxProposeBlock) ExecuteTx(se *StateEngine) {
 	if err != nil {
 		return
 	}
-	node, err := se.da.GetDag(blockCid)
-	if err != nil || node == nil {
-		return
-	}
+	// BLOCK-APPLY-NOFAILSTOP-1 (H12, row 64): a local read error here (the
+	// block store, the disk) returned and skipped applying this ratified L2
+	// block on this node only, while its peers applied it: a silent fork.
+	// getDagOrBlock retries until the bytes are read (fail-stop, logged, the
+	// same rule as every other consensus DAG read, 11.17).
+	node := getDagOrBlock(se.da, blockCid, "GetDag(block "+t.SignedBlock.Block+")")
 	jsonBytes, err := node.MarshalJSON()
 	if err != nil {
 		return
@@ -1242,6 +1303,9 @@ func (t *TxProposeBlock) ExecuteTx(se *StateEngine) {
 	// re-executes unchanged.
 	seenTxIds := make(map[string]bool)
 	skipHandled := consensusversion.ApplySkipsHandledTxActive(se.ActiveConsensusVersion(t.Self.BlockHeight))
+	// H7 (0.17.0): dedup on the canonical content CID and on (signers, nonce).
+	canonicalDedup := consensusversion.ApplyCanonicalDedupActive(se.ActiveConsensusVersion(t.Self.BlockHeight))
+	dedup := newApplyDedup()
 	// Account nonces as they stood before this block (SetNonce runs after the
 	// loop), read once per signer set.
 	blockStartNonces := make(map[string]uint64)
@@ -1304,6 +1368,12 @@ func (t *TxProposeBlock) ExecuteTx(se *StateEngine) {
 			// this a repeated transaction re-applies its contract state. Both
 			// conditions are a pure function of already-applied on-chain state, so
 			// every node skips the identical set and the block stays deterministic.
+			if canonicalDedup {
+				if ok, why := dedup.admit(tx); !ok {
+					log.Warn("skipping transaction: "+why, "id", tx.Cid().String(), "nonce", tx.Headers.Nonce, "idx", idx)
+					continue
+				}
+			}
 			if skipHandled {
 				txId := tx.Cid().String()
 				if seenTxIds[txId] {
@@ -1606,4 +1676,38 @@ func (se *StateEngine) logMagiBlock(t *TxProposeBlock, blk *vscBlocks.VscBlock, 
 	} else {
 		log.Info("Magi block (indexing)", fields...)
 	}
+}
+
+// applyDedup is block apply's H7 guard (consensus 0.17.0,
+// ApplyCanonicalDedupActive): one signed body runs once per block, whatever
+// bytes it was submitted as, and one (signers, nonce) runs once per block.
+type applyDedup struct {
+	canonical   map[string]bool
+	signerNonce map[string]bool
+}
+
+func newApplyDedup() *applyDedup {
+	return &applyDedup{canonical: map[string]bool{}, signerNonce: map[string]bool{}}
+}
+
+// admit records tx and reports whether it may run in this block.
+func (d *applyDedup) admit(tx *OffchainTransaction) (bool, string) {
+	// ToBlock re-encodes the decoded body: the same bytes the signature is
+	// verified over (Verify -> ToBlock), so every malleated encoding of one
+	// signed transaction maps to one key.
+	if blk, err := tx.ToBlock(); err == nil {
+		canon := blk.Cid().String()
+		if d.canonical[canon] {
+			return false, "a second encoding of a transaction already in this block (canonical " + canon + ")"
+		}
+		d.canonical[canon] = true
+	}
+	if len(tx.Headers.RequiredAuths) > 0 {
+		sn := transactionpool.HashKeyAuths(tx.Headers.RequiredAuths) + "#" + strconv.FormatUint(tx.Headers.Nonce, 10)
+		if d.signerNonce[sn] {
+			return false, "a second transaction with the same signers and nonce in this block"
+		}
+		d.signerNonce[sn] = true
+	}
+	return true, ""
 }

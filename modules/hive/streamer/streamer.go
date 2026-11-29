@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -53,7 +54,17 @@ var (
 	//
 	// we need this because if we call it too often, this route seems
 	// to get rate limited very, very easily
-	HeadBlockCheckPollIntervalOnceUpdated = time.Minute * 1
+	//
+	// FIX-E-INCOMPLETE-1 (H5, row 16): this was 1 minute, and between polls the
+	// streamer GUESSED one new block per 3 s and processed up to the guess, so
+	// an API-mode node ingested blocks above the last irreversible block (a Hive
+	// fork then left it with deposits that never finalized; with a rogue
+	// scheduled witness, a forged-signature transfer in its block, row 121).
+	// Processing now stops at the POLLED LIB, polled every block (3 s). hivego
+	// rotates the provider on every call (rpcExec starts at currentIndex+1), so
+	// each of the configured providers sees one poll per node every ~15 s. The
+	// error backoff below still applies.
+	HeadBlockCheckPollIntervalOnceUpdated = 3 * time.Second
 	// maximum backoff interval for fetching the head block number
 	HeadBlockMaxBackoffInterval = time.Minute * 5
 	// even if all predicate funcs say we should keep pulling the next batch of
@@ -65,7 +76,9 @@ var (
 	// how long the stream loop waits when its cursor is past the head it knows
 	// (the head guess below ran ahead of the last poll)
 	StreamAheadSleep = time.Second
-	// between head polls the streamer assumes one new block per this interval
+	// HeadGuessInterval is no longer used to advance the processing head (H5,
+	// see HeadBlockCheckPollIntervalOnceUpdated); kept so existing overrides
+	// (devnet VSC_DEVNET_STREAM_SLEEP) still compile and are harmless.
 	HeadGuessInterval = 3 * time.Second
 	// how often the stream reader persists its last processed block (the
 	// restart point readers see in hive_blocks metadata)
@@ -362,6 +375,29 @@ type Streamer struct {
 	streamExited  chan struct{}
 	trackerExited chan struct{}
 	started       bool
+	// crossCheckUnavailable counts consecutive batches whose second-provider
+	// fetch failed outright (H4 degraded mode, see crossCheckBatch).
+	crossCheckUnavailable int
+	// providers: one client per configured Hive API (SetProviders). With two or
+	// more, the streamer picks the provider of every block batch itself, so the
+	// H4 confirmation provably comes from a DIFFERENT provider than the copy it
+	// confirms. Through the node's shared hivego client it did not: that client
+	// rotates on EVERY call the node makes (head polls, gateway, TSS ...), so a
+	// call landing between the two fetches could send the confirmation back to
+	// the provider that served the first copy, and a lying provider then
+	// confirmed its own forgery.
+	providers []BlockClient
+	// firstIdx / confirmIdx: the provider each fetch starts at. Both stay on a
+	// provider that answers (like hivego, so a dead or slow provider in the
+	// list is hit once, not on every batch) and move on after a failure, a
+	// refused batch (rotateAfterRefusal) or a disagreement, which moves BOTH,
+	// so a lying provider can neither keep serving every first copy nor keep
+	// vetoing every confirmation.
+	firstIdx   int
+	confirmIdx int
+	// servedBy is the index+1 of the provider that served the last
+	// fetchBlockBatch; 0 = the shared client (no providers set).
+	servedBy int
 }
 
 // ===== streamer =====
@@ -468,18 +504,10 @@ func (s *Streamer) trackHeadHeight() {
 	var updateLock sync.Mutex
 	backoff := HeadBlockCheckPollIntervalBeforeFirstUpdate
 
-	threeSecTicker := time.NewTicker(HeadGuessInterval)
-
 	for {
 		select {
 		case <-s.ctx.Done():
 			return
-		case <-threeSecTicker.C:
-			s.mtx.Lock()
-			if s.hasFetchedHead {
-				s.headHeight++
-			}
-			s.mtx.Unlock()
 		case <-ticker.C:
 			if updateLock.TryLock() {
 				// unlock immediately since we're not in a nested goroutine
@@ -569,6 +597,43 @@ func (s *Streamer) streamBlocks() {
 				continue
 			}
 
+			// H18 HIVE-BLOCK-GAP-1 / STREAMER-TXIDS-INDEX-1 / H4 linkage: refuse a
+			// batch that is not exactly the next contiguous, linked run of blocks.
+			// A provider that leaves a block out used to make this node skip it
+			// for good (its deposits never credited here), and a short
+			// transaction_ids list panicked storeBlocks. The retry goes to the
+			// next provider (rotateAfterRefusal; through the shared client only
+			// if no providers are set, and hivego moves only on a failure).
+			if err := s.validateBatch(startBlock, blocks); err != nil {
+				vlog.Error("refusing block batch from the provider; retrying from the next one", "startBlock", startBlock, "err", err)
+				s.rotateAfterRefusal()
+				select {
+				case <-s.ctx.Done():
+					return
+				case <-time.After(MinTimeBetweenBlockBatchFetches + 3*time.Second):
+				}
+				continue
+			}
+
+			// H4 HIVE-L1-TRUST-1 (row 10, devnet-proven: a lying API made a node
+			// credit a deposit that exists on no chain): a batch that carries
+			// Magi operations is stored only when a SECOND provider returns the
+			// same block ids, transaction ids and Magi operations (hivego rotates
+			// to the next configured provider on every call). A forgery then
+			// needs two colluding providers. A disagreement is retried (the
+			// rotation reaches two honest providers); only a second provider that
+			// cannot be reached at all, CrossCheckMaxUnavailable times in a row,
+			// lets the batch through on one provider, with an ERROR.
+			if ok, err := s.crossCheckBatch(startBlock, blocks); !ok {
+				vlog.Error("block batch not confirmed by a second provider; retrying", "startBlock", startBlock, "err", err)
+				select {
+				case <-s.ctx.Done():
+					return
+				case <-time.After(MinTimeBetweenBlockBatchFetches + time.Second):
+				}
+				continue
+			}
+
 			// if not can store, across this async gap, we should skip processing
 			if !s.canStore() || len(blocks) == 0 {
 				time.Sleep(StreamIdleSleep)
@@ -625,10 +690,73 @@ func (s *Streamer) streamBlocks() {
 	}
 }
 
+// SetProviders gives the streamer one BlockClient per configured Hive API
+// (H4, see the providers field). Call before Start. With exactly one there is
+// no independent second view: the node trusts that API for every Magi
+// operation, as a node reading its own hived does, and says so once.
+func (s *Streamer) SetProviders(providers []BlockClient) {
+	s.providers = providers
+	if len(providers) == 1 {
+		vlog.Warn("H4: one Hive API configured; deposits and every Magi operation are taken from it with no second provider to confirm them (configure 3 or more independent APIs, or use HAF)")
+	}
+}
+
 func (s *Streamer) fetchBlockBatch(startBlock, batchSize uint64) ([]hivego.Block, error) {
 	vlog.Debug("fetching block range", "startBlock", startBlock, "endBlock", startBlock+batchSize-1)
+	if len(s.providers) >= 2 {
+		blocks, idx, err := s.fetchFromProviders(s.firstIdx, startBlock, batchSize, -1, 0, len(s.providers))
+		if idx >= 0 {
+			s.firstIdx = idx
+		}
+		s.servedBy = idx + 1
+		return blocks, err
+	}
+	s.servedBy = 0
+	return s.awaitBlockRange(s.client, startBlock, batchSize)
+}
+
+// rotateAfterRefusal moves the first-copy provider on: the batch it served
+// was refused (a hole, a broken link, or a disagreement), so the next attempt
+// asks someone else.
+func (s *Streamer) rotateAfterRefusal() {
+	if n := len(s.providers); n >= 2 {
+		s.firstIdx = (s.firstIdx + 1) % n
+	}
+}
+
+// fetchFromProviders asks the providers in order from index begin, skipping
+// index exclude, at most maxTries of them, and returns the first answer that
+// is not empty (and, when want > 0, has exactly want blocks) with the index of
+// the provider that gave it (-1 if none did). Like hivego's failover, only a
+// failed or unusable answer moves on to the next provider.
+func (s *Streamer) fetchFromProviders(begin int, startBlock, batchSize uint64, exclude int, want int, maxTries int) ([]hivego.Block, int, error) {
+	n := len(s.providers)
+	tries := 0
+	var lastErr error
+	for i := 0; i < n && tries < maxTries; i++ {
+		idx := ((begin+i)%n + n) % n
+		if idx == exclude {
+			continue
+		}
+		tries++
+		blocks, err := s.awaitBlockRange(s.providers[idx], startBlock, batchSize)
+		if err == nil && len(blocks) > 0 && (want == 0 || len(blocks) == want) {
+			return blocks, idx, nil
+		}
+		if err == nil {
+			err = fmt.Errorf("provider %d returned %d blocks", idx, len(blocks))
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no other provider to ask")
+	}
+	return make([]hivego.Block, 0), -1, lastErr
+}
+
+func (s *Streamer) awaitBlockRange(client BlockClient, startBlock, batchSize uint64) ([]hivego.Block, error) {
 	p := promise.New(func(resolve func([]hivego.Block), reject func(error)) {
-		blocks, err := s.client.GetBlockRange(int(startBlock), int(batchSize))
+		blocks, err := client.GetBlockRange(int(startBlock), int(batchSize))
 		if err != nil {
 			reject(err)
 			return
@@ -840,4 +968,173 @@ func (s *Streamer) StartBlock() uint64 {
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
 	return *s.startBlock
+}
+
+// validateBatch checks that blocks is exactly the contiguous, linked run that
+// starts at startBlock: block numbers startBlock, startBlock+1, ... with no
+// hole; each block's `previous` is the id of the one before it, and the first
+// one's `previous` is the stored id of startBlock-1 when that block is stored
+// (skipped when a provider leaves `previous` empty: the contiguity check is
+// the one that cannot be bypassed); and every block carries one transaction
+// id per transaction.
+//
+// It cannot detect a provider that forges a whole consistent chain of its own
+// (that needs the witness signature or a second provider, design 10c option
+// 2/3, owner decision); it does make one omitted, reordered or altered block
+// fail instead of being silently skipped or crash-looping the node.
+func (s *Streamer) validateBatch(startBlock uint64, blocks []hivego.Block) error {
+	prevId := ""
+	if startBlock > 0 && s.hiveBlocks != nil {
+		if prev, err := s.hiveBlocks.GetBlock(startBlock - 1); err == nil {
+			prevId = prev.BlockID
+		}
+	}
+	for i, b := range blocks {
+		want := startBlock + uint64(i)
+		if uint64(b.BlockNumber) != want {
+			return fmt.Errorf("block %d of the batch is #%d, want #%d (a hole or a reorder)", i, b.BlockNumber, want)
+		}
+		if prevId != "" && b.Previous != "" && b.Previous != prevId {
+			return fmt.Errorf("block #%d previous=%s, but block #%d is %s (not linked)", want, b.Previous, want-1, prevId)
+		}
+		if len(b.TransactionIds) != len(b.Transactions) {
+			return fmt.Errorf("block #%d has %d transactions but %d transaction ids", want, len(b.Transactions), len(b.TransactionIds))
+		}
+		prevId = b.BlockID
+	}
+	return nil
+}
+
+// CrossCheckMaxUnavailable: consecutive batches whose second-provider fetches
+// all fail (crossCheckFetchTries each) before a batch is accepted on one
+// provider alone. 7 x 3 tries keeps the same ~21-fetch budget as the old 20 x 1
+// (about 3.5 min when every other provider times out at the 10 s await), so the
+// stall when every other provider is down did not grow; a provider that
+// answers but DISAGREES never counts toward it.
+var CrossCheckMaxUnavailable = 7
+
+// crossCheckFetchTries: second-provider fetches per batch before the batch
+// counts as unconfirmed (each fetch rotates to the next provider).
+var crossCheckFetchTries = 3
+
+// CrossCheckEnabled turns the second-provider check on (H4). Off in in-process
+// tests that use a single mock provider; production and devnet (several
+// hived / one hived, which agrees with itself) keep it on.
+var CrossCheckEnabled = true
+
+// crossCheckBatch re-fetches the batch from the next provider when it carries
+// Magi operations and compares block ids, transaction ids and the Magi
+// operations themselves. Returns ok=false to make the caller retry.
+func (s *Streamer) crossCheckBatch(startBlock uint64, blocks []hivego.Block) (bool, error) {
+	if !CrossCheckEnabled || !s.batchHasMagiOps(blocks) {
+		return true, nil
+	}
+	// Mainnet-conditions check (owner rule 11-28; measured that day: one of
+	// the five listed providers dead, one at ~6 s): a single failed second
+	// fetch used to fail the whole batch (re-fetched after a 1 s backoff), so
+	// a dead provider in the rotation cost about one batch in five. Each call
+	// rotates to the next provider, so try up to crossCheckFetchTries in a row
+	// and take the first FULL answer. Only a fetch FAILURE moves on; an answer
+	// that disagrees is never shopped around (it fails the batch below).
+	var second []hivego.Block
+	var err error
+	switch {
+	case len(s.providers) == 1:
+		// One API configured: asking it again only gets the same answer.
+		return true, nil
+	case len(s.providers) >= 2 && s.servedBy > 0:
+		// A DIFFERENT provider than the one that served this copy, chosen here,
+		// not by the shared client's rotation.
+		var idx int
+		second, idx, err = s.fetchFromProviders(s.confirmIdx, startBlock, uint64(len(blocks)), s.servedBy-1, len(blocks), crossCheckFetchTries)
+		if idx >= 0 {
+			s.confirmIdx = idx
+		}
+	default:
+		for try := 0; try < crossCheckFetchTries; try++ {
+			second, err = s.awaitBlockRange(s.client, startBlock, uint64(len(blocks)))
+			if err == nil && len(second) == len(blocks) {
+				break
+			}
+		}
+	}
+	if err != nil || len(second) != len(blocks) {
+		s.crossCheckUnavailable++
+		if s.crossCheckUnavailable >= CrossCheckMaxUnavailable {
+			vlog.Error("H4: no second provider could confirm this batch; accepting it on ONE provider (degraded)", "startBlock", startBlock, "attempts", s.crossCheckUnavailable, "err", err)
+			s.crossCheckUnavailable = 0
+			return true, nil
+		}
+		if err == nil {
+			err = fmt.Errorf("second provider returned %d blocks, want %d", len(second), len(blocks))
+		}
+		return false, err
+	}
+	s.crossCheckUnavailable = 0
+	if why := s.compareCopies(blocks, second); why != nil {
+		// A disagreement moves BOTH providers on, so the next attempt pairs two
+		// different ones: a liar can neither keep serving the first copy nor
+		// keep vetoing the confirmation of honest copies.
+		s.rotateAfterRefusal()
+		if n := len(s.providers); n >= 2 {
+			s.confirmIdx = (s.confirmIdx + 1) % n
+		}
+		return false, why
+	}
+	return true, nil
+}
+
+// compareCopies reports how two copies of a batch disagree on block ids,
+// transaction ids or Magi operations (nil when they agree).
+func (s *Streamer) compareCopies(blocks, second []hivego.Block) error {
+	for i := range blocks {
+		a, b := blocks[i], second[i]
+		if a.BlockID != b.BlockID {
+			return fmt.Errorf("block #%d: providers disagree on the block id (%s vs %s)", a.BlockNumber, a.BlockID, b.BlockID)
+		}
+		if strings.Join(a.TransactionIds, ",") != strings.Join(b.TransactionIds, ",") {
+			return fmt.Errorf("block #%d: providers disagree on the transaction ids", a.BlockNumber)
+		}
+		if len(a.Transactions) != len(b.Transactions) {
+			return fmt.Errorf("block #%d: providers disagree on the transaction count", a.BlockNumber)
+		}
+		for t := range a.Transactions {
+			if !s.txHasMagiOps(a.Transactions[t], uint64(a.BlockNumber)) && !s.txHasMagiOps(b.Transactions[t], uint64(b.BlockNumber)) {
+				continue
+			}
+			ja, _ := json.Marshal(a.Transactions[t].Operations)
+			jb, _ := json.Marshal(b.Transactions[t].Operations)
+			if string(ja) != string(jb) {
+				return fmt.Errorf("block #%d tx %d: providers disagree on its operations", a.BlockNumber, t)
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Streamer) batchHasMagiOps(blocks []hivego.Block) bool {
+	for _, b := range blocks {
+		for _, tx := range b.Transactions {
+			if s.txHasMagiOps(tx, uint64(b.BlockNumber)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// txHasMagiOps runs the streamer's own filters (the ones storeBlocks uses) on
+// a scratch BlockParams.
+func (s *Streamer) txHasMagiOps(tx hivego.Transaction, height uint64) bool {
+	for _, op := range tx.Operations {
+		if len(op.Type) > 10 && op.Type[len(op.Type)-10:] == "_operation" {
+			op.Type = op.Type[:len(op.Type)-10]
+		}
+		for _, f := range s.filters {
+			if f(op, &BlockParams{BlockHeight: height}) {
+				return true
+			}
+		}
+	}
+	return false
 }

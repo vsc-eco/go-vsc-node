@@ -1859,6 +1859,25 @@ func (dispatcher *BaseDispatcher) HandleP2P(input []byte, fromStr string, isBrcs
 	dispatcher.processing.Add(1)
 	go func() {
 		defer dispatcher.processing.Add(-1)
+		// TSS-SIGN-UPDATE-NORECOVER-1 (row 8, fuzz-proven): this goroutine had
+		// no recover, so one malformed message from a committee member that
+		// makes tss-lib panic killed the WHOLE node process on every honest
+		// party of the sign/keygen session (withdrawals and rotations stop).
+		// Same handling as the reshare path (N-L4, ReshareDispatcher.HandleP2P):
+		// recover, log with the stack, and do NOT route it to recordTssError.
+		// A panic happens only on the nodes that received this message, so an
+		// ErrorResult there while the rest time out would split the culprit
+		// sets and the blame CID (repo CLAUDE.md, SSID-BLAME-FIX). The message
+		// is treated as never received: the session proceeds or reaches the
+		// shared timeout, exactly as for a dropped message. No party list,
+		// Serialize() input or CID changes (TSS checks 1-5 in the fix note).
+		defer func() {
+			if r := recover(); r != nil {
+				log.Error("panic recovered in party UpdateFromBytes (sign/keygen)",
+					"sessionId", dispatcher.sessionId, "from", fromStr,
+					"panic", r, "stack", string(debug.Stack()))
+			}
+		}()
 		ok, err := dispatcher.party.UpdateFromBytes(input, from, isBrcst)
 
 		log.Trace("update party", "ok", ok, "inputLen", len(input), "from", from.Id)

@@ -252,7 +252,11 @@ func main() {
 				}
 			}
 		}
-		streamerPlugin = streamer.NewStreamer(hiveRpcClient, hiveBlocks, filters, vFilters, &stBlock) // optional starting block #
+		st := streamer.NewStreamer(hiveRpcClient, hiveBlocks, filters, vFilters, &stBlock) // optional starting block #
+		// H4: one client per distinct Hive API, so the streamer can take the
+		// confirming copy of a batch from a provider other than the first.
+		st.SetProviders(streamerProviders(hiveURIs, sysConfig.HiveChainId()))
+		streamerPlugin = st
 		log.Info("block source", "source", "hive_api")
 	}
 

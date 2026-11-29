@@ -67,7 +67,17 @@ func (r *liveContractStateKeyReader) ReadStateKey(contractID string, blockHeight
 	if r == nil || r.contractState == nil || r.da == nil {
 		return nil, false
 	}
-	output, err := r.contractState.GetLastOutput(contractID, blockHeight)
+	// GEOMETRY-READERR-1 (row 44): strict read, fail-stop on a transient
+	// error; absent / undecodable = "key absent", as before.
+	var output contracts.ContractOutput
+	var err error
+	blockingRetry("contractState.GetLastOutputStrict("+contractID+") [geometry]", func() error {
+		output, err = r.contractState.GetLastOutputStrict(contractID, blockHeight)
+		if err != nil && !isDeterministicReadMiss(err) {
+			return err
+		}
+		return nil
+	})
 	if err != nil || output.StateMerkle == "" {
 		return nil, false
 	}

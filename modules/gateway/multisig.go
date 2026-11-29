@@ -28,6 +28,7 @@ import (
 	"vsc-node/modules/db/vsc/witnesses"
 	blockconsumer "vsc-node/modules/hive/block-consumer"
 	libp2p "vsc-node/modules/p2p"
+	"vsc-node/modules/p2p/admission"
 	stateEngine "vsc-node/modules/state-processing"
 
 	"github.com/chebyrash/promise"
@@ -71,7 +72,12 @@ type MultiSig struct {
 
 	bh uint64
 
-	electionPeerIDs   atomic.Pointer[map[string]bool]
+	electionPeerIDs atomic.Pointer[map[string]bool]
+	// witnessPeerIDs: peer ids of every registered witness (NEW-GW-5 gate on
+	// sign_response; see p2p.go ValidateMessage). Rebuilt every ACTION_INTERVAL.
+	witnessPeerIDs atomic.Pointer[map[string]bool]
+	// sigRespSeen admits one sign_response per author per txId (NEW-GW-5).
+	sigRespSeen       *admission.Seen
 	lastElectionEpoch uint64
 
 	// leading counts the rotation / actions / fr-sync rounds this node is leading
@@ -140,6 +146,7 @@ func (ms *MultiSig) deleteMsgChan(txId string) {
 	ms.msgMu.Lock()
 	delete(ms.msgChan, txId)
 	ms.msgMu.Unlock()
+	sigRespSeen.Forget(txId)
 }
 
 func (ms *MultiSig) Start() *promise.Promise[any] {
@@ -220,17 +227,38 @@ func (ms *MultiSig) BlockTick(bh uint64, headHeight *uint64) {
 	}
 
 	if ms.electionPeerIDs.Load() == nil || bh%ACTION_INTERVAL == 0 {
+		// Rebuilt every ACTION_INTERVAL, not only when the epoch changes, so a
+		// member whose node re-announced a new peer id mid-epoch is admitted
+		// again within a minute (sign_request AND, since NEW-GW-5,
+		// sign_response depend on this map). A witness read error keeps the
+		// previous map rather than storing one with that member missing.
 		election, err := ms.electionDb.GetElectionByHeight(bh)
-		if err == nil && election.Epoch != ms.lastElectionEpoch {
+		if err == nil {
 			peerIDs := make(map[string]bool, len(election.Members))
+			readErr := false
 			for _, member := range election.Members {
-				w, _ := ms.witnessDb.GetWitnessAtHeight(member.Account, &bh)
+				w, werr := ms.witnessDb.GetWitnessAtHeight(member.Account, &bh)
+				if werr != nil {
+					readErr = true
+					break
+				}
 				if w != nil && w.PeerId != "" {
 					peerIDs[w.PeerId] = true
 				}
 			}
-			ms.electionPeerIDs.Store(&peerIDs)
-			ms.lastElectionEpoch = election.Epoch
+			if !readErr && (len(peerIDs) > 0 || ms.electionPeerIDs.Load() == nil) {
+				ms.electionPeerIDs.Store(&peerIDs)
+				ms.lastElectionEpoch = election.Epoch
+			}
+		}
+		if all, werr := ms.witnessDb.GetWitnessesAtBlockHeight(bh); werr == nil && len(all) > 0 {
+			wp := make(map[string]bool, len(all))
+			for _, w := range all {
+				if w.PeerId != "" {
+					wp[w.PeerId] = true
+				}
+			}
+			ms.witnessPeerIDs.Store(&wp)
 		}
 	}
 
@@ -621,6 +649,34 @@ func (ms *MultiSig) keyRotation(bh uint64) (signingPackage, error) {
 	}, nil
 }
 
+// settlementParity reports whether the gateway settlement-parity rules are in
+// force at this Hive block. 0 = INERT, so the batch is built exactly as before
+// until an operator pins a future height. Deterministic in bh, so every
+// cosigner that rebuilds the batch for the same bh reaches the same answer --
+// which is required, since they sign only on a matching txid.
+func (ms *MultiSig) settlementParity(bh uint64) bool {
+	if ms == nil || ms.sconf == nil {
+		return false
+	}
+	h := ms.sconf.ConsensusParams().GatewaySettlementParityHeight
+	return h > 0 && bh >= h
+}
+
+// withdrawRefundActive resolves WithdrawRefundActive from the election in force
+// at bh, the same source GatewayEqualWeightsActive uses. A read error reads as
+// inactive: that node then builds the pre-0.17 batch and simply does not match
+// its peers that tick (it does not co-sign; nothing is paid twice).
+func (ms *MultiSig) withdrawRefundActive(bh uint64) bool {
+	if ms == nil || ms.electionDb == nil {
+		return false
+	}
+	election, err := ms.electionDb.GetElectionByHeight(bh)
+	if err != nil {
+		return false
+	}
+	return consensusversion.WithdrawRefundActive(elections.ResultVersion(election))
+}
+
 func (ms *MultiSig) executeActions(bh uint64) (signingPackage, error) {
 	if bh%ACTION_INTERVAL != 0 {
 		return signingPackage{}, errors.New("invalid slot")
@@ -653,17 +709,95 @@ func (ms *MultiSig) executeActions(bh uint64) (signingPackage, error) {
 	stakeTxCount := 0
 	unstakeTxCount := 0
 	executedOps := make([]string, 0)
+
+	// C (gated): executedOps becomes the vsc.actions header's ops list, and
+	// settlement marks every id in it "complete". The id used to be appended
+	// BEFORE the skip guards below, so a withdrawal the gateway deliberately did
+	// NOT pay still settled as paid -- and because the user's L2 debit already
+	// happened at withdrawal time, that is value gone with nothing left pending
+	// and nothing to retry. The opposite failure to the double-pay, same cause:
+	// the header did not say what actually happened.
+	//
+	// Strictly consensus-affecting, hence the height gate: it changes the
+	// header's CONTENTS, and executedOps POSITIONS are the bit indexes of the
+	// ClearedOps bitmap below (bs.SetBit(&bs, idx, 1)), so a mixed fleet would
+	// compute different cleared sets, different txids, and payouts would stall
+	// until it converged. 0 = INERT everywhere today; see
+	// params.ConsensusParams.GatewaySettlementParityHeight.
+	//
+	// Latent, not live: the only non-"hive:" destination ledgerSession.Withdraw
+	// will mint is eth:/did:pkh: for assets eth and usdc, which are not
+	// core-ledger assets (ledger/types.go: hive, hive_consensus, hbd,
+	// hbd_savings), so GetBalance returns 0 and the withdrawal is refused for
+	// insufficient balance before any action exists. It arms itself the moment
+	// anything credits eth or usdc in the core ledger.
+	settlementParity := ms.settlementParity(bh)
+
+	// NEW-GW-2 (F04, row 11): Hive applies a transaction all or nothing, so one
+	// transfer it refuses (a destination that does not exist or that Hive's
+	// name rule rejects, a memo over its limit) failed the WHOLE batch, and
+	// because the same oldest actions are selected every tick, every later
+	// payout with it (devnet-proven 11-10: one 0.001 HBD withdrawal froze all
+	// Hive payouts). Each withdrawal is now checked against what Hive accepts.
+	// One that can NEVER be paid is settled in the header without a transfer
+	// (its amount stays in the gateway wallet; the WARN names it for a manual
+	// refund), so it can never hold the queue. That is today's settlement of a
+	// skipped withdrawal, so it needs no gate, and on a batch with nothing
+	// unpayable the header and the transfers are byte-identical to before.
+	destinationExists := ms.hiveDestinationsExist(actions)
+	transferBytes := 0
+	deferWithdrawals := false
+	// settleUnpaid lists a withdrawal that will never be paid. Pre-parity every
+	// id is already listed (appended at the top of the loop, as before).
+	settleUnpaid := func(id string) {
+		if settlementParity {
+			executedOps = append(executedOps, id)
+		}
+	}
+	// 0.17.0 (WithdrawRefundActive; row 11 funds policy + #329 C, owner 11-28):
+	// a withdrawal Hive can never pay is REFUNDED to its sender instead: listed
+	// under refunded_ops, never in ops, and credited back at ingest. Below the
+	// line nothing here changes.
+	refundActive := ms.withdrawRefundActive(bh)
+	refundedOps := make([]string, 0)
+	refund := func(id string) bool {
+		if !refundActive {
+			return false
+		}
+		refundedOps = append(refundedOps, id)
+		return true
+	}
+
 	for _, action := range actions {
 		// ops = append(ops, ms.createWithdrawOps(action)...)
 
-		executedOps = append(executedOps, action.Id)
+		if !settlementParity {
+			executedOps = append(executedOps, action.Id)
+		}
 		if action.Type == "withdraw" {
-			splitTo := strings.Split(action.To, ":")
-			net := splitTo[0]
-			to := splitTo[1]
+			// A destination with no ":" used to panic on splitTo[1] and take
+			// the whole gateway tick (and this node's block processing) down.
+			// Unreachable today -- every destination Withdraw mints is prefixed
+			// -- and ungated because a node that panics produces nothing, so
+			// refusing to panic cannot diverge from a node that never did.
+			net, to, hasNet := strings.Cut(action.To, ":")
+			if !hasNet {
+				log.Error("skipping withdraw action: destination has no network prefix",
+					"action", action.Id, "to", action.To, "refunded", refund(action.Id))
+				continue
+			}
 
 			//Safety protection against bad inputs if other protections fail
 			if net != "hive" {
+				// #329 C, kept as its author designed and tested it: under parity
+				// this action is NOT settled, stays pending and is reported by
+				// reconcilePendingActions. Open review point PR329-C-QUEUE (11-28):
+				// each such action holds one of the oldest-100 batch slots every
+				// tick, and 100 of them would freeze every payout; latent until
+				// eth/usdc are credited in the core ledger.
+				refunded := refund(action.Id)
+				log.Error("skipping withdraw action: destination is not a hive account; it will NOT be paid",
+					"action", action.Id, "to", action.To, "settled", !settlementParity && !refunded, "refunded", refunded)
 				continue
 			}
 			amt := action.Amount
@@ -678,8 +812,34 @@ func (ms *MultiSig) executeActions(bh uint64) (signingPackage, error) {
 					action.Asset,
 					"err",
 					err,
+					"refunded",
+					refund(action.Id),
 				)
 				continue
+			}
+			if why := hiveTransferUnpayable(to, action.Memo, destinationExists); why != "" {
+				if refund(action.Id) {
+					log.Warn("withdrawal cannot be paid on Hive: refunded to its sender",
+						"action", action.Id, "to", to, "amount", amtStr, "asset", action.Asset, "reason", why)
+				} else {
+					log.Warn("withdrawal cannot be paid on Hive: settled without a transfer, its amount stays in the gateway wallet",
+						"action", action.Id, "to", to, "amount", amtStr, "asset", action.Asset, "reason", why)
+					settleUnpaid(action.Id)
+				}
+				continue
+			}
+			// Size budget (parity only): a withdrawal that does not fit this
+			// batch waits for the next tick, in order, and is NOT listed, so it
+			// is not settled unpaid (#329 C's purpose). Pre-parity every id is
+			// already listed, so deferring there would settle it unpaid; the
+			// pre-parity batch is built as before.
+			if settlementParity {
+				size := hiveTransferOpSize(ms.sconf.GatewayWallet(), to, action.Memo)
+				if deferWithdrawals || transferBytes+size > maxBatchTransferBytes {
+					deferWithdrawals = true
+					continue
+				}
+				transferBytes += size
 			}
 			op := ms.hiveCreator.Transfer(
 				ms.sconf.GatewayWallet(),
@@ -690,15 +850,24 @@ func (ms *MultiSig) executeActions(bh uint64) (signingPackage, error) {
 			)
 
 			ops = append(ops, op)
+			if settlementParity {
+				executedOps = append(executedOps, action.Id)
+			}
 		}
 
 		if action.Type == "stake" {
 			stakeBal += uint64(action.Amount)
 			stakeTxCount += 1
+			if settlementParity {
+				executedOps = append(executedOps, action.Id)
+			}
 		}
 		if action.Type == "unstake" {
 			unstakeBal += uint64(action.Amount)
 			unstakeTxCount += 1
+			if settlementParity {
+				executedOps = append(executedOps, action.Id)
+			}
 		}
 	}
 
@@ -764,21 +933,25 @@ func (ms *MultiSig) executeActions(bh uint64) (signingPackage, error) {
 		clearedOps = append(clearedOps, action.Id)
 	}
 
-	bs := big.Int{}
-
-	for idx, id := range executedOps {
-		if slices.Contains(clearedOps, id) {
-			bs.SetBit(&bs, idx, 1)
+	// A refunded withdrawal is never also settled as paid. Pre-parity every id
+	// was listed at the top of the loop, so take the refunded ones out here,
+	// before the cleared_ops bit positions are computed.
+	if len(refundedOps) > 0 {
+		kept := executedOps[:0:0]
+		for _, id := range executedOps {
+			if !slices.Contains(refundedOps, id) {
+				kept = append(kept, id)
+			}
 		}
+		executedOps = kept
 	}
 
-	bsBytes := bs.Bytes()
-
-	b64Bytes := base64.RawStdEncoding.EncodeToString(bsBytes)
+	b64Bytes := encodeClearedOps(executedOps, clearedOps)
 
 	actionHeader := ChainAction{
-		Ops:        executedOps,
-		ClearedOps: b64Bytes,
+		Ops:         executedOps,
+		ClearedOps:  b64Bytes,
+		RefundedOps: refundedOps,
 	}
 
 	log.Verbose("ChainAction.ClearedOps", "b64", b64Bytes)
@@ -1178,4 +1351,30 @@ func New(
 
 		msgChan: make(map[string]chan *p2pMessage),
 	}
+}
+
+// sigRespSeen admits one sign_response per author per txId to the collector
+// (NEW-GW-5). Package-level: txIds are unique per batch, and a process runs
+// one gateway.
+var sigRespSeen = admission.NewSeen()
+
+// encodeClearedOps is the vsc.actions header's cleared_ops bitmap: bit idx set
+// when executedOps[idx] is a cleared (instant) unstake. The ingest decodes it
+// with base64.RawURLEncoding (ledger-system IndexActions), so it must be
+// encoded with the same alphabet. It used RawStdEncoding: from 8 adjacent set
+// bits the bitmap contains '/' or '+', the URL decoder fails (its error is
+// discarded) and returns no bytes or only a prefix, and a prefix shifts every
+// bit to a lower position. Unreachable so far: unstake action records carry
+// asset "hbd_savings" (ledger-system utils.go) while the clearing loop above
+// selects asset "hbd", so no bit is ever set and the bitmap is "" in both
+// alphabets. Same bytes on chain today; the trap is gone if clearing ever
+// starts selecting. Pinned by header_roundtrip_test.go.
+func encodeClearedOps(executedOps []string, clearedOps []string) string {
+	bs := big.Int{}
+	for idx, id := range executedOps {
+		if slices.Contains(clearedOps, id) {
+			bs.SetBit(&bs, idx, 1)
+		}
+	}
+	return base64.RawURLEncoding.EncodeToString(bs.Bytes())
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -169,5 +170,35 @@ func TestProveSender_ProbesTheContract(t *testing.T) {
 	bot.Chain.Name = "dash"
 	if bot.provesSenders() {
 		t.Fatal("a sibling chain proves senders")
+	}
+}
+
+// PROVESENDER-RC-GRIEF-1 (row 96d): below its RC reserve the bot does not send
+// a sender proof; the deposit waits for a later block (not dropped).
+func TestProveSender_WaitsBelowTheRcReserve(t *testing.T) {
+	bot, _, caller, gql, dep, _ := psSetup(t)
+	gql.accountRC = map[string]int64{bot.botEthDID.String(): int64(aboveCapReserve) - 1}
+	err := bot.proveSender(context.Background(), dep)
+	if !errors.Is(err, errProveSenderRcReserve) {
+		t.Fatalf("want the RC-reserve wait, got %v", err)
+	}
+	if len(caller.actions()) != 0 {
+		t.Fatal("a sender proof was sent below the RC reserve")
+	}
+	var buf bytes.Buffer
+	_ = dep.Serialize(&buf)
+	in := &MappingInputData{TxData: &VerificationRequest{RawTxB64: base64.StdEncoding.EncodeToString(buf.Bytes())},
+		Instructions: []string{"swap_to=did:pkh:eip155:1:0x00000000000000000000000000000000000000e2&swap_asset_out=eth&destination_chain=ETH"}}
+	bot.proveSenderBeforeMap(context.Background(), in)
+	if got := bot.pendingSenders.take(); len(got) != 1 {
+		t.Fatalf("the deposit was not kept for a later proof (pending %d)", len(got))
+	}
+	// At the reserve the proof goes out.
+	gql.accountRC = map[string]int64{bot.botEthDID.String(): int64(aboveCapReserve)}
+	if err := bot.proveSender(context.Background(), dep); err != nil {
+		t.Fatalf("at the reserve: %v", err)
+	}
+	if got := caller.actions(); len(got) != 1 || got[0] != "proveSender" {
+		t.Fatalf("calls %v, want one proveSender", got)
 	}
 }

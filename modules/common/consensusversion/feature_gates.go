@@ -1056,6 +1056,75 @@ func RcChargeCappedAtLimitActive(active Version) bool {
 	return Version0_15_0Active(active)
 }
 
+// V0_16_0 is the version line of the consensus bounds on what a block hands to
+// other nodes and on what a failed or nested call can start: the slot object
+// size bounds (SlotObjectSizeBoundActive), the wallet-transaction cap per block
+// (BlockL2TxCapActive), a failed transaction publishing no results
+// (FailedTxPublishesNoResultsActive) and the nested TSS key allowlist
+// (TssKeyAllowlistNestedActive). A line of its own, after 0.15.0, so a network
+// that already runs 0.15.0 switches these on at one agreed height when its
+// floor reaches 0.16.0; a network below 0.15 raises its floor once and takes
+// both lines together.
+//
+// Binaries announce this line from this batch on (version.go currentConsensus);
+// the rules on it are inert until the chain floor reaches it.
+var V0_16_0 = Version{Major: 0, Consensus: 16, NonConsensus: 0}
+
+// Version0_16_0Active reports whether the 0.16.0 line is in force given the
+// chain-active consensus version.
+func Version0_16_0Active(active Version) bool {
+	return active.MeetsConsensusMin(V0_16_0)
+}
+
+// SlotObjectSizeBoundActive (0.16.0) reports whether the objects a block hands
+// to other nodes are kept well under the size a node can fetch from a peer in
+// one message (go-libp2p's limit):
+//   - a contract's output for a block (its calls' return values, error
+//     messages and logs) at most params.MAX_CONTRACT_OUTPUT_BYTES: a call that
+//     would take it over fails, and a failed call's error message is cut to
+//     what still fits;
+//   - the block's ledger record (oplog) at most params.MAX_BLOCK_OPLOG_BYTES;
+//   - one stored contract value at most params.MAX_STATE_VALUE_BYTES and one
+//     key at most params.MAX_STATE_KEY_BYTES (a full directory shard holds 256
+//     keys).
+//
+// A node that did not build a block fetches these objects from its peers, so
+// keeping each within the message limit keeps every node able to fetch it.
+// Each bound changes which calls succeed, so it is consensus. Resolve `active`
+// at the transaction's own block height.
+func SlotObjectSizeBoundActive(active Version) bool {
+	return Version0_16_0Active(active)
+}
+
+// BlockL2TxCapActive (0.16.0) caps the wallet (L2) transactions one block
+// carries at params.MAX_BLOCK_L2_TXS: a producer takes no more, and a signer
+// refuses a block with more. Each transaction adds a fixed entry to the block
+// and to its ledger record, so the cap keeps those objects within the fetch
+// limit. Resolve `active` at the block's slot height.
+func BlockL2TxCapActive(active Version) bool {
+	return Version0_16_0Active(active)
+}
+
+// FailedTxPublishesNoResultsActive (0.16.0) reports whether a transaction that
+// fails publishes none of its calls' successful results, and whether applying
+// a block starts no TSS operation from a failed result. The invariant: a
+// reverted transaction's side effects (state, ledger, and the output its calls
+// produced) are all dropped together, so none of them outlives the revert.
+// Below the line the prior behaviour is kept, so settled history re-executes
+// identically. Resolve `active` at the transaction's block height
+// (ExecuteBatch) and at the block's height (ingesting its outputs).
+func FailedTxPublishesNoResultsActive(active Version) bool {
+	return Version0_16_0Active(active)
+}
+
+// TssKeyAllowlistNestedActive (0.16.0) reports whether a contract reached
+// through contracts.call is held to the TSS key-creation allowlist of the
+// transaction that called it, the same allowlist the top-level call is held
+// to. Below this line the nested context carried no allowlist.
+func TssKeyAllowlistNestedActive(active Version) bool {
+	return Version0_16_0Active(active)
+}
+
 // V0_17_0 is the 0.17.0 consensus line (DEPOSIT-REFUND-1). Binaries announce it
 // from the release that sets version.go currentConsensus to 17; every rule on it
 // is inert until the chain floor reaches it.
@@ -1074,6 +1143,170 @@ func Version0_17_0Active(active Version) bool {
 // apart from the failed call, so settled history re-executes to the same
 // balances. Resolve `active` at the deposit's block height.
 func FailedTxDepositRefundActive(active Version) bool {
+	return Version0_17_0Active(active)
+}
+
+// PullRequiresCallerActiveAuthActive (0.17.0, NEW-GW-3 POSTING-AUTH-DRAW)
+// reports whether a contract may pull a user account's balance (hive.draw /
+// transfer.allow intents) only when that account itself signed the
+// transaction with ACTIVE authority. Below the line PullBalance asked only that
+// SOME active signer be present, so a transaction carrying an unrelated active
+// key plus the victim's POSTING authority, with the victim as caller, moved the
+// victim's funds. Hive's own rule is that posting authority never moves funds,
+// and Magi's native vsc.transfer already requires the debited account in
+// required_auths. Pulls from a contract's own balance (nested calls, caller
+// "contract:...") are unchanged. It changes which calls succeed, so it is
+// consensus. Resolve `active` at the transaction's block height.
+func PullRequiresCallerActiveAuthActive(active Version) bool {
+	return Version0_17_0Active(active)
+}
+
+// TssHaltStrictActive (0.17.0, C-13 TSS-HALT-MISFIRE) reports whether a
+// vsc.tss_halt op must state `active` explicitly and name a known keyId.
+// Below the line an op that OMITTED `active` decoded as false and silently
+// UNHALTED, and keyId was matched exactly and case-sensitively, so "EVM" fell
+// through to the BTC branch: the emergency halt misfired in the emergency it
+// exists for. From the line such an op is refused (no flag changes) and keyId
+// is matched case-insensitively against "", "btc", "evm", "btc_solvency". It
+// changes what an op does, so it is consensus. Resolve `active` at the op's
+// block height.
+func TssHaltStrictActive(active Version) bool {
+	return Version0_17_0Active(active)
+}
+
+// ActionReportReplayGuardActive (0.17.0, REPORT-REPLAY-DOUBLE-CREDIT-1) reports
+// whether settling a vsc.actions report ignores an action that is already
+// complete and never re-writes a stake/unstake credit row that already exists.
+// Below the line IndexActions re-wrote `<id>#out` with the NEW report's height
+// whatever the action's status: a second report of the same id re-dated a row
+// the incremental balance snapshot had already absorbed, so it counted twice
+// (unbacked, withdrawable HBD; core-run-proven 0.15 + 0.16). THORChain marks an
+// observed tx done and ignores every later observation of it. It changes what
+// a report credits, so it is consensus. Resolve `active` at the report's block.
+func ActionReportReplayGuardActive(active Version) bool {
+	return Version0_17_0Active(active)
+}
+
+// ApplyCanonicalDedupActive (0.17.0, H7 TX-MALLEABILITY-1 / L2-DOUBLE-EXEC-1 /
+// NONCE-EQUAL-DOUBLE-1) reports whether block apply runs a signed L2
+// transaction at most once per block by its CONTENT: the in-block dedup key is
+// the CID of the canonical re-encoding (the bytes the signature is verified
+// over, OffchainTransaction.ToBlock), not the submitted CID, and a second
+// transaction with the same signer set and nonce in one block is skipped. The
+// decoder accepts non-canonical DAG-CBOR (a non-minimal integer, an
+// indefinite-length map) that re-canonicalises to the signed body, so one
+// signed transaction had several valid submitted CIDs and a rogue producer
+// could list two of them to run the victim's operation twice. Honest producers
+// never list either (they dedup by signer nonce), so this refuses nothing an
+// honest block carries. It changes which listed transactions run, so it is
+// consensus. Resolve `active` at the block's height.
+func ApplyCanonicalDedupActive(active Version) bool {
+	return Version0_17_0Active(active)
+}
+
+// NestedCallOverheadActive (0.17.0, EPHEM-SNAPSHOT-AMPLIFY-1 / H36) reports
+// whether every contracts.call is charged params.NESTED_CALL_OVERHEAD_GAS on
+// top of the callee's own gas. It changes what calls cost (and so which calls
+// fit their rc_limit), so it is consensus. Resolve `active` at the
+// transaction's block height.
+func NestedCallOverheadActive(active Version) bool {
+	return Version0_17_0Active(active)
+}
+
+// WithdrawHivePayableActive (0.17.0, NEW-GW-2 at admission) reports whether
+// vsc.withdraw refuses, up front, a HIVE/HBD withdrawal Hive could never pay: a
+// destination that fails hived's account-name rule, or a memo of 2048+ bytes or
+// not valid UTF-8. Below the line such a withdrawal was accepted (Magi's
+// HIVE_REGEX admits 2-character segments, and the memo was not checked), the
+// user's balance was debited, and the gateway's whole payout batch failed on
+// Hive. Refused here the user keeps the funds and gets an error. It changes
+// which withdrawals succeed, so it is consensus. Resolve `active` at the
+// withdrawal's block height.
+func WithdrawHivePayableActive(active Version) bool {
+	return Version0_17_0Active(active)
+}
+
+// WithdrawRefundActive (0.17.0, row 11 NEW-GW-2 funds + #329 C, owner 11-28:
+// "never lost, never stuck") reports whether a withdrawal the gateway can never
+// pay on Hive (no such account, a destination that is not a Hive account, an
+// amount it cannot format) is REFUNDED to its sender's Magi balance. The
+// gateway lists it under refunded_ops in the vsc.actions header and every node
+// credits it back when it ingests that header. Below the line it was settled as
+// paid with no transfer (its amount stayed in the gateway wallet) or, under
+// GatewaySettlementParityHeight, left pending for ever. It changes the header
+// and the ledger, so it is consensus: the gateway resolves it from the election
+// at the batch height, the ingest at the header's block height.
+func WithdrawRefundActive(active Version) bool {
+	return Version0_17_0Active(active)
+}
+
+// DelegatedUnstakeHoldActive (0.17.0, SC-09 / DELEG-HOLD-1) reports whether a
+// consensus_unstake payout's release-time holds (the bond-locked retiring
+// member hold and the POA exit-halt) apply to the BONDED NODE of a
+// delegated-era record. Delegated-era unstake records (0.5.0 on, every
+// unstake on mainnet today, self-unstakes included) carry Params {epoch,
+// node} and no "from", and the holds read only "from", so at release time
+// nothing was ever held: the request-time refusal alone (POA-5) could be
+// beaten by unstaking while comfortably seated, the ordering the hold exists
+// to close. It changes which payouts are released at a slot, so it is
+// consensus; resolve `active` at the slot's end height.
+func DelegatedUnstakeHoldActive(active Version) bool {
+	return Version0_17_0Active(active)
+}
+
+// StateKeySlashRefusedActive (0.17.0, NESTED-KEY-1) reports whether a contract
+// state write whose key contains "/" is refused. Such a key is stored as a
+// nested directory, and the state loader recognises a subdirectory only by the
+// protobuf codec while directory nodes are dag-pb, so after one slot every
+// nested key read as missing and the next write under the prefix dropped the
+// rest of it: silent state loss. No deployed contract in the repos writes such
+// a key. It changes which writes succeed, so it is consensus.
+func StateKeySlashRefusedActive(active Version) bool {
+	return Version0_17_0Active(active)
+}
+
+// TssContentSessionIdsActive (0.17.0, TSS-SESSION-IDX-SHIFT-1) reports whether
+// a TSS session is named by its CONTENT instead of its position in this node's
+// action list: sign-{bh}-m{sha256(msg)[:8] hex}-{keyId}, keygen-{bh}-{keyId},
+// reshare-{bh}-{keyId}, with identical actions in one tick run once. The list
+// is built per node and some entries are node-local skips (a FindKey read
+// error, a deferred reshare, the local queue), so one skip shifted the
+// position-based id of every LATER action on that node: those sessions
+// mismatched their peers', timed out, and WaitingFor blamed an honest node
+// (devnet-proven 11-25). The session id is also the tss-lib SessionNonce
+// (applySessionNonce -> SSID) and is inside every commitment's CID, so every
+// node must switch at one height. Resolve `active` from the version active at
+// the session height (TssMinimumConsensusVersion(bh)).
+func TssContentSessionIdsActive(active Version) bool {
+	return Version0_17_0Active(active)
+}
+
+// IntentLimitsStrictActive (0.17.0, INTENT-LIMIT-SCALE-1 / -OVERFLOW-UNLIMITED-1)
+// reports whether a transfer.allow limit for hive/hbd is read at the asset's own
+// 3 decimals (more fractional digits, or a `decimals` arg other than 3, allows
+// nothing) and an unparseable or overflowing limit allows nothing. Below the
+// line "10.0000" HBD allowed 100 HBD and an int64 overflow allowed everything.
+// It changes which pulls succeed, so it is consensus.
+func IntentLimitsStrictActive(active Version) bool {
+	return Version0_17_0Active(active)
+}
+
+// StakeSystemDestinationRefusedActive (0.17.0, FR-SYNC-SKEW-1) reports whether
+// vsc.stake_hbd / vsc.unstake_hbd refuse a system: destination, as transfers
+// always have. Below the line anyone could stake 0.001 HBD to
+// system:fr_balance and keep the gateway's reserve rebalance from running.
+// It changes which transactions succeed, so it is consensus.
+func StakeSystemDestinationRefusedActive(active Version) bool {
+	return Version0_17_0Active(active)
+}
+
+// DepositBehindOp0Active (0.17.0, H17 DEPOSIT-OP0-SKIP-1) reports whether a
+// gateway transfer at op 1 or later of a Hive transaction whose op 0 is an
+// account_update or a contract create / update is processed as an ordinary
+// deposit (the op-0 branch skipped the whole transaction, so it was credited
+// to nobody; an underpaid or HIVE contract fee the same). It changes ledger
+// state, so it is consensus.
+func DepositBehindOp0Active(active Version) bool {
 	return Version0_17_0Active(active)
 }
 
