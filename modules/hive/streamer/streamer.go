@@ -1145,6 +1145,16 @@ func (s *Streamer) compareCopies(blocks, second []hivego.Block) error {
 		if a.BlockID != b.BlockID {
 			return fmt.Errorf("block #%d: providers disagree on the block id (%s vs %s)", a.BlockNumber, a.BlockID, b.BlockID)
 		}
+		// C0-L4 (R1b, 12-01): the header fields the node stores from the first
+		// copy. Timestamp becomes a Magi tx's timestamp (contracts read it as
+		// block.timestamp); Witness feeds the HBD price-feed tracker's active
+		// witness set. The block id does not bind them here: the node never
+		// recomputes it from the header, so a provider could serve the honest
+		// id with a forged timestamp or witness. Honest APIs return identical
+		// headers (measured 12-01 on all 4 defaults, 50 blocks).
+		if a.Timestamp != b.Timestamp || a.Witness != b.Witness || a.Previous != b.Previous || a.TransactionMerkleRoot != b.TransactionMerkleRoot {
+			return fmt.Errorf("block #%d: providers disagree on the block header", a.BlockNumber)
+		}
 		if strings.Join(a.TransactionIds, ",") != strings.Join(b.TransactionIds, ",") {
 			return fmt.Errorf("block #%d: providers disagree on the transaction ids", a.BlockNumber)
 		}
