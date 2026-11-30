@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 	"vsc-node/lib/utils"
@@ -71,6 +72,54 @@ type P2PServer struct {
 	reachabilityStatus network.Reachability
 
 	bgCancel context.CancelFunc // cancels background goroutines on Stop()
+
+	// keyNodeMembers returns the peer IDs of the current and previous
+	// committee for the key-node gate (row 5c guard 1); set by the node's
+	// wiring, which holds the election and witness stores.
+	keyNodeMembers func() ([]string, error)
+}
+
+// SetKeyNodeMembersSource gives the key-node gate its committee peer IDs
+// (row 5c guard 1). Call before Start.
+func (p2ps *P2PServer) SetKeyNodeMembersSource(fn func() ([]string, error)) {
+	p2ps.keyNodeMembers = fn
+}
+
+// peerIDOf reads a base58 peer ID or a multiaddr ending in /p2p/<id>.
+func peerIDOf(s string) (peer.ID, error) {
+	s = strings.TrimSpace(s)
+	if pid, err := peer.Decode(s); err == nil {
+		return pid, nil
+	}
+	maddr, err := multiaddr.NewMultiaddr(s)
+	if err != nil {
+		return "", err
+	}
+	info, err := peer.AddrInfoFromP2pAddr(maddr)
+	if err != nil {
+		return "", err
+	}
+	return info.ID, nil
+}
+
+// refreshKeyNodeMembers loads the committee peer IDs into the gate.
+func (p2ps *P2PServer) refreshKeyNodeMembers() {
+	ids, err := p2ps.keyNodeMembers()
+	if err != nil {
+		log.Warn("p2p: key-node gate could not load the committee; keeping the previous set", "err", err)
+		return
+	}
+	parsed := make([]peer.ID, 0, len(ids))
+	for _, s := range ids {
+		if pid, err := peerIDOf(s); err == nil {
+			parsed = append(parsed, pid)
+		}
+	}
+	if len(parsed) == 0 {
+		return // keep the previous set (or stay open until the committee is known)
+	}
+	p2ps.connectionGater().setAllowedMembers(parsed)
+	log.Debug("p2p: key-node gate committee", "peers", len(parsed))
 }
 
 var _ aggregate.Plugin = &P2PServer{}
@@ -193,6 +242,21 @@ func (p2pServer *P2PServer) Init() error {
 	}
 	if nPeers > 0 || nSubnets > 0 {
 		log.Info("p2p: connection gater active", "blockedPeers", nPeers, "blockedSubnets", nSubnets)
+	}
+	// Row 5c guard 1: on a key-holding node that opts in, only known peers
+	// connect: the bootstrap peers, GateAllowPeers and the committee
+	// (refreshed from Start).
+	if p2pServer.config.Get().KeyNodeGate {
+		var static []peer.ID
+		for _, s := range append(append([]string{}, p2pServer.GetBootnodes()...), p2pServer.config.Get().GateAllowPeers...) {
+			if pid, err := peerIDOf(s); err == nil {
+				static = append(static, pid)
+			} else {
+				log.Warn("p2p: key-node gate: skipping malformed peer entry", "entry", s, "error", err)
+			}
+		}
+		gater.enableAllowMode(static)
+		log.Info("p2p: key-node gate on: only bootstrap, GateAllowPeers and committee peers may connect", "static", len(static))
 	}
 	// P2P-START-1: no connection in or out until Start. Gossipsub registers at the end
 	// of this Init and bitswap in the datalayer's Init; a peer that connects before
@@ -318,6 +382,11 @@ func (p2ps *P2PServer) Start() *promise.Promise[any] {
 	p2ps.cron.AddFunc("@every 5m", func() {
 		p2ps.connectRegisteredPeers()
 	})
+
+	if p2ps.config.Get().KeyNodeGate && p2ps.keyNodeMembers != nil {
+		p2ps.refreshKeyNodeMembers()
+		p2ps.cron.AddFunc("@every 1m", p2ps.refreshKeyNodeMembers)
+	}
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	p2ps.bgCancel = bgCancel
