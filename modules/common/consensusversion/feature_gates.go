@@ -1473,3 +1473,12 @@ func WasmAdmissionGuardActive(active Version) bool {
 func TxComputeBudgetActive(active Version) bool {
 	return Version0_19_0Active(active)
 }
+
+// ContractCodeBoundToProofActive (0.19.0, CONTRACT-CODE-UNBOUND-HALT-1) reports
+// whether vsc.create_contract and a code-changing vsc.update_contract must name
+// the storage proof's own CID as their code. Before, the proof was verified but
+// never compared with the code, so a contract could point at code nobody holds,
+// and its first call left every node waiting for that code with no deadline.
+func ContractCodeBoundToProofActive(active Version) bool {
+	return Version0_19_0Active(active)
+}

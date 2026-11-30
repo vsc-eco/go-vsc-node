@@ -263,6 +263,12 @@ func (tx *TxCreateContract) ExecuteTx(se *StateEngine) TxResult {
 			Ret:     "invalid contract code cid",
 		}
 	}
+	if consensusversion.ContractCodeBoundToProofActive(se.ActiveConsensusVersion(tx.Self.BlockHeight)) && !codeIsProven(cidz, &tx.StorageProof) {
+		return TxResult{
+			Success: false,
+			Ret:     "storage proof is not for the contract code",
+		}
+	}
 	go func() {
 		se.da.Get(cidz, &common_types.GetOptions{})
 	}()
@@ -491,6 +497,12 @@ func (tx *TxUpdateContract) ExecuteTx(se *StateEngine, hasFee bool) UpdateContra
 			return UpdateContractResult{
 				Success: false,
 				Err:     "invalid contract code cid",
+			}
+		}
+		if consensusversion.ContractCodeBoundToProofActive(se.ActiveConsensusVersion(tx.Self.BlockHeight)) && !codeIsProven(cidz, tx.StorageProof) {
+			return UpdateContractResult{
+				Success: false,
+				Err:     "storage proof is not for the contract code",
 			}
 		}
 		go func() {
@@ -1710,4 +1722,15 @@ func (d *applyDedup) admit(tx *OffchainTransaction) (bool, string) {
 		d.signerNonce[sn] = true
 	}
 	return true, ""
+}
+
+// codeIsProven reports whether the storage proof is for the contract's code:
+// the proof's CID equals the code CID (CONTRACT-CODE-UNBOUND-HALT-1, 0.19.0).
+// The proof's signers hold the bytes they signed, so a call can fetch the code.
+func codeIsProven(code cid.Cid, sp *StorageProof) bool {
+	if sp == nil {
+		return false
+	}
+	proven, err := cid.Decode(sp.Hash)
+	return err == nil && proven.Equals(code)
 }
