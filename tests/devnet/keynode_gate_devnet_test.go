@@ -36,6 +36,7 @@ func TestKeyNodeGateDevnet(t *testing.T) {
 	}
 	cfg := tssTestConfig()
 	cfg.Nodes = 4
+	cfg.LogLevel = "error,tss=trace,p2p=info" // the gate logs "key-node gate on" at info
 	cfg.GenesisNode = 4 // genesis = last node (DefaultConfig invariant)
 	d, ctx := startDevnet(t, cfg, 90*time.Minute)
 	t.Cleanup(func() {

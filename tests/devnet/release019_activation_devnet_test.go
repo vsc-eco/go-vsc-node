@@ -32,9 +32,10 @@ import (
 //   - nothing else moves: a TSS key created through a contract after the switch
 //     is generated; elections and reshares carry on.
 //
-// Every node takes Hive blocks from three APIs (drone twice, as two providers,
-// and the plain hived, which serves blocks but no account history), so every
-// Magi-op batch goes through the 0.19 cross-check on a live chain.
+// Every node takes Hive blocks from two providers, drone and the plain hived
+// (which serves blocks but no account history; "drone:9000/" is the same
+// provider as "drone:9000" and is folded into it), so every Magi-op batch goes
+// through the 0.19 cross-check on a live chain.
 //
 //	DEVNET_PREPARAMS_DIR=$HOME/.cache/magi-devnet-preparams DEVNET_FASTBLOCKS=1 \
 //	  PATH=$HOME/tinygo/bin:$PATH go test -v -run '^TestRelease019ActivationDevnet$' -timeout 120m ./tests/devnet/
