@@ -51,7 +51,7 @@ func TestRelease019ActivationDevnet(t *testing.T) {
 
 	cfg := tssTestConfig()
 	cfg.Nodes = 4
-	cfg.GenesisNode = 4 // genesis = last node (DefaultConfig invariant)
+	cfg.GenesisNode = 4     // genesis = last node (DefaultConfig invariant)
 	cfg.SkipFunding = false // witness HBD on L2: RC well above what the over-budget calls need
 	cp := cfg.SysConfigOverrides.ConsensusParams
 	cp.ConsensusVersionFloorMajor = 0
