@@ -14,6 +14,7 @@ import (
 	a "vsc-node/modules/aggregate"
 	"vsc-node/modules/db/vsc/contracts"
 	wasm_context "vsc-node/modules/wasm/context"
+	"vsc-node/modules/wasm/guard"
 	wasm_runtime "vsc-node/modules/wasm/runtime"
 	"vsc-node/modules/wasm/sdk"
 	sdkTypes "vsc-node/modules/wasm/sdk/types"
@@ -404,6 +405,10 @@ func registerImportV2(
 				// pass current gas usage into the execution context
 				eCtx := ctx.Value(wasm_context.WasmExecCtxKey).(wasm_context.ExecContextValue)
 				eCtx.SetGasUsage(vm.GetStatistics().GetTotalCost() + importGm.GetGasUsed())
+				if eCtx.TxComputeBudgetActive() {
+					// A nested call started by this host call gets what is left.
+					eCtx.SetInstrUsage(vm.GetStatistics().GetTotalCost())
+				}
 
 				res := executeImport(ctx, f.Name, args)
 
@@ -436,7 +441,15 @@ func registerImportV2(
 							} else {
 								*gas -= uint(res.Gas)
 							}
-							vm.GetStatistics().SetCostLimit(*gas)
+							// 0.19.0 (row 4): never past what is left of the call tree's
+							// instruction budget, which a nested call just drew from.
+							lim := *gas
+							if bc, ok := ctx.Value(wasm_context.WasmExecCtxKey).(wasm_context.ExecContextValue); ok && bc.TxComputeBudgetActive() {
+								if l := bc.InstrLimit(); l < lim {
+									lim = l
+								}
+							}
+							vm.GetStatistics().SetCostLimit(lim)
 							return res.Result
 						},
 					),
@@ -546,8 +559,23 @@ func (w *Wasm) Execute(
 	conf.SetStatisticsTimeMeasuring(true)
 
 	vm := wasmedge.NewVMWithConfig(conf)
-	vm.GetStatistics().SetCostLimit(gas)
+	// 0.19.0 (row 4): the VM stops at the call tree's remaining instruction
+	// budget when that is below the gas the payer's RC bought.
+	budgetCtx, _ := ctx.Value(wasm_context.WasmExecCtxKey).(wasm_context.ExecContextValue)
+	costLimit := gas
+	if budgetCtx != nil && budgetCtx.TxComputeBudgetActive() {
+		if l := budgetCtx.InstrLimit(); l < costLimit {
+			costLimit = l
+		}
+	}
+	vm.GetStatistics().SetCostLimit(costLimit)
 	defer vm.Release()
+	defer func() {
+		// The caller of a nested call deducts this VM's final cost (row 4).
+		if budgetCtx != nil && budgetCtx.TxComputeBudgetActive() {
+			budgetCtx.SetInstrUsage(vm.GetStatistics().GetTotalCost())
+		}
+	}()
 
 	type initResult struct {
 		mods []*wasmedge.Module
@@ -556,6 +584,21 @@ func (w *Wasm) Execute(
 	strCode := ctx.Value(wasm_context.WasmExecCodeCtxKey).(string)
 
 	code, _ := hex.DecodeString(strCode)
+
+	// 0.19.0 (row 5c): the module passes the pure-Go admission guard before
+	// WasmEdge (C++, in the process that holds the TSS shares) parses any of
+	// it. The refusal text is one of the guard's fixed reasons, so every node
+	// writes the same contract output; below 0.19.0 nothing changes.
+	if eCtx, ok := ctx.Value(wasm_context.WasmExecCtxKey).(wasm_context.ExecContextValue); ok && eCtx.WasmAdmissionGuardActive() {
+		if gerr := guard.Check(code); gerr != nil {
+			errStr := gerr.Error()
+			return wasm_types.WasmResultStruct{
+				Error:     &errStr,
+				ErrorCode: contracts.WASM_GUARD_REFUSED,
+				Gas:       vm.GetStatistics().GetTotalCost(),
+			}
+		}
+	}
 
 	retChan := make(chan wasm_types.WasmResultStruct, 1)
 	importGm := NewImportGasMeter()

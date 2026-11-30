@@ -1438,3 +1438,38 @@ func OpsGatedOnRcActive(active Version) bool {
 func FrozenRcCappedAtCeilingActive(active Version) bool {
 	return Version0_18_0Active(active)
 }
+
+// V0_19_0 is the 0.19.0 consensus line (row 5c, NATIVE-P2P-KEYSHARE-REACH-1):
+// the wasm admission guard. Binaries announce it from the release that sets
+// version.go currentConsensus to 19; the rule on it is inert until the chain
+// floor reaches it.
+var V0_19_0 = Version{Major: 0, Consensus: 19, NonConsensus: 0}
+
+// Version0_19_0Active reports whether the 0.19.0 line is in force given the
+// chain-active consensus version.
+func Version0_19_0Active(active Version) bool {
+	return active.MeetsConsensusMin(V0_19_0)
+}
+
+// WasmAdmissionGuardActive (0.19.0, row 5c) reports whether a contract module
+// must pass modules/wasm/guard before WasmEdge loads it: a call, a nested
+// contracts.call and a dry run all run the check, so a module the guard
+// refuses fails every call with WASM_GUARD_REFUSED and a fixed reason instead
+// of reaching the C++ loader. Every module live or queued on mainnet at 11-30
+// (95 codes) is admitted. Below the line nothing is checked, so settled
+// history re-executes unchanged.
+func WasmAdmissionGuardActive(active Version) bool {
+	return Version0_19_0Active(active)
+}
+
+// TxComputeBudgetActive (0.19.0, row 4 COMPUTE-SLOT-OVERRUN-1) reports whether
+// a contract call and every contract it reaches through contracts.call share
+// one instruction budget, params.MAX_TX_INSTR_COST. A nested call gets what is
+// left of its caller's budget and what it used comes off the caller's, the
+// way gas already flows. Before the line each VM was bounded only by the gas
+// the payer's RC bought, so a loop of nested calls multiplied a call's node
+// time. Exceeding the budget stops the call with GAS_LIMIT_HIT, as running out
+// of gas does.
+func TxComputeBudgetActive(active Version) bool {
+	return Version0_19_0Active(active)
+}

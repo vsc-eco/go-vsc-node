@@ -106,6 +106,16 @@ type contractExecutionContext struct {
 	sp1WorkPricing bool
 	// bigSwapAmounts: pendulum_apply_swap_fees takes big amounts (0.13.0).
 	bigSwapAmounts bool
+	// wasmAdmissionGuard: the module passes modules/wasm/guard before WasmEdge
+	// loads it (0.19.0, row 5c).
+	wasmAdmissionGuard bool
+	// Per-transaction compute budget (0.19.0, row 4): instrBudget is what this
+	// call tree may spend from here down, instrUsage this VM's own instruction
+	// cost so far, childInstr what its nested calls used.
+	computeBudget bool
+	instrBudget   uint
+	instrUsage    uint
+	childInstr    uint
 
 	// keyResharedActive gates TssGetKey's fifth field (consensus 0.11.0): "1"
 	// once the key has been reshared since the keygen that created it. Like
@@ -340,6 +350,67 @@ func WithBigSwapAmounts(active bool) Option {
 // BigSwapAmountsActive reports whether this execution takes big swap amounts.
 func (ctx *contractExecutionContext) BigSwapAmountsActive() bool {
 	return ctx.bigSwapAmounts
+}
+
+// WithWasmAdmissionGuard makes the module pass modules/wasm/guard before
+// WasmEdge loads it (consensus 0.19.0, consensusversion.WasmAdmissionGuardActive).
+func WithWasmAdmissionGuard(active bool) Option {
+	return func(ctx *contractExecutionContext) { ctx.wasmAdmissionGuard = active }
+}
+
+// WasmAdmissionGuardActive reports whether this execution runs the admission guard.
+func (ctx *contractExecutionContext) WasmAdmissionGuardActive() bool {
+	return ctx.wasmAdmissionGuard
+}
+
+// WithTxComputeBudget gives the call tree one instruction budget,
+// params.MAX_TX_INSTR_COST (consensus 0.19.0, consensusversion.TxComputeBudgetActive).
+func WithTxComputeBudget(active bool) Option {
+	return func(ctx *contractExecutionContext) {
+		ctx.computeBudget = active
+		if active {
+			ctx.instrBudget = params.MAX_TX_INSTR_COST
+		}
+	}
+}
+
+// withInstrBudget sets what is left of the caller's budget on a nested call.
+func withInstrBudget(n uint) Option {
+	return func(ctx *contractExecutionContext) { ctx.instrBudget = n }
+}
+
+// TxComputeBudgetActive reports whether this call tree shares one instruction budget.
+func (ctx *contractExecutionContext) TxComputeBudgetActive() bool {
+	return ctx.computeBudget
+}
+
+// InstrLimit is the instruction cost this VM may still reach: the budget less
+// what its nested calls used (never below zero).
+func (ctx *contractExecutionContext) InstrLimit() uint {
+	if ctx.childInstr >= ctx.instrBudget {
+		return 0
+	}
+	return ctx.instrBudget - ctx.childInstr
+}
+
+// SetInstrUsage records this VM's own instruction cost so far.
+func (ctx *contractExecutionContext) SetInstrUsage(n uint) {
+	ctx.instrUsage = n
+}
+
+// instrConsumed is what this call tree used: its own VM plus its nested calls.
+func (ctx *contractExecutionContext) instrConsumed() uint {
+	return ctx.instrUsage + ctx.childInstr
+}
+
+// childInstrBudget is what a nested call may spend: the budget less this VM's
+// own cost so far and what earlier nested calls used.
+func (ctx *contractExecutionContext) childInstrBudget() uint {
+	used := ctx.instrUsage + ctx.childInstr
+	if used >= ctx.instrBudget {
+		return 0
+	}
+	return ctx.instrBudget - used
 }
 
 // WithIoWriteRcCost sets the RC charged for each new stored byte of state
@@ -968,7 +1039,14 @@ func (ctx *contractExecutionContext) ContractCall(
 				// the rule exempts, but carry the flag so depth never changes it.
 				WithPullRequiresCallerActive(ctx.pullRequiresCallerActive),
 				WithNestedCallOverhead(ctx.nestedCallOverhead > 0),
-				WithStrictIntentLimits(ctx.strictIntentLimits))
+				WithStrictIntentLimits(ctx.strictIntentLimits),
+				// The callee's module is admitted by the same guard as the caller's:
+				// a nested call must not be a way around it.
+				WithWasmAdmissionGuard(ctx.wasmAdmissionGuard),
+				// One instruction budget for the whole call tree (row 4): the callee
+				// gets what is left of the caller's, as it gets what is left of its gas.
+				WithTxComputeBudget(ctx.computeBudget),
+				withInstrBudget(ctx.childInstrBudget()))
 
 			callPayload := payload
 			json.Unmarshal([]byte(payloadJson), &callPayload)
@@ -993,6 +1071,11 @@ func (ctx *contractExecutionContext) ContractCall(
 			}
 
 			res := w.Execute(wasmCtx, gasRemaining, method, callPayload, ct.Info.Runtime)
+			if ctx.computeBudget {
+				// What the callee's tree spent comes off this caller's budget,
+				// whether it succeeded or failed (it really executed).
+				ctx.childInstr += ctxValue.instrConsumed()
+			}
 			if res.Error != nil {
 				if tryMode {
 					// Roll back every state/ledger effect of the failed callee and
