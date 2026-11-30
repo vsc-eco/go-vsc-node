@@ -481,9 +481,10 @@ func (s *Streamer) Start() *promise.Promise[any] {
 }
 
 // ProviderCallTimeout bounds one Hive API call. hivego sets no HTTP timeout
-// (jsonrpc2client uses fasthttp's default client), so an API that holds a
-// request open, or a connection dropped mid-request, blocks the caller forever
-// (measured 11-30: still blocked after 150 s). Block ranges already had this
+// (jsonrpc2client uses fasthttp's default client): an API process that stays
+// alive and never answers blocks the caller indefinitely (measured 11-30:
+// still blocked after 150 s), and a dead or dropped connection only errors
+// when TCP keepalive gives up, about 2.5 min. Block ranges already had this
 // bound (awaitBlockRange, 10 s); virtual ops and the head poll did not, and
 // from 0.19 virtual ops are asked of a second provider too.
 var ProviderCallTimeout = 10 * time.Second
