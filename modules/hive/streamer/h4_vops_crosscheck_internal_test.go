@@ -189,3 +189,34 @@ func TestH4_VopsWithOneApiAreUnchanged(t *testing.T) {
 		t.Fatalf("single-API node changed: %v", err)
 	}
 }
+
+// emptyVops answers every virtual-op query with no ops and no error. hivego's
+// batch path (rpcExecBatchFast) never turns a JSON-RPC error reply into an
+// error, so this is what an API without account_history_api returns, and what
+// a provider that suppresses interest returns.
+type emptyVops struct{ vopsAPI }
+
+func (p *emptyVops) FetchVirtualOps(int, bool, bool) ([]hivego.VirtualOp, error) {
+	p.calls++
+	return nil, nil
+}
+
+// A provider answering "no interest" cannot drop real interest: with two honest
+// APIs the honest answer is stored; with only one honest API next to it the
+// block is held (fail closed, retried), never stored without the interest.
+func TestH4_EmptyVopsProviderCannotDropInterest(t *testing.T) {
+	empty := &emptyVops{}
+	s, rec := newVopsStreamer(empty)
+	s.SetProviders([]BlockClient{empty, &vopsAPI{mode: "honest"}, &vopsAPI{mode: "honest"}})
+	if _, err := storeUntil(s, 6); err != nil {
+		t.Fatalf("two honest APIs agree, the batch must store: %v", err)
+	}
+	if got := storedInterest(rec); len(got) != 1 || got[0] != "12" {
+		t.Fatalf("stored interest %v, want the honest [12]", got)
+	}
+	s2, rec2 := newVopsStreamer(empty)
+	s2.SetProviders([]BlockClient{empty, &vopsAPI{mode: "honest"}})
+	if _, err := storeUntil(s2, 20); err == nil || len(rec2.stored) != 0 {
+		t.Fatalf("stored without the second provider's agreement: %v %v", err, storedInterest(rec2))
+	}
+}
