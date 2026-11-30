@@ -2,7 +2,9 @@ package streamer
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	hiveblocks "vsc-node/modules/db/vsc/hive_blocks"
 
@@ -218,5 +220,81 @@ func TestH4_EmptyVopsProviderCannotDropInterest(t *testing.T) {
 	s2.SetProviders([]BlockClient{empty, &vopsAPI{mode: "honest"}})
 	if _, err := storeUntil(s2, 20); err == nil || len(rec2.stored) != 0 {
 		t.Fatalf("stored without the second provider's agreement: %v %v", err, storedInterest(rec2))
+	}
+}
+
+// silentVops holds every virtual-op request open and never answers, like an
+// API whose connection dropped mid-request (hivego has no HTTP timeout).
+type silentVops struct {
+	vopsAPI
+	release chan struct{}
+	heads   atomic.Int32
+}
+
+func (p *silentVops) FetchVirtualOps(int, bool, bool) ([]hivego.VirtualOp, error) {
+	p.calls++
+	<-p.release
+	return nil, context.Canceled
+}
+
+func (p *silentVops) GetDynamicGlobalProps() ([]byte, error) {
+	p.heads.Add(1)
+	<-p.release
+	return nil, context.Canceled
+}
+
+// returnsWithin fails the test if f has not returned within d.
+func returnsWithin(t *testing.T, d time.Duration, what string, f func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() { f(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(d):
+		t.Fatalf("%s: still blocked after %v (a silent Hive API froze the node)", what, d)
+	}
+}
+
+// Mainnet conditions (owner 11-30): an API that never answers must not freeze
+// block ingestion. With two other APIs the virtual ops are still confirmed; on a
+// single-API node the batch fails and is retried instead of hanging; the head
+// poll gives up and backs off.
+func TestH4_SilentApiDoesNotFreezeTheNode(t *testing.T) {
+	old := ProviderCallTimeout
+	ProviderCallTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { ProviderCallTimeout = old })
+	silent := &silentVops{release: make(chan struct{})}
+	t.Cleanup(func() { close(silent.release) })
+
+	s, rec := newVopsStreamer(silent)
+	s.SetProviders([]BlockClient{silent, &vopsAPI{mode: "honest"}, &vopsAPI{mode: "honest"}})
+	returnsWithin(t, 5*time.Second, "virtual ops with a silent API among three", func() {
+		if _, err := storeUntil(s, 6); err != nil {
+			t.Errorf("two answering APIs, the batch must store: %v", err)
+		}
+	})
+	if got := storedInterest(rec); len(got) != 1 || got[0] != "12" {
+		t.Fatalf("stored interest %v, want [12]", got)
+	}
+
+	s1, rec1 := newVopsStreamer(silent)
+	returnsWithin(t, 5*time.Second, "virtual ops on a single silent API", func() {
+		if _, err := storeUntil(s1, 2); err == nil || len(rec1.stored) != 0 {
+			t.Errorf("a single silent API: want an error and nothing stored, got %v", err)
+		}
+	})
+
+	// The head tracker keeps polling (and backing off) instead of hanging on
+	// its first call.
+	oldPoll := HeadBlockCheckPollIntervalBeforeFirstUpdate
+	HeadBlockCheckPollIntervalBeforeFirstUpdate = 50 * time.Millisecond
+	t.Cleanup(func() { HeadBlockCheckPollIntervalBeforeFirstUpdate = oldPoll })
+	ctx, cancel := context.WithCancel(context.Background())
+	st := &Streamer{client: silent, ctx: ctx}
+	go st.trackHeadHeight()
+	time.Sleep(1500 * time.Millisecond)
+	cancel()
+	if n := silent.heads.Load(); n < 2 {
+		t.Fatalf("head poll asked the silent API %d time(s) in 1.5 s: it hung on the first call", n)
 	}
 }

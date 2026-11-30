@@ -480,6 +480,41 @@ func (s *Streamer) Start() *promise.Promise[any] {
 	)
 }
 
+// ProviderCallTimeout bounds one Hive API call. hivego sets no HTTP timeout
+// (jsonrpc2client uses fasthttp's default client), so an API that holds a
+// request open, or a connection dropped mid-request, blocks the caller forever
+// (measured 11-30: still blocked after 150 s). Block ranges already had this
+// bound (awaitBlockRange, 10 s); virtual ops and the head poll did not, and
+// from 0.19 virtual ops are asked of a second provider too.
+var ProviderCallTimeout = 10 * time.Second
+
+// boundedCall runs one provider call and gives up after ProviderCallTimeout.
+// A call that never returns leaks its goroutine; fasthttp caps open
+// connections per host (512), after which calls to that host fail at once.
+func boundedCall[T any](ctx context.Context, call func() (T, error)) (T, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	type result struct {
+		v   T
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		v, err := call()
+		ch <- result{v, err}
+	}()
+	tctx, cancel := context.WithTimeout(ctx, ProviderCallTimeout)
+	defer cancel()
+	select {
+	case r := <-ch:
+		return r.v, r.err
+	case <-tctx.Done():
+		var zero T
+		return zero, fmt.Errorf("hive api call gave up: %w", tctx.Err())
+	}
+}
+
 func updateHead(bc BlockClient) (uint64, error) {
 	props, err := bc.GetDynamicGlobalProps()
 	if err != nil {
@@ -516,7 +551,7 @@ func (s *Streamer) trackHeadHeight() {
 				// unlock immediately since we're not in a nested goroutine
 				updateLock.Unlock()
 
-				head, err := updateHead(s.client)
+				head, err := boundedCall(s.ctx, func() (uint64, error) { return updateHead(s.client) })
 				if err != nil {
 					vlog.Error("failed to update head height", "err", err)
 
@@ -1168,7 +1203,7 @@ func (s *Streamer) txHasMagiOps(tx hivego.Transaction, height uint64) bool {
 func (s *Streamer) fetchVirtualOpsConfirmed(block int) ([]hivego.VirtualOp, error) {
 	n := len(s.providers)
 	if n < 2 {
-		return s.client.FetchVirtualOps(block, true, false)
+		return boundedCall(s.ctx, func() ([]hivego.VirtualOp, error) { return s.client.FetchVirtualOps(block, true, false) })
 	}
 	first, i1, err := s.fetchVopsFrom(s.vopsIdx, -1, block, n)
 	if err != nil {
@@ -1199,7 +1234,8 @@ func (s *Streamer) fetchVopsFrom(begin, exclude, block, maxTries int) ([]hivego.
 			continue
 		}
 		tries++
-		ops, err := s.providers[idx].FetchVirtualOps(block, true, false)
+		p := s.providers[idx]
+		ops, err := boundedCall(s.ctx, func() ([]hivego.VirtualOp, error) { return p.FetchVirtualOps(block, true, false) })
 		if err == nil {
 			return ops, idx, nil
 		}
