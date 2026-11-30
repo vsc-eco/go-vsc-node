@@ -153,6 +153,15 @@ func TestRelease019ActivationDevnet(t *testing.T) {
 	}
 	t.Log("[019] floor at 0.19 on every node")
 
+	// From 0.19 a contract's code must be the CID its storage proof signed
+	// (CONTRACT-CODE-UNBOUND-HALT-1): the official deployer still deploys, and
+	// the new contract runs.
+	probe019 := deploy(probeWasm, "budget-probe-019")
+	if o := callEverywhere(t, d, ctx, 2, probe019, "spin", fmt.Sprint(spinUnder), 3_000); !o.Ok {
+		t.Fatalf("0.19: a contract deployed by the official deployer after the switch failed its first call: %+v", o)
+	}
+	t.Logf("[019] deployed and called %s at 0.19", probe019)
+
 	post := run("0.19", after)
 	for _, name := range []string{"one call ~1.5x the budget", "4 nested calls ~2x the budget"} {
 		o := post[name]
