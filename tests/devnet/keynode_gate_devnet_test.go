@@ -23,13 +23,14 @@ import (
 //   - a peer that is neither a committee member nor a bootstrap peer is refused
 //     by every gated node, and still accepted by the open one (and by node 1
 //     before its gate was on, so the refusal is the gate's);
+//
 //   - the gated witnesses keep the network running: blocks, an election, a
 //     reshare that names all four members, a contract deploy whose storage
 //     proof is collected over gossip with a gated node serving GraphQL, and a
 //     new TSS key generated through that contract.
 //
-//	DEVNET_PREPARAMS_DIR=$HOME/.cache/magi-devnet-preparams DEVNET_FASTBLOCKS=1 \
-//	  go test -v -run '^TestKeyNodeGateDevnet$' -timeout 100m ./tests/devnet/
+//     DEVNET_PREPARAMS_DIR=$HOME/.cache/magi-devnet-preparams DEVNET_FASTBLOCKS=1 \
+//     go test -v -run '^TestKeyNodeGateDevnet$' -timeout 100m ./tests/devnet/
 func TestKeyNodeGateDevnet(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping devnet integration test in short mode")
@@ -37,7 +38,8 @@ func TestKeyNodeGateDevnet(t *testing.T) {
 	cfg := tssTestConfig()
 	cfg.Nodes = 4
 	cfg.LogLevel = "error,tss=trace,p2p=info" // the gate logs "key-node gate on" at info
-	cfg.GenesisNode = 4 // genesis = last node (DefaultConfig invariant)
+	cfg.SkipFunding = false                   // the contract deploy pays a 10 HBD fee on Hive
+	cfg.GenesisNode = 4                       // genesis = last node (DefaultConfig invariant)
 	d, ctx := startDevnet(t, cfg, 90*time.Minute)
 	t.Cleanup(func() {
 		if t.Failed() {
