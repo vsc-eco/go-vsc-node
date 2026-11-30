@@ -3,11 +3,13 @@ package libp2p
 import (
 	"crypto/rand"
 	"testing"
+	"time"
 
 	"github.com/libp2p/go-libp2p/core/crypto"
 	libp2pNet "github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	multiaddr "github.com/multiformats/go-multiaddr"
+	"github.com/robfig/cron/v3"
 )
 
 type stubConnAddrs struct{}
@@ -82,5 +84,18 @@ func TestPeerIDOf(t *testing.T) {
 	}
 	if _, err := peerIDOf("not a peer"); err == nil {
 		t.Fatal("garbage parsed as a peer")
+	}
+}
+
+// A gated node must admit a newly elected member within TSS's message retry
+// window (3 retries on a 3 s ticker, modules/tss), or the member's reshare
+// messages are dropped. The cron parses the interval from this constant.
+func TestKeyNodeRefreshBeatsTssRetry(t *testing.T) {
+	const tssRetryWindow = 9 * time.Second
+	if keyNodeRefreshEvery >= tssRetryWindow {
+		t.Fatalf("committee reload every %v; must be under TSS's %v retry window", keyNodeRefreshEvery, tssRetryWindow)
+	}
+	if _, err := cron.ParseStandard("@every " + keyNodeRefreshEvery.String()); err != nil {
+		t.Fatalf("cron spec %q: %v", "@every "+keyNodeRefreshEvery.String(), err)
 	}
 }

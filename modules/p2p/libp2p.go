@@ -85,6 +85,15 @@ func (p2ps *P2PServer) SetKeyNodeMembersSource(fn func() ([]string, error)) {
 	p2ps.keyNodeMembers = fn
 }
 
+// keyNodeRefreshEvery is how often a gated node reloads the committee it
+// admits. An election can land at any point of the 100-block reshare cycle (it
+// is timed from the previous election), so a newly elected member can be in a
+// TSS session before a gated node has reloaded. TSS retries a failed message 3
+// times on a 3 s ticker (about 9 s, modules/tss), so the reload must come
+// sooner than that or the new member's messages are dropped, the session times
+// out and blame can name an innocent member. Mainnet conditions, 11-30.
+const keyNodeRefreshEvery = 5 * time.Second
+
 // peerIDOf reads a base58 peer ID or a multiaddr ending in /p2p/<id>.
 func peerIDOf(s string) (peer.ID, error) {
 	s = strings.TrimSpace(s)
@@ -385,7 +394,7 @@ func (p2ps *P2PServer) Start() *promise.Promise[any] {
 
 	if p2ps.config.Get().KeyNodeGate && p2ps.keyNodeMembers != nil {
 		p2ps.refreshKeyNodeMembers()
-		p2ps.cron.AddFunc("@every 1m", p2ps.refreshKeyNodeMembers)
+		p2ps.cron.AddFunc("@every "+keyNodeRefreshEvery.String(), p2ps.refreshKeyNodeMembers)
 	}
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
