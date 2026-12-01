@@ -47,6 +47,11 @@ import (
 //   - 0.17.0: every contracts.call costs params.NESTED_CALL_OVERHEAD_GAS on top
 //     of the callee's gas (NestedCallOverheadActive), so a dry run sizes the
 //     rc_limit the chain will charge.
+//   - 0.19.0: a contract module must pass the wasm admission guard
+//     (modules/wasm/guard) before WasmEdge loads it (WasmAdmissionGuardActive),
+//     so the dry run refuses the module the chain refuses.
+//   - 0.19.0: a call and its nested calls share one instruction budget
+//     (TxComputeBudgetActive, row 4), so the dry run stops where the chain does.
 //
 // A nil sconf (a state engine without a system config) leaves the two
 // config-dependent gates off and the allowlist nil, as before.
@@ -75,6 +80,8 @@ func ContractCallGatesFor(haveConf bool, cp params.ConsensusParams, tssKeyAllowl
 		contract_execution_context.WithNestedCallOverhead(consensusversion.NestedCallOverheadActive(activeVersion)),
 		contract_execution_context.WithStrictIntentLimits(consensusversion.IntentLimitsStrictActive(activeVersion)),
 		contract_execution_context.WithStateKeySlashRefused(consensusversion.StateKeySlashRefusedActive(activeVersion)),
+		contract_execution_context.WithWasmAdmissionGuard(consensusversion.WasmAdmissionGuardActive(activeVersion)),
+		contract_execution_context.WithTxComputeBudget(consensusversion.TxComputeBudgetActive(activeVersion)),
 	}
 }
 

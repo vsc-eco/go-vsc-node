@@ -2,6 +2,7 @@ package gqlgen
 
 import (
 	"context"
+	"runtime"
 	"time"
 
 	"vsc-node/modules/gql/clientkey"
@@ -35,4 +36,34 @@ func newClientLimiter(perClient, global int, interval time.Duration) *clientLimi
 // Allow spends a token for the request's client.
 func (cl *clientLimiter) Allow(ctx context.Context) bool {
 	return cl.RateLimiter.Allow(clientkey.From(ctx))
+}
+
+// simulateMaxInflight bounds how many dry runs execute at once on this node
+// (DRYRUN-CPU-UNBOUNDED-1). A dry run is up to 10 calls, each given its full
+// rc_limit (<= 100,000 RC) as gas with no RC check on the caller and no
+// wall-clock bound: about 1.4 ms of CPU per RC of compute, so one request
+// can hold a core for many minutes. The rate limits bound how many START per
+// minute, not how many RUN; this bounds the CPU they can take together, so
+// block processing on the same machine keeps the rest. Half the cores, at
+// least 2.
+var simulateMaxInflight = max(2, runtime.NumCPU()/2)
+
+var simulateSlots = make(chan struct{}, simulateMaxInflight)
+
+// simulateSlotWait is how long a dry run waits for a free slot before it is
+// refused as busy (honest dry runs take milliseconds, so a burst queues).
+var simulateSlotWait = 2 * time.Second
+
+// acquireSimulateSlot takes a dry-run slot, waiting at most simulateSlotWait.
+func acquireSimulateSlot(ctx context.Context) (release func(), ok bool) {
+	t := time.NewTimer(simulateSlotWait)
+	defer t.Stop()
+	select {
+	case simulateSlots <- struct{}{}:
+		return func() { <-simulateSlots }, true
+	case <-t.C:
+		return nil, false
+	case <-ctx.Done():
+		return nil, false
+	}
 }

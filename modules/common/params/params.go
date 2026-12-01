@@ -15,6 +15,17 @@ import (
 // At 100K gas/RC and 100 RC minimum cost it would take at least 10M gas for a tx to consume more
 const CYCLE_GAS_PER_RC = 100_000
 
+// MAX_TX_INSTR_COST bounds the WasmEdge instruction cost one contract call may
+// spend in total, its nested contracts.call tree included (consensus 0.19.0,
+// row 4 COMPUTE-SLOT-OVERRUN-1). Host calls (storage, ledger, crypto, the
+// nested-call overhead) are metered separately and are not counted, so
+// write-heavy bridge calls are unaffected. Measured 11-30 on the real-wasm
+// suites: the heaviest legitimate call, BTC migrateVault, used 69,973,725
+// (about 1.2 s); the heaviest EVM bridge call 8,410,338. At about 60,000 cost
+// per millisecond this bounds one call tree to roughly 5 s of node time, where
+// before only the payer's RC (returned over 5 days) bounded it.
+const MAX_TX_INSTR_COST = 300_000_000
+
 // Areweave does $10.5 per GB we can use less b/c we charge for reads and modifications as well
 // 19 RCs per new written byte ($4/GB)
 // 1 RC per read or modified byte ($0.21/GB)

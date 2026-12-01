@@ -73,8 +73,9 @@ func TestH4_ForgedBatchNeedsASecondProvider(t *testing.T) {
 	}
 }
 
-// Every other provider down: after CrossCheckMaxUnavailable refusals the
-// batch is accepted on one provider (bounded stall), never on a disagreement.
+// Every other provider down: the batch is never accepted on one provider
+// (HIVE-CROSSCHECK-STUCK-FAILOPEN-1). It used to be, after
+// CrossCheckMaxUnavailable refusals.
 type oneUp struct{ calls int }
 
 func (p *oneUp) GetDynamicGlobalProps() ([]byte, error)                      { return []byte(`{}`), nil }
@@ -84,19 +85,91 @@ func (p *oneUp) GetBlockRange(start, count int) ([]hivego.Block, error) {
 	return nil, context.DeadlineExceeded
 }
 
-func TestH4_SecondProviderUnreachableIsBounded(t *testing.T) {
+func TestH4_SecondProviderUnreachableNeverAcceptsOnOne(t *testing.T) {
 	gatewayFilter := func(op hivego.Operation, _ *BlockParams) bool { return op.Type == "transfer" }
 	s := &Streamer{client: &oneUp{}, ctx: context.Background(), filters: []FilterFunc{gatewayFilter}}
 	batch := []hivego.Block{blockAt(1001, true)}
-	accepted := -1
-	for i := 1; i <= CrossCheckMaxUnavailable+1; i++ {
+	for i := 1; i <= 5*CrossCheckMaxUnavailable; i++ {
 		if ok, _ := s.crossCheckBatch(1001, batch); ok {
-			accepted = i
-			break
+			t.Fatalf("accepted on one provider on attempt %d", i)
 		}
 	}
-	if accepted != CrossCheckMaxUnavailable {
-		t.Fatalf("accepted on attempt %d, want %d (bounded degraded mode)", accepted, CrossCheckMaxUnavailable)
+}
+
+// kelpProvider is a liar (serves a forged 1,000,000 HBD deposit to
+// vsc.gateway), dead (DoSed) or honest.
+type kelpProvider struct {
+	mode  string
+	calls int
+}
+
+func (p *kelpProvider) GetDynamicGlobalProps() ([]byte, error) { return []byte(`{}`), nil }
+func (p *kelpProvider) FetchVirtualOps(int, bool, bool) ([]hivego.VirtualOp, error) {
+	return nil, nil
+}
+func (p *kelpProvider) GetBlockRange(start, count int) ([]hivego.Block, error) {
+	p.calls++
+	if p.mode == "dead" {
+		return nil, context.DeadlineExceeded
+	}
+	out := make([]hivego.Block, 0, count)
+	for i := 0; i < count; i++ {
+		if p.mode == "liar" {
+			out = append(out, blockAt(start+i, true))
+		} else {
+			out = append(out, magiBlockAt(start+i))
+		}
+	}
+	return out, nil
+}
+
+// rounds drives the caller's loop: fetch the batch, cross-check it, retry.
+// It returns the round a batch was accepted on (0 = never) and that batch.
+func rounds(ps []*kelpProvider, n int) (int, []hivego.Block) {
+	cl := make([]BlockClient, len(ps))
+	for i := range ps {
+		cl[i] = ps[i]
+	}
+	allPass := func(hivego.Operation, *BlockParams) bool { return true }
+	s := &Streamer{client: ps[0], ctx: context.Background(), filters: []FilterFunc{allPass}}
+	s.SetProviders(cl)
+	for r := 1; r <= n; r++ {
+		blocks, err := s.fetchBlockBatch(1001, 1)
+		if err != nil {
+			continue
+		}
+		if ok, _ := s.crossCheckBatch(1001, blocks); ok {
+			return r, blocks
+		}
+	}
+	return 0, nil
+}
+
+// The Kelp DAO 2026-04 shape: one poisoned API, every other one knocked out.
+// Before the fix the forged deposit was accepted on round CrossCheckMaxUnavailable.
+func TestH4_PoisonedProviderWithTheOthersDownIsNeverAccepted(t *testing.T) {
+	ps := []*kelpProvider{{mode: "liar"}, {mode: "dead"}, {mode: "dead"}, {mode: "dead"}, {mode: "dead"}}
+	if r, b := rounds(ps, 10*CrossCheckMaxUnavailable); r != 0 {
+		t.Fatalf("a batch was accepted on round %d with only the liar reachable (forged deposit: %v)", r, len(b) > 0 && len(b[0].Transactions) > 0 && b[0].TransactionIds[0] == "forged-tx")
+	}
+}
+
+// Every configured provider gets asked: with the honest APIs at positions 0
+// and 4 and three dead between them, the batch is confirmed through position
+// 4. Before the fix the confirmation start moved only when someone answered,
+// so position 4 was never asked.
+func TestH4_EveryProviderIsAskedForTheConfirmation(t *testing.T) {
+	ps := []*kelpProvider{{mode: "honest"}, {mode: "dead"}, {mode: "dead"}, {mode: "dead"}, {mode: "honest"}}
+	r, _ := rounds(ps, 3)
+	if r == 0 || ps[4].calls == 0 {
+		t.Fatalf("not confirmed within 3 rounds (round %d); the fifth provider was asked %d times", r, ps[4].calls)
+	}
+}
+
+// One configured API: unchanged, the node trusts it (and warned at start).
+func TestH4_OneConfiguredApiIsUnchanged(t *testing.T) {
+	if r, _ := rounds([]*kelpProvider{{mode: "honest"}}, 1); r != 1 {
+		t.Fatalf("single-API node: accepted on round %d, want 1", r)
 	}
 }
 

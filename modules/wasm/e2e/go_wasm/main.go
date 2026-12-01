@@ -379,6 +379,41 @@ func RelayCall(a *string) *string {
 	return sdk.ContractCall(params[0], params[1], params[2], nil)
 }
 
+// spin burns instruction cost: the payload is an iteration count (0 = until a
+// limit stops it). Test-only, for the 0.19.0 compute budget (row 4).
+//
+//go:wasmexport spin
+func Spin(a *string) *string {
+	n, _ := strconv.ParseUint(*a, 10, 64)
+	x := uint64(1)
+	for i := uint64(0); n == 0 || i < n; i++ {
+		x = x*6364136223846793005 + 1442695040888963407
+	}
+	out := strconv.FormatUint(x, 10)
+	return &out
+}
+
+// relayLoop calls another contract count times: the payload is
+// "contractId,action,payload,count". Test-only, for the 0.19.0 compute budget:
+// a loop of nested calls must not multiply a call's node time.
+//
+//go:wasmexport relayLoop
+func RelayLoop(a *string) *string {
+	params := strings.SplitN((*a), ",", 4)
+	if len(params) < 4 {
+		sdk.Abort("invalid payload")
+	}
+	count, err := strconv.Atoi(params[3])
+	if err != nil {
+		sdk.Abort("invalid count")
+	}
+	for i := 0; i < count; i++ {
+		sdk.ContractCall(params[0], params[1], params[2], nil)
+	}
+	out := strconv.Itoa(count)
+	return &out
+}
+
 //go:wasmexport transferHive
 func TransferHive(a *string) *string {
 	params := strings.Split((*a), ",")

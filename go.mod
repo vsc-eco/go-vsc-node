@@ -25,6 +25,7 @@ require (
 	github.com/protolambda/bls12-381-util v0.1.0
 	github.com/robfig/cron/v3 v3.0.1
 	github.com/rs/cors v1.11.1
+	github.com/tetratelabs/wazero v1.12.0
 	github.com/tinylib/msgp v1.6.3
 	github.com/vektah/gqlparser/v2 v2.5.33
 	github.com/vsc-eco/hivego v0.0.0-20260224180332-508b8c394435

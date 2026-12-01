@@ -39,11 +39,24 @@ type p2pConnectionGater struct {
 	// failed never sends to it again. P2PServer holds the gate from Init and releases
 	// it in Start, after every plugin's Init has registered its handlers.
 	starting atomic.Bool
+
+	// Key-node gate (row 5c guard 1, opt-in p2p config KeyNodeGate): on a node
+	// that holds TSS shares, only known peers may connect or be dialed: the
+	// release's bootstrap peers and the operator's GateAllowPeers (allowStatic)
+	// and the committee members of the current and previous election
+	// (allowMembers, refreshed). Until the committee is known the gate stays
+	// open, so a node that has not synced its elections still starts.
+	allowMode    atomic.Bool
+	allowMu      sync.RWMutex
+	allowStatic  map[peer.ID]struct{}
+	allowMembers map[peer.ID]struct{}
 }
 
 func newConnectionGater() *p2pConnectionGater {
 	return &p2pConnectionGater{
 		blockedPeers: map[peer.ID]struct{}{},
+		allowStatic:  map[peer.ID]struct{}{},
+		allowMembers: map[peer.ID]struct{}{},
 	}
 }
 
@@ -157,15 +170,54 @@ func (g *p2pConnectionGater) isAddrBlocked(addr ma.Multiaddr) bool {
 	return false
 }
 
+// enableAllowMode turns the key-node gate on with its static peers.
+func (g *p2pConnectionGater) enableAllowMode(static []peer.ID) {
+	g.allowMu.Lock()
+	for _, p := range static {
+		g.allowStatic[p] = struct{}{}
+	}
+	g.allowMu.Unlock()
+	g.allowMode.Store(true)
+}
+
+// setAllowedMembers replaces the committee peers the gate admits.
+func (g *p2pConnectionGater) setAllowedMembers(ids []peer.ID) {
+	m := make(map[peer.ID]struct{}, len(ids))
+	for _, p := range ids {
+		m[p] = struct{}{}
+	}
+	g.allowMu.Lock()
+	g.allowMembers = m
+	g.allowMu.Unlock()
+}
+
+// isPeerAllowed: true when the gate is off, when the committee is not known
+// yet (fail open), or when p is a static or committee peer.
+func (g *p2pConnectionGater) isPeerAllowed(p peer.ID) bool {
+	if !g.allowMode.Load() {
+		return true
+	}
+	g.allowMu.RLock()
+	defer g.allowMu.RUnlock()
+	if len(g.allowMembers) == 0 {
+		return true
+	}
+	if _, ok := g.allowStatic[p]; ok {
+		return true
+	}
+	_, ok := g.allowMembers[p]
+	return ok
+}
+
 // connmgr.ConnectionGater interface implementation. All five
 // methods consult the same allow/deny lists.
 
 func (g *p2pConnectionGater) InterceptPeerDial(p peer.ID) bool {
-	return !g.starting.Load() && !g.isPeerBlocked(p)
+	return !g.starting.Load() && !g.isPeerBlocked(p) && g.isPeerAllowed(p)
 }
 
 func (g *p2pConnectionGater) InterceptAddrDial(p peer.ID, addr ma.Multiaddr) bool {
-	return !g.starting.Load() && !g.isPeerBlocked(p) && !g.isAddrBlocked(addr)
+	return !g.starting.Load() && !g.isPeerBlocked(p) && !g.isAddrBlocked(addr) && g.isPeerAllowed(p)
 }
 
 func (g *p2pConnectionGater) InterceptAccept(cma libp2pNet.ConnMultiaddrs) bool {
@@ -173,7 +225,7 @@ func (g *p2pConnectionGater) InterceptAccept(cma libp2pNet.ConnMultiaddrs) bool 
 }
 
 func (g *p2pConnectionGater) InterceptSecured(_ libp2pNet.Direction, p peer.ID, cma libp2pNet.ConnMultiaddrs) bool {
-	return !g.starting.Load() && !g.isPeerBlocked(p) && !g.isAddrBlocked(cma.RemoteMultiaddr())
+	return !g.starting.Load() && !g.isPeerBlocked(p) && !g.isAddrBlocked(cma.RemoteMultiaddr()) && g.isPeerAllowed(p)
 }
 
 func (g *p2pConnectionGater) InterceptUpgraded(_ libp2pNet.Conn) (bool, control.DisconnectReason) {
