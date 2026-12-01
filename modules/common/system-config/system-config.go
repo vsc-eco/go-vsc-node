@@ -720,6 +720,22 @@ func MainnetConfig() SystemConfig {
 				FromHeight: params.EVM_MAINNET_HEIGHT,
 				Collateral: true,
 			},
+			{
+				// 3SP:HBD (3sp_hbd_lp): deployed 2026-11-29 at Hive
+				// 112,097,445 by hive:mantequilla-soft, code
+				// bafkreiblm45dr…, token 3SP
+				// vsc1BjSH1ed6mATyc9gCeJSuHW9PERd2x1Bv7p (3Speak Points,
+				// issuer hive:mantequilla-soft). Registered on the router
+				// (register_token 3sp, register_pool 3sp-hbd) and seeded
+				// 500,000 points / 50,000 milli-HBD at fee_bps 100.
+				// Swap-only for the same reason as LASSECASH and STARPRO:
+				// the owner can ship a code update through the
+				// contract-update timelock, so its self-reported r0 must
+				// not enter P.
+				ID:         "vsc1BkV3SLaP3TF4ujTLAjaNUafcmSfPFT5wjk",
+				FromHeight: params.PENDULUM_WHITELIST_V4_HEIGHT,
+				Collateral: false,
+			},
 		},
 	}
 	return conf

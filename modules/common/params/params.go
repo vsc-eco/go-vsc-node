@@ -360,6 +360,27 @@ var PENDULUM_WHITELIST_V2_HEIGHT uint64 = 110_741_000
 // immediately (height 0).
 var PENDULUM_WHITELIST_V3_HEIGHT uint64 = 111_860_000
 
+// PENDULUM_WHITELIST_V4_HEIGHT is the mainnet activation height (Hive L1 block)
+// for the fourth pendulum pool addition (adds 3SP:HBD, the 3Speak Points pool).
+//
+// Same rules as PENDULUM_WHITELIST_V2_HEIGHT: consensus input, swap-only
+// (Collateral: false, so P, V, s and the LP/node fee split do not move). Below
+// the height every node refuses a 3SP swap with "contract not whitelisted" (as
+// mainnet does today, e.g. tx a64b8d6d), at/after it every node accepts one, so
+// every witness must run a build carrying it before the height.
+//
+// Pinned 2026-12-02 from head 112,177,730 + 28,770 blocks (~24 h at 3 s),
+// ~2026-12-03 17:07 UTC. The 24 h window is deliberate and it is short for a
+// fleet upgrade: the image must already be building when this merges. It ships
+// as a one-commit image on top of the running
+// mainnet build, which the witnesses pick up automatically. RE-PIN BEFORE RELEASE
+// if the window erodes: a height already in the past makes the addition live the
+// moment a node upgrades (fails open), which is the staggered-rollout divergence
+// the gate exists to prevent. Every build that carries this addition must use the
+// same height. Mainnet only; testnet and devnet apply their lists immediately
+// (height 0).
+var PENDULUM_WHITELIST_V4_HEIGHT uint64 = 112_206_500
+
 // EVM_MAINNET_HEIGHT is the mainnet activation height (Hive L1 block) of the
 // EVM bridge launch. From it, on every node:
 //   - the EVM bridge vsc1BqoXD32CWWx9UBfh18TnN7Es85RBut2Uhr is a consensus
