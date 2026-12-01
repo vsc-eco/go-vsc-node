@@ -69,6 +69,9 @@ type contractExecutionContext struct {
 	stateKeyNoSlash bool
 	// strictIntentLimits: 0.17.0 rows 19/63 (WithStrictIntentLimits).
 	strictIntentLimits bool
+	// strictSavingsIntentLimits extends the strict limit parse to hbd_savings
+	// (0.19.0, SAVINGS-INTENT-LIMIT-SCALE-1).
+	strictSavingsIntentLimits bool
 	// nestedCallOverhead: 0.17.0, gas added to every contracts.call
 	// (params.NESTED_CALL_OVERHEAD_GAS; 0 before the line).
 	nestedCallOverhead uint
@@ -237,7 +240,7 @@ func (ctx *contractExecutionContext) parseIntentLimits() {
 			continue
 		}
 		seenTypes[key] = true
-		if ctx.strictIntentLimits && (token == "hive" || token == "hbd") {
+		if ctx.strictIntentLimits && (token == "hive" || token == "hbd" || (ctx.strictSavingsIntentLimits && token == "hbd_savings")) {
 			// Same parse as before in every case but the two defects: the
 			// effective precision (the `decimals` arg, else the string's own
 			// fractional digits) may not exceed the asset's 3 decimals, and a
@@ -451,6 +454,17 @@ func WithPullRequiresCallerActive(active bool) Option {
 // (consensusversion.IntentLimitsStrictActive, rows 19 / 63).
 func WithStrictIntentLimits(active bool) Option {
 	return func(ctx *contractExecutionContext) { ctx.strictIntentLimits = active }
+}
+
+// WithStrictSavingsIntentLimits reads hbd_savings intent limits with the strict
+// parse (consensus 0.19.0, consensusversion.SavingsIntentLimitsStrictActive).
+func WithStrictSavingsIntentLimits(active bool) Option {
+	return func(ctx *contractExecutionContext) { ctx.strictSavingsIntentLimits = active }
+}
+
+// StrictSavingsIntentLimitsActive reports whether hbd_savings intent limits use the strict parse.
+func (ctx *contractExecutionContext) StrictSavingsIntentLimitsActive() bool {
+	return ctx.strictSavingsIntentLimits
 }
 
 // WithNestedCallOverhead charges params.NESTED_CALL_OVERHEAD_GAS per
@@ -1054,6 +1068,7 @@ func (ctx *contractExecutionContext) ContractCall(
 				WithPullRequiresCallerActive(ctx.pullRequiresCallerActive),
 				WithNestedCallOverhead(ctx.nestedCallOverhead > 0),
 				WithStrictIntentLimits(ctx.strictIntentLimits),
+				WithStrictSavingsIntentLimits(ctx.strictSavingsIntentLimits),
 				// The callee's module is admitted by the same guard as the caller's:
 				// a nested call must not be a way around it.
 				WithWasmAdmissionGuard(ctx.wasmAdmissionGuard),

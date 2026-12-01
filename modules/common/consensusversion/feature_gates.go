@@ -1474,7 +1474,6 @@ func TxComputeBudgetActive(active Version) bool {
 	return Version0_19_0Active(active)
 }
 
-
 // ContractCodeBoundToProofActive (0.19.0, CONTRACT-CODE-UNBOUND-HALT-1) reports
 // whether vsc.create_contract and a code-changing vsc.update_contract must name
 // the storage proof's own CID as their code. Before, the proof was verified but
@@ -1505,5 +1504,15 @@ func Version0_20_0Active(active Version) bool {
 // per-byte cost. Below it a call with a short key cost almost nothing, so a
 // loop of them bought more node time per RC than plain instructions.
 func EphemCallPricedActive(active Version) bool {
+	return Version0_20_0Active(active)
+}
+
+// SavingsIntentLimitsStrictActive (0.20.0, SAVINGS-INTENT-LIMIT-SCALE-1)
+// reports whether a transfer.allow limit on hbd_savings is read with the same
+// strict parse 0.17.0 gave hive and hbd (IntentLimitsStrictActive). hbd_savings
+// is pullable too (ledger-system transferableAssetTypes), but its limit kept the
+// old parse: "10.0000" allowed 100, decimals=6 allowed 1000x, and a limit that
+// overflowed allowed everything.
+func SavingsIntentLimitsStrictActive(active Version) bool {
 	return Version0_20_0Active(active)
 }

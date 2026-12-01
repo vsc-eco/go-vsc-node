@@ -83,6 +83,7 @@ func ContractCallGatesFor(haveConf bool, cp params.ConsensusParams, tssKeyAllowl
 		contract_execution_context.WithWasmAdmissionGuard(consensusversion.WasmAdmissionGuardActive(activeVersion)),
 		contract_execution_context.WithTxComputeBudget(consensusversion.TxComputeBudgetActive(activeVersion)),
 		contract_execution_context.WithEphemCallPriced(consensusversion.EphemCallPricedActive(activeVersion)),
+		contract_execution_context.WithStrictSavingsIntentLimits(consensusversion.SavingsIntentLimitsStrictActive(activeVersion)),
 	}
 }
 
