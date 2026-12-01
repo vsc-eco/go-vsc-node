@@ -45,7 +45,7 @@ func TestEveryContractCallGateReachesNestedCalls(t *testing.T) {
 			t.Errorf("%s is set on the chain's contract calls but not propagated to nested calls (execution-context.go nested New options)", m[1])
 		}
 	}
-	if seen < 15 {
-		t.Fatalf("found %d gate options in ContractCallGatesFor, want >= 15: the parser no longer matches the file", seen)
+	if seen < 16 {
+		t.Fatalf("found %d gate options in ContractCallGatesFor, want >= 16: the parser no longer matches the file", seen)
 	}
 }

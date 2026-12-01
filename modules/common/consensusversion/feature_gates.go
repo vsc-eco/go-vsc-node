@@ -1474,6 +1474,7 @@ func TxComputeBudgetActive(active Version) bool {
 	return Version0_19_0Active(active)
 }
 
+
 // ContractCodeBoundToProofActive (0.19.0, CONTRACT-CODE-UNBOUND-HALT-1) reports
 // whether vsc.create_contract and a code-changing vsc.update_contract must name
 // the storage proof's own CID as their code. Before, the proof was verified but
@@ -1497,4 +1498,12 @@ var V0_20_0 = Version{Major: 0, Consensus: 20, NonConsensus: 0}
 // chain-active consensus version.
 func Version0_20_0Active(active Version) bool {
 	return active.MeetsConsensusMin(V0_20_0)
+}
+
+// EphemCallPricedActive (0.20.0, EPHEM-CALL-UNDERPRICED-1) reports whether
+// every ephem_db host call is charged params.EPHEM_CALL_BASE_GAS on top of its
+// per-byte cost. Below it a call with a short key cost almost nothing, so a
+// loop of them bought more node time per RC than plain instructions.
+func EphemCallPricedActive(active Version) bool {
+	return Version0_20_0Active(active)
 }

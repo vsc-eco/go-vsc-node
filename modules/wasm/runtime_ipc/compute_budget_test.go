@@ -78,3 +78,5 @@ func TestComputeBudgetBoundsTheVM(t *testing.T) {
 	}
 	t.Logf("below 0.19.0 stopped at %d (gas %d); from 0.19.0 at %d (budget %d)", off, gas, got, budget)
 }
+
+func (c *budgetCtx) EphemCallPricedActive() bool { return false }

@@ -116,6 +116,9 @@ type contractExecutionContext struct {
 	instrBudget   uint
 	instrUsage    uint
 	childInstr    uint
+	// ephemCallPriced: every ephem_db host call pays
+	// params.EPHEM_CALL_BASE_GAS (0.19.0, EPHEM-CALL-UNDERPRICED-1).
+	ephemCallPriced bool
 
 	// keyResharedActive gates TssGetKey's fifth field (consensus 0.11.0): "1"
 	// once the key has been reshared since the keygen that created it. Like
@@ -382,6 +385,17 @@ func withInstrBudget(n uint) Option {
 // TxComputeBudgetActive reports whether this call tree shares one instruction budget.
 func (ctx *contractExecutionContext) TxComputeBudgetActive() bool {
 	return ctx.computeBudget
+}
+
+// WithEphemCallPriced charges every ephem_db host call
+// params.EPHEM_CALL_BASE_GAS (consensus 0.19.0, consensusversion.EphemCallPricedActive).
+func WithEphemCallPriced(active bool) Option {
+	return func(ctx *contractExecutionContext) { ctx.ephemCallPriced = active }
+}
+
+// EphemCallPricedActive reports whether ephem_db host calls pay the base price.
+func (ctx *contractExecutionContext) EphemCallPricedActive() bool {
+	return ctx.ephemCallPriced
 }
 
 // InstrLimit is the instruction cost this VM may still reach: the budget less
@@ -1046,6 +1060,8 @@ func (ctx *contractExecutionContext) ContractCall(
 				// One instruction budget for the whole call tree (row 4): the callee
 				// gets what is left of the caller's, as it gets what is left of its gas.
 				WithTxComputeBudget(ctx.computeBudget),
+				// The callee's ephem_db calls cost what the caller's do.
+				WithEphemCallPriced(ctx.ephemCallPriced),
 				withInstrBudget(ctx.childInstrBudget()))
 
 			callPayload := payload

@@ -88,6 +88,8 @@ func TestSimulateRunsWithTheChainsGates(t *testing.T) {
 		guard bool
 		// budget: the call tree shares one instruction budget (0.19.0, row 4).
 		budget bool
+		// ephem: every ephem_db host call pays a base price (0.19.0).
+		ephem bool
 	}
 	const listed, unlisted = "vsc1TheBridge", "vsc1SomeoneElse"
 	for _, tc := range []struct {
@@ -104,13 +106,13 @@ func TestSimulateRunsWithTheChainsGates(t *testing.T) {
 		{"0.16.0: values and keys are bounded, nested calls keep the allowlist", v(16), gates{try: true, sp1: true, big: true, write: 1, size: true, nested: true}},
 		{"0.17.0: a pull needs the debited account's active auth", v(17), gates{try: true, sp1: true, big: true, write: 1, size: true, nested: true, pullActive: true, overhead: 250_000, noSlash: true}},
 		{"0.18.0: no admission guard yet", v(18), gates{try: true, sp1: true, big: true, write: 1, size: true, nested: true, pullActive: true, overhead: 250_000, noSlash: true}},
-		{"0.19.0: the wasm admission guard runs", v(19), gates{try: true, sp1: true, big: true, write: 1, size: true, nested: true, pullActive: true, overhead: 250_000, noSlash: true, guard: true, budget: true}},
+		{"0.19.0: the wasm admission guard runs", v(19), gates{try: true, sp1: true, big: true, write: 1, size: true, nested: true, pullActive: true, overhead: 250_000, noSlash: true, guard: true, budget: true, ephem: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			opts := stateEngine.ContractCallGatesFor(true, params.ConsensusParams{}, nil, 2000, tc.active)
 			ctx := contract_execution_context.New(contract_execution_context.Environment{ContractId: unlisted}, 1000, 100000, 100000, nil,
 				contract_session.NewCallSession(nil, nil, nil, &test_utils.MockTssKeysDb{Keys: map[string]tss_db.TssKey{}}, &test_utils.MockTssCommitmentsDb{}, 0, nil), 0, opts...)
-			got := gates{try: ctx.TryCatchActive(), sp1: ctx.Sp1WorkPricingActive(), big: ctx.BigSwapAmountsActive(), write: ctx.IoWriteRcCost(), size: ctx.StateSizeBoundActive(), nested: ctx.TssKeyAllowlistNestedActive(), pullActive: ctx.PullRequiresCallerActive(), overhead: ctx.NestedCallOverheadGas(), noSlash: ctx.StateKeySlashRefusedActive(), guard: ctx.WasmAdmissionGuardActive(), budget: ctx.TxComputeBudgetActive()}
+			got := gates{try: ctx.TryCatchActive(), sp1: ctx.Sp1WorkPricingActive(), big: ctx.BigSwapAmountsActive(), write: ctx.IoWriteRcCost(), size: ctx.StateSizeBoundActive(), nested: ctx.TssKeyAllowlistNestedActive(), pullActive: ctx.PullRequiresCallerActive(), overhead: ctx.NestedCallOverheadGas(), noSlash: ctx.StateKeySlashRefusedActive(), guard: ctx.WasmAdmissionGuardActive(), budget: ctx.TxComputeBudgetActive(), ephem: ctx.EphemCallPricedActive()}
 			if got != tc.want {
 				t.Fatalf("gates %+v, want %+v", got, tc.want)
 			}

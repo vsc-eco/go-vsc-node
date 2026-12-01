@@ -160,7 +160,7 @@ var SdkNamespaces = map[string]map[string]sdkFunc{
 				func(s string) SdkResultStruct {
 					return SdkResultStruct{
 						Result: s,
-						Gas:    uint(params.EPHEM_IO_GAS * (len(key) + len(s))),
+						Gas:    ephemGas(eCtx, len(key)+len(s)),
 					}
 				},
 			)
@@ -178,7 +178,7 @@ var SdkNamespaces = map[string]map[string]sdkFunc{
 			return result.Map(
 				eCtx.SetEphemState(key, val),
 				func(struct{}) SdkResultStruct {
-					return SdkResultStruct{Gas: uint(params.EPHEM_IO_GAS * (len(key) + len(val)))}
+					return SdkResultStruct{Gas: ephemGas(eCtx, len(key)+len(val))}
 				},
 			)
 		},
@@ -191,7 +191,7 @@ var SdkNamespaces = map[string]map[string]sdkFunc{
 			return result.Map(
 				eCtx.DeleteEphemState(key),
 				func(struct{}) SdkResultStruct {
-					return SdkResultStruct{Gas: uint(params.EPHEM_IO_GAS * len(key))}
+					return SdkResultStruct{Gas: ephemGas(eCtx, len(key))}
 				},
 			)
 		},
@@ -778,6 +778,16 @@ var SdkNamespaces = map[string]map[string]sdkFunc{
 			return result.Ok(SdkResultStruct{Result: "true", Gas: sp1Gas})
 		},
 	},
+}
+
+// ephemGas is the price of one ephem_db host call moving n bytes: per byte,
+// plus from 0.19.0 a base per call (EPHEM-CALL-UNDERPRICED-1).
+func ephemGas(eCtx wasm_context.ExecContextValue, n int) uint {
+	gas := uint(params.EPHEM_IO_GAS * n)
+	if eCtx.EphemCallPricedActive() {
+		gas += params.EPHEM_CALL_BASE_GAS
+	}
+	return gas
 }
 
 func hexDecode(s string) ([]byte, error) {

@@ -106,3 +106,5 @@ func TestPendulumSwapFees_BigAmountsFollowTheGate(t *testing.T) {
 		t.Fatalf("below 0.13 within int64: %v %+v", res, c2.got)
 	}
 }
+
+func (c sp1GateCtx) EphemCallPricedActive() bool { return false }
