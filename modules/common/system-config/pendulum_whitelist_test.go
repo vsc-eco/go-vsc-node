@@ -300,6 +300,48 @@ func TestMainnetConfig_StarproIsSwapOnly(t *testing.T) {
 	}
 }
 
+// Mainnet: 3SP:HBD trades from its own height, the pools already admitted keep
+// trading, and it never enters the collateral set (mainnetCollateralAt).
+func TestMainnetConfig_3spIsSwapOnly(t *testing.T) {
+	c := MainnetConfig().(*config)
+	const (
+		sp      = "vsc1BkV3SLaP3TF4ujTLAjaNUafcmSfPFT5wjk"
+		starpro = "vsc1BirUSGK2jm1zDQgVmuUysJ8UFKnTrnGXQf"
+		lasse   = "vsc1BrBFAwZ3Mr8L4ijRqT9RPEPvhK9FWDaYSr"
+	)
+	h := params.PENDULUM_WHITELIST_V4_HEIGHT
+	if h == 0 {
+		t.Fatal("mainnet addition must be gated on an activation height")
+	}
+	if h <= params.PENDULUM_WHITELIST_V3_HEIGHT {
+		t.Fatalf("V4 height %d must come after V3 height %d", h, params.PENDULUM_WHITELIST_V3_HEIGHT)
+	}
+
+	if has(c.PendulumPoolWhitelistAt(h-1), sp) {
+		t.Fatal("3SP must not swap before the activation height")
+	}
+	if !has(c.PendulumPoolWhitelistAt(h), sp) {
+		t.Fatal("3SP must swap from the activation height")
+	}
+	for _, at := range []uint64{h - 1, h, 1 << 40} {
+		for _, p := range []string{lasse, starpro} {
+			if !has(c.PendulumPoolWhitelistAt(at), p) {
+				t.Fatalf("height %d: %s must keep swapping", at, p)
+			}
+		}
+		coll := c.PendulumCollateralPoolsAt(at)
+		if has(coll, sp) {
+			t.Fatalf("height %d: 3SP must never count as collateral", at)
+		}
+		if want := mainnetCollateralAt(at); !sameStringSet(coll, want) {
+			t.Fatalf("height %d: collateral set must be %v, got %v", at, want, coll)
+		}
+	}
+	if got := len(c.PendulumPoolWhitelistAt(h)); got != 7 {
+		t.Fatalf("swap gate at the V4 height must hold the two DAO pools, LASSECASH, ETH:HBD, HBD:USDC, STARPRO and 3SP, got %d", got)
+	}
+}
+
 func TestTestnetConfig_ThreePoolsSwapFromTheirHeight_EvmPoolsCountFromTheirs(t *testing.T) {
 	c := TestnetConfig().(*config)
 	h := params.TESTNET_PENDULUM_3POOL_HEIGHT
