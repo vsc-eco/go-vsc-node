@@ -1266,9 +1266,17 @@ func (ms *MultiSig) waitCheckBh(INTERVAL uint64, blockHeight uint64) error {
 	}
 
 	if blockHeight > ms.bh {
-		//if too far into future!
-		if blockHeight-10 > ms.bh {
-			return nil
+		// GW-STALE-SIGN-1: too far ahead of what THIS node has processed.
+		// This used to return nil (accept), so a co-signer whose processed
+		// height trailed the Hive head by more than 10 blocks rebuilt the
+		// batch from state in which an already-mined batch was still
+		// "pending" and signed a second, different valid payout of the same
+		// withdrawals (fresh ref block, fresh expiry). Refuse instead: the
+		// requester retries at the next interval, by which time this node
+		// has caught up. Within 10 blocks we still wait for the height to
+		// be processed, below.
+		if blockHeight > ms.bh+10 {
+			return errors.New("too far into future")
 		}
 
 		var clear bool
