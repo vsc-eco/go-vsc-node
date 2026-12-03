@@ -47,6 +47,19 @@ type hiveAccountClient interface {
 	GetAccount(accountNames []string) ([]hivego.AccountData, error)
 }
 
+// getAccounts is GetAccount with a panic inside hivego turned into an error:
+// hivego's account parsing (CustomTime, account.go:97-99) panics on a
+// malformed time field from an API, still unfixed upstream
+// (HIVE-API-MALFORMED-REPLY-CRASH-1 site A).
+func getAccounts(c hiveAccountClient, names []string) (a []hivego.AccountData, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			a, err = nil, fmt.Errorf("hive get_accounts %v: malformed reply: %v", names, r)
+		}
+	}()
+	return c.GetAccount(names)
+}
+
 type MultiSig struct {
 	sconf         systemconfig.SystemConfig
 	identity      common.IdentityConfig
@@ -92,7 +105,11 @@ func (ms *MultiSig) goLeading(round func()) {
 	ms.leading.Add(1)
 	go func() {
 		defer ms.leading.Add(-1)
-		round()
+		// A panic in a round must not exit the node (HIVE-API-MALFORMED-REPLY-
+		// CRASH-1: a malformed Hive API reply panicked inside hivego here). The
+		// round holds no lock across calls that can panic; the next interval
+		// starts a fresh round.
+		utils.RecoverGoroutine("gateway leader round", round)
 	}()
 }
 
@@ -1147,7 +1164,7 @@ func (ms *MultiSig) ClaimHBDInterest() {
 }
 
 func (ms *MultiSig) getThreshold() (int, []string, []int, error) {
-	accountData, err := ms.accountClient.GetAccount([]string{ms.sconf.GatewayWallet()})
+	accountData, err := getAccounts(ms.accountClient, []string{ms.sconf.GatewayWallet()})
 
 	if err != nil {
 		return 0, nil, nil, err
@@ -1160,8 +1177,18 @@ func (ms *MultiSig) getThreshold() (int, []string, []int, error) {
 	publicKeys := make([]string, 0)
 	weights := make([]int, 0)
 	for _, key := range gatewayAccount.Owner.KeyAuths {
-		publicKeys = append(publicKeys, key[0].(string))
-		weights = append(weights, int(key[1].(float64)))
+		// HIVE-API-MALFORMED-REPLY-CRASH-1: a malformed key_auths entry from an
+		// API is an error, never a panic.
+		if len(key) < 2 {
+			return 0, nil, nil, fmt.Errorf("gateway owner key_auths entry %v: want [key, weight]", key)
+		}
+		pub, ok1 := key[0].(string)
+		w, ok2 := key[1].(float64)
+		if !ok1 || !ok2 {
+			return 0, nil, nil, fmt.Errorf("gateway owner key_auths entry %v: want [string, number]", key)
+		}
+		publicKeys = append(publicKeys, pub)
+		weights = append(weights, int(w))
 	}
 
 	return gatewayAccount.Owner.WeightThreshold, publicKeys, weights, nil
