@@ -1516,3 +1516,17 @@ func EphemCallPricedActive(active Version) bool {
 func SavingsIntentLimitsStrictActive(active Version) bool {
 	return Version0_20_0Active(active)
 }
+
+// PendulumAprWithheldActive (0.20.0, PENDULUM-WARMUP-APR-DIVERGE-1) reports
+// whether the two HBD APR keys a contract reads (pendulum.hbd_interest_rate_bps
+// and _ok) read 0 / false on every node. The tracker learns a witness's APR only
+// when that witness publishes properties and keeps it for the node's uptime, so
+// a node restarted since the last publish reads nothing while a long-running
+// node reads the rate: a contract that read the key got different outputs on
+// the two sides and the block was refused. No contract reads the keys (none of
+// the 95 mainnet codes, 12-03), and every mainnet node reads 0 / false today, so
+// nobody is worse off. A persisted, block-processed APR record can bring the
+// rate back when a contract needs it.
+func PendulumAprWithheldActive(active Version) bool {
+	return Version0_20_0Active(active)
+}

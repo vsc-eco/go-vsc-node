@@ -185,7 +185,7 @@ func (t TxVscCallContract) ExecuteTx(
 		Caller:               caller,
 		Sender:               caller,
 		Intents:              t.Intents,
-		PendulumOracle:       se.PendulumOracleEnv(),
+		PendulumOracle:       PendulumEnvAt(se.PendulumOracleEnv(), activeVersion),
 	}, int64(gas), rcSystem.FreeRcRemaining(rcSession, rcPayer, t.Self.BlockHeight), gasCycles, ledgerSession, callSession, 0,
 		append([]contract_execution_context.Option{contract_execution_context.WithPendulumApplier(se.PendulumApplier())},
 			ContractCallGates(se.SystemConfig(), t.Self.BlockHeight, activeVersion)...)...,

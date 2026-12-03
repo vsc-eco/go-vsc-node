@@ -3990,6 +3990,25 @@ func (se *StateEngine) PendulumOracleEnv() map[string]interface{} {
 	return m
 }
 
+// PendulumEnvAt returns the pendulum oracle env a contract sees at the given
+// chain-active consensus version. From 0.20.0 (PendulumAprWithheldActive) the
+// HBD APR keys read 0 / false on every node: the tracker keeps a witness's APR
+// in memory from its last properties publish, so a restarted node and a
+// long-running node disagreed and a contract reading the key split the block.
+// The other keys are unchanged. The chain's call and the dry run both use it.
+func PendulumEnvAt(env map[string]interface{}, active consensusversion.Version) map[string]interface{} {
+	if env == nil || !consensusversion.PendulumAprWithheldActive(active) {
+		return env
+	}
+	out := make(map[string]interface{}, len(env))
+	for k, v := range env {
+		out[k] = v
+	}
+	out["pendulum.hbd_interest_rate_bps"] = 0
+	out["pendulum.hbd_interest_rate_ok"] = false
+	return out
+}
+
 // resolveRcHiveFreeAmount returns the network's free-RC allowance from SystemConfig,
 // falling back to the production default when sconf is absent (tests construct a
 // StateEngine without one). VR2-17: this is the single place the value enters the

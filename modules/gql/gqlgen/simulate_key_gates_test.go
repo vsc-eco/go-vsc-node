@@ -148,6 +148,11 @@ func TestContractContextBuildersTakeTheirGatesFromOneList(t *testing.T) {
 		if builds && !strings.Contains(string(src), "ContractCallGates(") {
 			t.Errorf("%s does not call ContractCallGates", f)
 		}
+		// PENDULUM-WARMUP-APR-DIVERGE-1: the pendulum env reaches a contract only
+		// through PendulumEnvAt, which applies the 0.20.0 APR rule.
+		if builds && !strings.Contains(string(src), "PendulumEnvAt(") {
+			t.Errorf("%s gives a contract the pendulum env without stateEngine.PendulumEnvAt (the 0.20.0 APR rule)", f)
+		}
 		for _, m := range direct.FindAllStringSubmatch(string(src), -1) {
 			if m[1] != "PendulumApplier" {
 				t.Errorf("%s sets With%s itself: put it in stateEngine.ContractCallGatesFor so the chain and the dry run both get it", f, m[1])
