@@ -677,6 +677,20 @@ func (ms *MultiSig) withdrawRefundActive(bh uint64) bool {
 	return consensusversion.WithdrawRefundActive(elections.ResultVersion(election))
 }
 
+// dustLastActive resolves GatewayDustLastActive from the election in force at
+// bh. A read error reads as inactive: that node builds the old batch and only
+// fails to match its peers that tick.
+func (ms *MultiSig) dustLastActive(bh uint64) bool {
+	if ms == nil || ms.electionDb == nil {
+		return false
+	}
+	election, err := ms.electionDb.GetElectionByHeight(bh)
+	if err != nil {
+		return false
+	}
+	return consensusversion.GatewayDustLastActive(elections.ResultVersion(election))
+}
+
 func (ms *MultiSig) executeActions(bh uint64) (signingPackage, error) {
 	if bh%ACTION_INTERVAL != 0 {
 		return signingPackage{}, errors.New("invalid slot")
@@ -684,7 +698,16 @@ func (ms *MultiSig) executeActions(bh uint64) (signingPackage, error) {
 	actionFilter := []string{
 		"withdraw", "stake", "unstake",
 	}
-	actions, err := ms.ledgerActions.GetPendingActions(bh, actionFilter...)
+	// 0.20.0 (GatewayDustLastActive, GATEWAY-DUST-STARVE-1): Hive withdrawals
+	// below 1.000 come after every other pending action, so dust can never
+	// delay a real payout; it is still paid when the batch has room.
+	var actions []ledgerDb.ActionRecord
+	var err error
+	if ms.dustLastActive(bh) {
+		actions, err = ms.ledgerActions.GetPendingActionsDustLast(bh, ledgerDb.GatewayDustBelow, actionFilter...)
+	} else {
+		actions, err = ms.ledgerActions.GetPendingActions(bh, actionFilter...)
+	}
 
 	// fmt.Println("Tick actions", actions, err)
 	if err != nil {

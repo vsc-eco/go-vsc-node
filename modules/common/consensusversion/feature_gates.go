@@ -1530,3 +1530,15 @@ func SavingsIntentLimitsStrictActive(active Version) bool {
 func PendulumAprWithheldActive(active Version) bool {
 	return Version0_20_0Active(active)
 }
+
+// GatewayDustLastActive (0.20.0, GATEWAY-DUST-STARVE-1) reports whether the
+// gateway's payout batch takes every pending action that is not a Hive
+// withdrawal below ledger GatewayDustBelow first, and the dust only in what is
+// left of the batch. The batch is the oldest 100 pending actions, so 5,000
+// withdrawals of 0.001 (RC only, the HBD comes back to their sender) put every
+// Hive payout about 50 minutes behind. Nothing is refused: dust is still paid
+// when there is room. It changes which actions a batch carries, so resolve
+// `active` from the election in force at the batch height.
+func GatewayDustLastActive(active Version) bool {
+	return Version0_20_0Active(active)
+}
