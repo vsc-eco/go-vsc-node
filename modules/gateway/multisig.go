@@ -1224,7 +1224,10 @@ func (ms *MultiSig) waitForSigs(
 	if err != nil {
 		return nil, 0, err
 	}
-	txHash := hivego.HashTxForSig(txBytes, ms.sconf.HiveChainId())
+	txHash, err := hivego.HashTxForSig(txBytes, ms.sconf.HiveChainId())
+	if err != nil {
+		return nil, 0, err
+	}
 
 	type collectResult struct {
 		sigs   []string
