@@ -1482,3 +1482,19 @@ func TxComputeBudgetActive(active Version) bool {
 func ContractCodeBoundToProofActive(active Version) bool {
 	return Version0_19_0Active(active)
 }
+
+// V0_20_0 is the 0.20.0 consensus line: the audit fixes that follow 0.19.0
+// (ephem pricing, the hbd_savings intent parse and the batch after them). A new
+// line rather than more rules on 0.19.0 because 0.19.0 is already active on
+// testnet: a rule added to an active line takes effect the moment one node runs
+// the new binary, so a rolling update would split the chain. Binaries announce
+// it from the release that sets version.go currentConsensus to 20; every rule on
+// it is inert until the chain floor reaches it. A network still below 0.19.0
+// (mainnet) raises its floor straight to 0.20.0 and gets both lines at once.
+var V0_20_0 = Version{Major: 0, Consensus: 20, NonConsensus: 0}
+
+// Version0_20_0Active reports whether the 0.20.0 line is in force given the
+// chain-active consensus version.
+func Version0_20_0Active(active Version) bool {
+	return active.MeetsConsensusMin(V0_20_0)
+}
