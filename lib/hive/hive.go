@@ -131,6 +131,12 @@ func (t *TransactionBroadcaster) populateSigningProps(tx *hivego.HiveTransaction
 		if err != nil {
 			return err
 		}
+		// HIVEGO-GETBLOCK-NO-HEIGHT-CHECK-1: hivego accepts a get_block reply for
+		// another height; TaPoS from the wrong block makes the leader's and the
+		// co-signers' txids differ or the tx born expired, so the round fails.
+		if hBlock.BlockNumber != bha {
+			return fmt.Errorf("hive get_block %d: the API answered block %d", bha, hBlock.BlockNumber)
+		}
 
 		refBlockNum := uint16(hBlock.BlockNumber & 0xffff)
 		refBlockPrefix, err := RefBlockPrefix(hBlock.BlockID)

@@ -53,3 +53,26 @@ func TestPopulateSigningProps_ShortHeadBlockIdIsAnError(t *testing.T) {
 		t.Fatalf("signing props from a 4-byte head_block_id: no error (tx %+v)", tx)
 	}
 }
+
+// HIVEGO-GETBLOCK-NO-HEIGHT-CHECK-1: a get_block reply for another height is
+// refused; the right block still yields signing props.
+func TestPopulateSigningProps_WrongHeightIsAnError(t *testing.T) {
+	block := func(id string) string {
+		return `[{"jsonrpc":"2.0","result":{"block":{"block_id":"` + id + `","timestamp":"2026-10-02T00:00:00"}},"id":0}]`
+	}
+	wrong := replyServer(t, block("00000007deadbeefdeadbeefdeadbeefdeadbeef"))
+	b := hive.TransactionBroadcaster{Client: hivego.NewHiveRpc([]string{wrong.URL})}
+	tx := hivego.HiveTransaction{}
+	if err := b.PopulateSigningProps(&tx, []int{5}); err == nil {
+		t.Fatalf("block 7 accepted as block 5 (tx %+v)", tx)
+	}
+	right := replyServer(t, block("00000005deadbeefdeadbeefdeadbeefdeadbeef"))
+	b = hive.TransactionBroadcaster{Client: hivego.NewHiveRpc([]string{right.URL})}
+	tx = hivego.HiveTransaction{}
+	if err := b.PopulateSigningProps(&tx, []int{5}); err != nil {
+		t.Fatalf("block 5 for block 5: %v", err)
+	}
+	if tx.RefBlockNum != 5 || tx.RefBlockPrefix != 0xefbeadde || tx.Expiration != "2026-10-02T00:00:30" {
+		t.Fatalf("signing props from block 5: ref %d prefix %#x exp %q", tx.RefBlockNum, tx.RefBlockPrefix, tx.Expiration)
+	}
+}
