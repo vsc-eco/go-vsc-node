@@ -390,7 +390,10 @@ func envOrDefault(key, def string) string {
 type Checkpoint struct {
 	LastScannedBlock uint64            `json:"last_scanned_block"`
 	SentWithdrawals  map[string]SentTx `json:"sent_withdrawals"`
-	BlockRetries     map[uint64]int    `json:"block_retries,omitempty"`
+	// VaultTxs: every transaction a vault sent, as the block scan saw it
+	// (SUBST-PROVE-1), keyed vaultTxKey(vault, nonce).
+	VaultTxs     map[string]minedVaultTx `json:"vault_txs,omitempty"`
+	BlockRetries map[uint64]int          `json:"block_retries,omitempty"`
 	// PendingMaps: map calls submitted to L2 whose on-chain result is not
 	// known yet, keyed by L2 tx id (B4).
 	PendingMaps map[string]PendingMap `json:"pending_maps,omitempty"`
@@ -697,6 +700,10 @@ type SentTx struct {
 	// MinedBlock: the final block it mined in, once seen while an earlier
 	// withdrawal held the confirm queue (I-21), so its header is asked for once.
 	MinedBlock uint64 `json:"mined_block,omitempty"`
+	// Foreign: TxHash is a vault transaction the bot did not broadcast, seen
+	// mined at this nonce by the block scan (SUBST-PROVE-1). SignedTxHex is
+	// empty: there is nothing of ours to re-post.
+	Foreign bool `json:"foreign,omitempty"`
 }
 
 // confirmVanishGrace: a submitted confirmSpend the node has no record of after
@@ -2345,6 +2352,69 @@ type detectedDeposit struct {
 type blockScanResult struct {
 	Deposits []detectedDeposit
 	BlockRaw json.RawMessage // full block JSON for proof construction
+	VaultTxs []minedVaultTx  // every transaction a vault sent in the block (SUBST-PROVE-1)
+}
+
+// SUBST-PROVE-1 (rows 4 and 54: EVM-THEFT-FEE-SUBSTITUTION-BLIND-1,
+// EVM-THEFT-NONCE-SUBSTITUTION-1): confirmSpend proves whichever transaction
+// mined at a withdrawal's nonce, and the bridge settles it if it is a version
+// the bridge signed or sets the theft halt if it is not (another content, or
+// gas terms above every signed version). The bot only ever proved the hashes
+// it broadcast itself, so a copy the vault key holder re-signed (same nonce,
+// another tip or content) was never proven: the bridge never saw it, the head
+// withdrawal stayed open for good (holding every later one) and no halt was
+// set; the count-based reportUnauthorizedSpend cannot see it (the nonce count
+// matches). Devnet 12-07: a 1 ETH fee burned that way, th unset after 6 min.
+// THORChain's Ethereum scanner reports every transaction a vault sends
+// (getTxInFromTransaction, isFromVault) and the chain judges it against the
+// scheduled outbound; this is that: the block scan, which already reads every
+// transaction of every block, notes each one sent by a vault, and the
+// withdrawal at that nonce adopts it when it is not one of the bot's own.
+type minedVaultTx struct {
+	Vault  string `json:"v"`
+	Nonce  uint64 `json:"n"`
+	Hash   string `json:"h"`
+	Proved bool   `json:"p,omitempty"` // proven once without settling the nonce: not proven again
+}
+
+func vaultTxKey(vault string, nonce uint64) string {
+	return strings.ToLower(vault) + "|" + strconv.FormatUint(nonce, 10)
+}
+
+// noteVaultTxsLocked records the scan's vault transactions; cp.mu is held.
+// A known one keeps its record (and its Proved mark).
+func (cp *Checkpoint) noteVaultTxsLocked(txs []minedVaultTx) {
+	for _, tx := range txs {
+		if cp.VaultTxs == nil {
+			cp.VaultTxs = map[string]minedVaultTx{}
+		}
+		k := vaultTxKey(tx.Vault, tx.Nonce)
+		if _, ok := cp.VaultTxs[k]; !ok {
+			cp.VaultTxs[k] = tx
+		}
+	}
+}
+
+// minedVaultTxAt is the transaction vault sent at nonce, if the scan saw one
+// that was not proven already.
+func (cp *Checkpoint) minedVaultTxAt(vault string, nonce uint64) (string, bool) {
+	cp.mu.Lock()
+	defer cp.mu.Unlock()
+	tx, ok := cp.VaultTxs[vaultTxKey(vault, nonce)]
+	if !ok || tx.Proved || tx.Hash == "" {
+		return "", false
+	}
+	return tx.Hash, true
+}
+
+// sentHash reports whether h is one of the broadcasts at stx's nonce.
+func sentHash(stx SentTx, h string) bool {
+	for _, x := range append([]string{stx.TxHash}, stx.PrevTxHashes...) {
+		if strings.EqualFold(x, h) {
+			return true
+		}
+	}
+	return false
 }
 
 // blockScanEntry pairs a scanBlock result with its error for the parallel
@@ -2470,6 +2540,7 @@ func scanBlock(rpc *ethRPC, height uint64, vaults []string, tokens map[string]st
 			From  string `json:"from"`
 			To    string `json:"to"`
 			Value string `json:"value"`
+			Nonce string `json:"nonce"`
 		} `json:"transactions"`
 	}
 	if err := json.Unmarshal(blockData, &block); err != nil {
@@ -2481,6 +2552,14 @@ func scanBlock(rpc *ethRPC, height uint64, vaults []string, tokens map[string]st
 	for _, v := range vaults {
 		if v != "" {
 			isVault[strings.ToLower(v)] = true
+		}
+	}
+
+	// SUBST-PROVE-1: every transaction a vault sent (its nonce from the block,
+	// no extra call).
+	for _, tx := range block.Transactions {
+		if from := strings.ToLower(tx.From); isVault[from] && tx.Hash != "" && tx.Nonce != "" {
+			result.VaultTxs = append(result.VaultTxs, minedVaultTx{Vault: from, Nonce: hexToUint64(tx.Nonce), Hash: strings.ToLower(tx.Hash)})
 		}
 	}
 
@@ -4295,6 +4374,7 @@ func runOnce(
 		for h, e := range scanResults {
 			if e.err == nil && e.result != nil {
 				cp.scanned[h] = e.result.Deposits
+				cp.noteVaultTxsLocked(e.result.VaultTxs)
 			} else {
 				failed++
 			}
@@ -4336,6 +4416,9 @@ func runOnce(
 				rescued = true
 			}
 			deps = sr.result.Deposits
+			cp.mu.Lock()
+			cp.noteVaultTxsLocked(sr.result.VaultTxs)
+			cp.mu.Unlock()
 		}
 		if len(deps) > 0 {
 			if !minsRead {
@@ -4643,6 +4726,17 @@ func handleWithdrawals(
 			cp.noteClosedCheckLocked(stx)
 		}
 	}
+	// SUBST-PROVE-1: a transaction of the nonces' vault below the closed
+	// nonces, or of another vault no longer scanned, is done with.
+	scannedVault := map[string]bool{}
+	for _, v := range cfg.scanVaults() {
+		scannedVault[strings.ToLower(v)] = true
+	}
+	for k, r := range cp.VaultTxs {
+		if ownerTx := owner != "" && strings.EqualFold(r.Vault, owner); (ownerTx && r.Nonce < confirmedNonce) || (!ownerTx && !scannedVault[r.Vault]) {
+			delete(cp.VaultTxs, k)
+		}
+	}
 	cp.mu.Unlock()
 
 	// RP-11: up to maxInFlightWithdrawals are in flight on consecutive vault
@@ -4684,6 +4778,19 @@ func broadcastWithdrawal(
 	ps := parsePendingSpend(nonce, spendData)
 	if ps == nil {
 		slog.Error("failed to parse pending spend", "nonce", nonce, "raw", spendData)
+		return
+	}
+
+	// SUBST-PROVE-1: the vault already sent a transaction at this nonce that
+	// is not one of the bot's broadcasts (a copy re-signed by whoever holds
+	// the vault key, or a version another relayer sent). Track it: the
+	// confirmation proves it, and the bridge settles it or sets the theft halt.
+	vault := spendVault(ps, cfg.VaultAddress)
+	if h, ok := cp.minedVaultTxAt(vault, nonce); ok && !(alreadySent && sentHash(existing, h)) {
+		slog.Warn("SUBST-PROVE-1: the vault sent a transaction at this withdrawal's nonce that the bot did not broadcast; proving it (the bridge settles a version it signed and sets the theft halt on anything else)",
+			"nonce", nonce, "vault", vault, "txHash", h)
+		recordSent(cp, nonceKey, SentTx{Vault: vault, TxHash: h, Nonce: nonce, SentAt: time.Now().Unix(), Foreign: true},
+			ps.UnsignedTxHex, existing, alreadySent)
 		return
 	}
 
@@ -4864,8 +4971,8 @@ func recordSent(cp *Checkpoint, nonceKey string, stx SentTx, unsignedTxHex strin
 // Re-posting the same signed tx is harmless: same hash, and a node that still
 // holds it answers "already known".
 func rebroadcastIfUnmined(rpc *ethRPC, cp *Checkpoint, nonceKey string, stx SentTx) {
-	if time.Since(time.Unix(stx.LastBroadcastAt, 0)) < rebroadcastInterval {
-		return
+	if stx.SignedTxHex == "" || time.Since(time.Unix(stx.LastBroadcastAt, 0)) < rebroadcastInterval {
+		return // SUBST-PROVE-1: an adopted transaction is already mined; nothing of ours to re-post
 	}
 	for _, h := range append([]string{stx.TxHash}, stx.PrevTxHashes...) {
 		if r, err := rpc.getReceipt(h); err == nil && r != nil {
@@ -4943,6 +5050,15 @@ func handleConfirmations(
 				slog.Info("confirmSpend confirmed on chain", "nonce", stx.Nonce, "l2Tx", stx.ConfirmTxId)
 				cp.mu.Lock()
 				delete(cp.SentWithdrawals, nonceKey)
+				// SUBST-PROVE-1: a substituted one leaves the nonce open (the
+				// bridge set the halt, or the owner acknowledged it): proving
+				// it again would only spend RC every tick.
+				if k := vaultTxKey(stx.Vault, stx.Nonce); stx.Foreign {
+					if r, ok := cp.VaultTxs[k]; ok && strings.EqualFold(r.Hash, stx.TxHash) {
+						r.Proved = true
+						cp.VaultTxs[k] = r
+					}
+				}
 				cp.mu.Unlock()
 				if stx.Nonce == nextConfirmable {
 					nextConfirmable++
