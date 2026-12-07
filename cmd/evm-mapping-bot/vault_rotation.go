@@ -962,6 +962,21 @@ func driveSweep(ctx context.Context, rpc *ethRPC, gql *vscGraphQL, sub *l2Submit
 		slog.Info("sweep already on chain; recorded without re-sending (SWEEP-RESTART-1)", "sweep", key, "asset", r.Asset, "tx", v.hash)
 	}
 
+	// SUBST-PROVE-1: the retiring generation sent a transaction at the sweep's
+	// nonce that is none of the signed versions (a copy re-signed by whoever
+	// holds its key). Track it: the confirmation below proves it and the bridge
+	// sets the theft halt (confirmSweep row 54 / C6 sweep site); the submitted
+	// confirm then holds this sweep (no second proof).
+	if h, ok := cp.minedVaultTxAt(gen.Address, r.Nonce); ok && !containsStr(ss.TxHashes, h) {
+		slog.Warn("SUBST-PROVE-1: the retiring vault sent a transaction at the sweep's nonce that the bot did not broadcast; proving it",
+			"sweep", key, "vault", gen.Address, "txHash", h)
+		ss.TxHashes = append(ss.TxHashes, h)
+		if ss.SentAt == 0 {
+			ss.SentAt = time.Now().Unix()
+		}
+		save()
+	}
+
 	// Broadcast each signed version not yet sent; while none has mined, re-post
 	// them every rebroadcastInterval, as an unmined withdrawal (B8): a shallow
 	// reorg or a mempool that dropped the tx would otherwise leave the sweep

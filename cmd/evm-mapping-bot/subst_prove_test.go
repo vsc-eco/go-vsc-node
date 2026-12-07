@@ -9,6 +9,7 @@ import (
 
 	"vsc-node/lib/dids"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	ethCrypto "github.com/ethereum/go-ethereum/crypto"
 )
@@ -169,4 +170,40 @@ func ethCryptoHexTx(t *testing.T, raw string) (*types.Transaction, error) {
 		t.Fatal(err)
 	}
 	return &tx, nil
+}
+
+// The sweep site (row 54 / C6): the retiring generation's key holder sends
+// another transaction at the sweep's nonce. The bot used to wait on its own
+// versions forever (sweep open for good, rotation stuck, no halt). Now it
+// proves the transaction that mined, once.
+func TestSUBSTPROVE1_ASubstitutedSweepIsProvenOnce(t *testing.T) {
+	w := newSweepRestartWorld(t)
+	w.l1.refuseMined = true
+	retiring := ethCrypto.PubkeyToAddress(rotKey(1).PublicKey)
+	elsewhere := common.HexToAddress("0x00000000000000000000000000000000000000ee")
+	thief := w.l1.block(50).addTx(t, rotKey(1), &types.DynamicFeeTx{Nonce: 7, GasTipCap: big.NewInt(1e9), GasFeeCap: big.NewInt(30e9), Gas: 21000, To: &elsewhere, Value: big.NewInt(5)})
+	cp := &Checkpoint{SentSweeps: map[string]SentSweep{}}
+	w.drive(cp)
+	if n := confirmSweeps(t, w.l2); n != 0 {
+		t.Fatalf("%d confirmSweep before the scan saw the substitute (control), want 0", n)
+	}
+	res, err := scanBlock(w.l1.rpc(t), 50, []string{retiring.Hex()}, map[string]string{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp.mu.Lock()
+	cp.noteVaultTxsLocked(res.VaultTxs)
+	cp.mu.Unlock()
+	w.drive(cp)
+	got := cp.SentSweeps["0-7"]
+	if !containsStr(got.TxHashes, strings.ToLower(thief.Hash().Hex())) || got.ConfirmTxId == "" || confirmSweeps(t, w.l2) != 1 {
+		t.Fatalf("entry %+v, %d confirmSweeps; want the substitute proven once", got, confirmSweeps(t, w.l2))
+	}
+	w.l2.status = func(string) string { return "CONFIRMED" }
+	for i := 0; i < 3; i++ {
+		w.drive(cp)
+	}
+	if n := confirmSweeps(t, w.l2); n != 1 {
+		t.Fatalf("%d confirmSweeps, want 1", n)
+	}
 }
