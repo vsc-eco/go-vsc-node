@@ -207,9 +207,15 @@ import (
 //     retrying. A new line rather than an addition to 0.15.0 (the batch mainnet
 //     raises its floor to next) or 0.17.0 (an unrelated rule). Inert until
 //     0.18.0 is chain-active, so settled history re-executes to the RC it froze.
+//   - 0.19.0 (consensusversion.V0_19_0): the wasm admission guard (row 5c,
+//     NATIVE-P2P-KEYSHARE-REACH-1). Before WasmEdge (C++, inside the process
+//     that holds the TSS shares) parses a contract module, a pure-Go check
+//     (modules/wasm/guard) admits only what Magi contracts use and refuses the
+//     rest with a fixed reason. It changes which calls fail, so it is
+//     consensus. Inert until 0.19.0 is chain-active.
 const (
 	currentMajor        uint64 = 0
-	currentConsensus    uint64 = 18
+	currentConsensus    uint64 = 19
 	currentNonConsensus uint64 = 0
 )
 

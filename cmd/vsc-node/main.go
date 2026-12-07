@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"os/signal"
@@ -276,6 +277,32 @@ func main() {
 	//Set below from vstream
 	var blockStatus common_types.BlockStatusGetter = nil
 	p2p := p2pInterface.New(witnessesDb, p2pConf, identityConfig, sysConfig, blockStatus)
+	// Row 5c guard 1 (opt-in KeyNodeGate): the committee of the current and
+	// previous election, by the peer ID each member last announced.
+	p2p.SetKeyNodeMembersSource(func() ([]string, error) {
+		cur, err := electionDb.GetElectionByHeight(math.MaxInt64 - 1)
+		if err != nil {
+			return nil, err
+		}
+		members := append([]elections.ElectionMember{}, cur.Members...)
+		if cur.Epoch > 0 {
+			if prev := electionDb.GetElection(cur.Epoch - 1); prev != nil {
+				members = append(members, prev.Members...)
+			}
+		}
+		seen := map[string]bool{}
+		var ids []string
+		for _, m := range members {
+			if seen[m.Account] {
+				continue
+			}
+			seen[m.Account] = true
+			if w, err := witnessesDb.GetWitnessAtHeight(m.Account, nil); err == nil && w != nil && w.PeerId != "" {
+				ids = append(ids, w.PeerId)
+			}
+		}
+		return ids, nil
+	})
 
 	announcementsManager, err := announcements.New(
 		hiveRpcClient,

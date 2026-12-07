@@ -395,6 +395,9 @@ type Streamer struct {
 	// vetoing every confirmation.
 	firstIdx   int
 	confirmIdx int
+	// vopsIdx: the provider the next virtual-op fetch starts at
+	// (HIVE-VOPS-UNCHECKED-INTEREST-1).
+	vopsIdx int
 	// servedBy is the index+1 of the provider that served the last
 	// fetchBlockBatch; 0 = the shared client (no providers set).
 	servedBy int
@@ -477,6 +480,42 @@ func (s *Streamer) Start() *promise.Promise[any] {
 	)
 }
 
+// ProviderCallTimeout bounds one Hive API call. hivego sets no HTTP timeout
+// (jsonrpc2client uses fasthttp's default client): an API process that stays
+// alive and never answers blocks the caller indefinitely (measured 11-30:
+// still blocked after 150 s), and a dead or dropped connection only errors
+// when TCP keepalive gives up, about 2.5 min. Block ranges already had this
+// bound (awaitBlockRange, 10 s); virtual ops and the head poll did not, and
+// from 0.19 virtual ops are asked of a second provider too.
+var ProviderCallTimeout = 10 * time.Second
+
+// boundedCall runs one provider call and gives up after ProviderCallTimeout.
+// A call that never returns leaks its goroutine; fasthttp caps open
+// connections per host (512), after which calls to that host fail at once.
+func boundedCall[T any](ctx context.Context, call func() (T, error)) (T, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	type result struct {
+		v   T
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		v, err := call()
+		ch <- result{v, err}
+	}()
+	tctx, cancel := context.WithTimeout(ctx, ProviderCallTimeout)
+	defer cancel()
+	select {
+	case r := <-ch:
+		return r.v, r.err
+	case <-tctx.Done():
+		var zero T
+		return zero, fmt.Errorf("hive api call gave up: %w", tctx.Err())
+	}
+}
+
 func updateHead(bc BlockClient) (uint64, error) {
 	props, err := bc.GetDynamicGlobalProps()
 	if err != nil {
@@ -513,7 +552,7 @@ func (s *Streamer) trackHeadHeight() {
 				// unlock immediately since we're not in a nested goroutine
 				updateLock.Unlock()
 
-				head, err := updateHead(s.client)
+				head, err := boundedCall(s.ctx, func() (uint64, error) { return updateHead(s.client) })
 				if err != nil {
 					vlog.Error("failed to update head height", "err", err)
 
@@ -621,9 +660,10 @@ func (s *Streamer) streamBlocks() {
 			// same block ids, transaction ids and Magi operations (hivego rotates
 			// to the next configured provider on every call). A forgery then
 			// needs two colluding providers. A disagreement is retried (the
-			// rotation reaches two honest providers); only a second provider that
-			// cannot be reached at all, CrossCheckMaxUnavailable times in a row,
-			// lets the batch through on one provider, with an ERROR.
+			// rotation reaches two honest providers). A second provider that cannot
+			// be reached is retried until one answers: the batch is never taken
+			// on one provider when two or more are configured
+			// (HIVE-CROSSCHECK-STUCK-FAILOPEN-1).
 			if ok, err := s.crossCheckBatch(startBlock, blocks); !ok {
 				vlog.Error("block batch not confirmed by a second provider; retrying", "startBlock", startBlock, "err", err)
 				select {
@@ -842,7 +882,9 @@ func (s *Streamer) storeBlocks(blocks []hivego.Block) error {
 			// if it had no virtual ops — permanently dropping deposits /
 			// payouts that depend on them. Fail closed: abort this batch so
 			// it is retried rather than persisting an incomplete block.
-			virtualOps, vopErr := s.client.FetchVirtualOps(int(block.BlockNumber), true, false)
+			// HIVE-VOPS-UNCHECKED-INTEREST-1: with two or more APIs the virtual
+			// ops are confirmed by a second provider, as the block itself is.
+			virtualOps, vopErr := s.fetchVirtualOpsConfirmed(int(block.BlockNumber))
 			if vopErr != nil {
 				return fmt.Errorf("streamer: FetchVirtualOps block %d: %w", block.BlockNumber, vopErr)
 			}
@@ -1005,12 +1047,10 @@ func (s *Streamer) validateBatch(startBlock uint64, blocks []hivego.Block) error
 	return nil
 }
 
-// CrossCheckMaxUnavailable: consecutive batches whose second-provider fetches
-// all fail (crossCheckFetchTries each) before a batch is accepted on one
-// provider alone. 7 x 3 tries keeps the same ~21-fetch budget as the old 20 x 1
-// (about 3.5 min when every other provider times out at the 10 s await), so the
-// stall when every other provider is down did not grow; a provider that
-// answers but DISAGREES never counts toward it.
+// CrossCheckMaxUnavailable: how many consecutive unconfirmed rounds pass
+// between two ERROR lines while no second provider can be reached. It no
+// longer lets a batch through on one provider (HIVE-CROSSCHECK-STUCK-FAILOPEN-1);
+// a provider that answers but DISAGREES never counts toward it.
 var CrossCheckMaxUnavailable = 7
 
 // crossCheckFetchTries: second-provider fetches per batch before the batch
@@ -1059,11 +1099,24 @@ func (s *Streamer) crossCheckBatch(startBlock uint64, blocks []hivego.Block) (bo
 		}
 	}
 	if err != nil || len(second) != len(blocks) {
+		// HIVE-CROSSCHECK-STUCK-FAILOPEN-1 (incident run 11-30, the Kelp DAO
+		// 2026-04 shape: poison one source, knock out the others, the verifier
+		// falls back to the poisoned one). A batch with Magi operations used to
+		// be accepted on ONE provider after CrossCheckMaxUnavailable unconfirmed
+		// rounds, so one lying API plus a few dead ones got a forged deposit
+		// credited. With two or more APIs configured it is now never taken on
+		// one: the node waits (the cursor holds, nothing is lost) and logs an
+		// ERROR every CrossCheckMaxUnavailable rounds until a second provider
+		// answers. A node with one configured API is unchanged (above).
 		s.crossCheckUnavailable++
-		if s.crossCheckUnavailable >= CrossCheckMaxUnavailable {
-			vlog.Error("H4: no second provider could confirm this batch; accepting it on ONE provider (degraded)", "startBlock", startBlock, "attempts", s.crossCheckUnavailable, "err", err)
-			s.crossCheckUnavailable = 0
-			return true, nil
+		// The next round asks the providers this one did not: the start used
+		// to move only when someone answered, so with five APIs the fourth
+		// alternative was never asked.
+		if n := len(s.providers); n >= 2 {
+			s.confirmIdx = (s.confirmIdx + crossCheckFetchTries) % n
+		}
+		if s.crossCheckUnavailable%CrossCheckMaxUnavailable == 0 {
+			vlog.Error("H4: no second Hive provider has confirmed this batch; it is NOT taken on one provider. Check this node's Hive APIs (HiveURIs)", "startBlock", startBlock, "rounds", s.crossCheckUnavailable, "err", err)
 		}
 		if err == nil {
 			err = fmt.Errorf("second provider returned %d blocks, want %d", len(second), len(blocks))
@@ -1091,6 +1144,16 @@ func (s *Streamer) compareCopies(blocks, second []hivego.Block) error {
 		a, b := blocks[i], second[i]
 		if a.BlockID != b.BlockID {
 			return fmt.Errorf("block #%d: providers disagree on the block id (%s vs %s)", a.BlockNumber, a.BlockID, b.BlockID)
+		}
+		// C0-L4 (R1b, 12-01): the header fields the node stores from the first
+		// copy. Timestamp becomes a Magi tx's timestamp (contracts read it as
+		// block.timestamp); Witness feeds the HBD price-feed tracker's active
+		// witness set. The block id does not bind them here: the node never
+		// recomputes it from the header, so a provider could serve the honest
+		// id with a forged timestamp or witness. Honest APIs return identical
+		// headers (measured 12-01 on all 4 defaults, 50 blocks).
+		if a.Timestamp != b.Timestamp || a.Witness != b.Witness || a.Previous != b.Previous || a.TransactionMerkleRoot != b.TransactionMerkleRoot {
+			return fmt.Errorf("block #%d: providers disagree on the block header", a.BlockNumber)
 		}
 		if strings.Join(a.TransactionIds, ",") != strings.Join(b.TransactionIds, ",") {
 			return fmt.Errorf("block #%d: providers disagree on the transaction ids", a.BlockNumber)
@@ -1137,4 +1200,97 @@ func (s *Streamer) txHasMagiOps(tx hivego.Transaction, height uint64) bool {
 		}
 	}
 	return false
+}
+
+// fetchVirtualOpsConfirmed fetches a block's virtual ops and, with two or more
+// APIs configured, has a second, different provider confirm the ones this node
+// uses (HIVE-VOPS-UNCHECKED-INTEREST-1, incident run 11-30). They used to come
+// from one provider and were never compared: the block cross-check covers block
+// ids, transaction ids and Magi operations only, so a lying API could add an
+// interest_operation for the gateway, which is credited with no cap. A
+// disagreement or an unreachable second provider fails the batch, which the
+// caller retries; it is never taken on one provider. One configured API: as
+// before.
+func (s *Streamer) fetchVirtualOpsConfirmed(block int) ([]hivego.VirtualOp, error) {
+	n := len(s.providers)
+	if n < 2 {
+		return boundedCall(s.ctx, func() ([]hivego.VirtualOp, error) { return s.client.FetchVirtualOps(block, true, false) })
+	}
+	first, i1, err := s.fetchVopsFrom(s.vopsIdx, -1, block, n)
+	if err != nil {
+		return nil, err
+	}
+	second, i2, err := s.fetchVopsFrom(i1+1, i1, block, crossCheckFetchTries)
+	if err != nil {
+		s.vopsIdx = (i1 + 1) % n
+		return nil, fmt.Errorf("virtual ops of block %d not confirmed by a second provider: %w", block, err)
+	}
+	if a, b := s.usedVopsKey(first), s.usedVopsKey(second); a != b {
+		s.vopsIdx = (i1 + 1) % n
+		return nil, fmt.Errorf("virtual ops of block %d: providers %d and %d disagree", block, i1, i2)
+	}
+	s.vopsIdx = (i2 + 1) % n
+	return first, nil
+}
+
+// fetchVopsFrom asks the providers in order from begin, skipping exclude, at
+// most maxTries of them, and returns the first answer with its provider index.
+func (s *Streamer) fetchVopsFrom(begin, exclude, block, maxTries int) ([]hivego.VirtualOp, int, error) {
+	n := len(s.providers)
+	tries := 0
+	var lastErr error
+	for i := 0; i < n && tries < maxTries; i++ {
+		idx := ((begin+i)%n + n) % n
+		if idx == exclude {
+			continue
+		}
+		tries++
+		p := s.providers[idx]
+		ops, err := boundedCall(s.ctx, func() ([]hivego.VirtualOp, error) { return p.FetchVirtualOps(block, true, false) })
+		if err == nil {
+			return ops, idx, nil
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no other provider to ask")
+	}
+	return nil, -1, lastErr
+}
+
+// usedVopsKey is the part of a block's virtual ops this node acts on: the ops
+// its virtual filters keep, by type, and for interest_operation the owner and
+// the interest amount and asset (state_engine.go reads exactly these). Fields
+// the node never reads are left out, so two honest APIs that format them
+// differently still agree.
+func (s *Streamer) usedVopsKey(ops []hivego.VirtualOp) string {
+	var b strings.Builder
+	for _, vop := range ops {
+		keep := false
+		for _, f := range s.vFilters {
+			if f(vop) {
+				keep = true
+				break
+			}
+		}
+		if !keep {
+			continue
+		}
+		b.WriteString(vop.Op.Type)
+		b.WriteByte('|')
+		if vop.Op.Type == "interest_operation" {
+			owner, _ := vop.Op.Value["owner"].(string)
+			b.WriteString(owner)
+			if in, ok := vop.Op.Value["interest"].(map[string]interface{}); ok {
+				amount, _ := in["amount"].(string)
+				nai, _ := in["nai"].(string)
+				b.WriteString("|" + amount + "|" + nai)
+			}
+		} else {
+			v, _ := json.Marshal(vop.Op.Value)
+			b.Write(v)
+		}
+		b.WriteByte('\n')
+	}
+	return b.String()
 }

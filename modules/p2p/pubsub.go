@@ -88,13 +88,7 @@ func NewPubSubService[Msg any](p2p *P2PServer, service PubSubServiceParams[Msg])
 	}
 
 	// Invalid messages are not relayed nor processed by subscribers
-	err = p2p.pubsub.RegisterTopicValidator(topicName, func(ctx context.Context, from peer.ID, msg *pubsub.Message) bool {
-		parsedMsg, err := service.ParseMessage(msg.GetData())
-		if err != nil {
-			return false
-		}
-		return service.ValidateMessage(ctx, from, msg, parsedMsg)
-	})
+	err = p2p.pubsub.RegisterTopicValidator(topicName, guardedValidator(topicName, service))
 	if err != nil {
 		return nil, err
 	}
@@ -209,4 +203,28 @@ func NewPubSubService[Msg any](p2p *P2PServer, service PubSubServiceParams[Msg])
 	}()
 
 	return res, nil
+}
+
+// guardedValidator is the topic validator: parse, then validate. A panic in
+// either rejects the message instead of crashing the node. go-libp2p-pubsub
+// v0.11.0 runs validators on its own goroutines with no recover, and a gossip
+// message reaches every node, so one message that makes a parser or
+// validator panic would otherwise take the whole network down at once
+// (hardening, incident-shape run 11-30). Every node rejects the same message,
+// so they stay consistent; a message that does not panic is handled exactly
+// as before.
+func guardedValidator[Msg any](topicName string, service PubSubServiceParams[Msg]) func(context.Context, peer.ID, *pubsub.Message) bool {
+	return func(ctx context.Context, from peer.ID, msg *pubsub.Message) (ok bool) {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Error("p2p topic validator panicked; message rejected", "topic", topicName, "from", from, "panic", r)
+				ok = false
+			}
+		}()
+		parsedMsg, err := service.ParseMessage(msg.GetData())
+		if err != nil {
+			return false
+		}
+		return service.ValidateMessage(ctx, from, msg, parsedMsg)
+	}
 }

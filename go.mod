@@ -4,6 +4,16 @@ go 1.25.7
 
 toolchain go1.25.10
 
+// CVE-2026-98432: a use-after-free in the Linux kernel's IPv4 TCP handshake. The bug is
+// the kernel's and only a patched kernel fixes it, but the only publicly demonstrated
+// exploit runs over an MPTCP listener -- and since Go 1.24 every net.Listen TCP socket is
+// one by default (net.defaultMPTCPEnabledListen). go-libp2p does not opt out, so the
+// node's public p2p port has been an MPTCP listener since we moved to Go 1.24+.
+// This takes every main package in the module back to the pre-1.24 default, which removes
+// that path. Dials are unaffected (their default was already off). Operators must still
+// patch and reboot; this is a stopgap, not a fix.
+godebug multipathtcp=0
+
 require (
 	github.com/99designs/gqlgen v0.17.90
 	github.com/JustinKnueppel/go-result v1.0.0
@@ -25,6 +35,7 @@ require (
 	github.com/protolambda/bls12-381-util v0.1.0
 	github.com/robfig/cron/v3 v3.0.1
 	github.com/rs/cors v1.11.1
+	github.com/tetratelabs/wazero v1.12.0
 	github.com/tinylib/msgp v1.6.3
 	github.com/vektah/gqlparser/v2 v2.5.33
 	github.com/vsc-eco/hivego v0.0.0-20260224180332-508b8c394435

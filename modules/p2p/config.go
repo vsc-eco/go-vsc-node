@@ -21,6 +21,13 @@ type p2pConfig struct {
 	// ranges. Edit the p2p config file and restart to ban.
 	BlockedPeers   []string
 	BlockedSubnets []string
+
+	// Key-node gate (row 5c guard 1). KeyNodeGate on a node that holds TSS
+	// shares: only the bootstrap peers, GateAllowPeers (base58 peer IDs, e.g.
+	// the operator's own sentries) and the current and previous committee may
+	// connect. Off by default.
+	KeyNodeGate    bool
+	GateAllowPeers []string
 }
 
 type p2pConfigStruct struct {

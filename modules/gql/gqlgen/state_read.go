@@ -161,6 +161,14 @@ func (r *queryResolver) simulateContractCallsOn(ctx context.Context, input Simul
 		}
 	}
 
+	// DRYRUN-CPU-UNBOUNDED-1: at most simulateMaxInflight dry runs execute at
+	// once (after the cheap input checks, before any state is read).
+	release, ok := acquireSimulateSlot(ctx)
+	if !ok {
+		return nil, fmt.Errorf("dry runs busy on this node (%d running), retry the preview", cap(simulateSlots))
+	}
+	defer release()
+
 	// Block context: the newest block the state engine has PROCESSED, the same
 	// state the ledger and contract sessions below read (H26, row 53). It used
 	// to be the newest STORED Hive block, which runs ahead of the processed state

@@ -11,7 +11,6 @@ import (
 var DefaultHiveURIs = []string{
 	"https://api.hive.blog",
 	"https://techcoderx.com",
-	"https://hive-api.3speak.tv",
 	"https://api.openhive.network",
 	"https://api.deathwing.me",
 }

@@ -154,6 +154,17 @@ type ExecContextValue interface {
 	// BigSwapAmountsActive reports whether pendulum_apply_swap_fees takes big
 	// amounts (consensus 0.13.0, SP-0d).
 	BigSwapAmountsActive() bool
+	// WasmAdmissionGuardActive reports whether a contract module must pass
+	// modules/wasm/guard before WasmEdge loads it (consensus 0.19.0, row 5c).
+	WasmAdmissionGuardActive() bool
+	// TxComputeBudgetActive reports whether this call tree shares one
+	// instruction budget (consensus 0.19.0, row 4).
+	TxComputeBudgetActive() bool
+	// InstrLimit is the instruction cost this VM may still reach: the call
+	// tree's budget less what its nested calls already used.
+	InstrLimit() uint
+	// SetInstrUsage records the instruction cost this VM has spent so far.
+	SetInstrUsage(n uint)
 	TssKeySign(keyId string, msg string) result.Result[string]
 	PendulumApplySwapFees(args PendulumSwapFeeArgs) result.Result[PendulumSwapFeeResult]
 }

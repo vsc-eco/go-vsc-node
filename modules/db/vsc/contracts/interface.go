@@ -125,4 +125,7 @@ const (
 	// From consensus 0.16.0: the call would take its contract's output for the
 	// block, or the block's ledger record, over its size bound.
 	OUTPUT_TOO_LARGE ContractOutputError = "output_too_large"
+	// From consensus 0.19.0: the contract module did not pass the wasm
+	// admission guard (modules/wasm/guard), so WasmEdge never loaded it.
+	WASM_GUARD_REFUSED ContractOutputError = "wasm_guard_refused"
 )
