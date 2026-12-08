@@ -290,8 +290,20 @@ func TestRealWasm_D3_StuckWithdrawalIsRolledBack(t *testing.T) {
 		t.Fatal("rolled 1199 L1 blocks after the withdrawal was queued, want refused")
 	}
 	rwHeaderAt(ct, 1300, &fakeChain{}, now)
+	// EVM-RESIGN-GASDEBT-DRIFT-1: the roll's gas beyond what the withdrawal
+	// prepaid (none here) comes from the gas reserve; an empty reserve refuses
+	// it, and nothing is signed.
+	if r := rwCall(ct, "hive:carol", "rollWithdrawal", []byte(`{"nonce":0}`)); r.Success || !strings.Contains(r.ErrMsg, "EVM-RESIGN-GASDEBT-DRIFT-1") {
+		t.Fatalf("roll with an empty gas reserve: success %v %s, want refused", r.Success, r.ErrMsg)
+	}
+	// Mainnet's gas reserve, 12-08, and the custody that holds it.
+	ct.StateSet(rwBridge, "gr", "70399088088106536")
+	ct.StateSet(rwBridge, "s-eth", "70399088088106536|0|0|0")
 	if r := rwCall(ct, "hive:carol", "rollWithdrawal", []byte(`{"nonce":0}`)); !r.Success {
 		t.Fatalf("rollWithdrawal: %s: %s", r.Err, r.ErrMsg)
+	}
+	if gr, _ := new(big.Int).SetString(ct.StateGet(rwBridge, "gr"), 10); gr == nil || gr.Cmp(big.NewInt(70399088088106536)) >= 0 {
+		t.Fatalf("gas reserve %q after the roll, want the roll's gas taken from it", ct.StateGet(rwBridge, "gr"))
 	}
 	ps := parsePendingSpend(0, ct.StateGet(rwBridge, "d-0"))
 	if ps == nil {
