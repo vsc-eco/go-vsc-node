@@ -737,7 +737,6 @@ func TestEVMBridge_WReal_SepoliaProofs(t *testing.T) {
 	// it if the run fails, so the gas-only deploy goes first and the value
 	// sends only start once the wallet is known to cover all of them.
 	toReserve := []byte("to_reserve=1")
-	usdcDep := usdcCall("transfer(address,uint256)", vault, big.NewInt(2_000_000))
 	// RP-7: MagiDeposit for this vault (CREATE2 through the deterministic
 	// deployment proxy), and a deposit through it for another recipient.
 	mdHex, err := os.ReadFile(evmArtifact(t, "EVM_MAGI_DEPOSIT_HEX"))
@@ -754,13 +753,19 @@ func TestEVMBridge_WReal_SepoliaProofs(t *testing.T) {
 	dc := ethCrypto.CreateAddress2(create2Deployer, [32]byte{}, ethCrypto.Keccak256(mdInit))
 	mdRecipient := evmDID(cryptoPubkeyAddr(mustKey(t)))
 	mdCall := depositCalldata("deposit(string)", nil, mdRecipient)
+	// EXPLICIT-1: the user's own deposits name the account: ETH with
+	// deposit_to, USDC through MagiDeposit.depositToken (approve first).
+	userData := []byte("deposit_to=" + evmDID(wallet))
+	usdcApprove := usdcCall("approve(address,uint256)", dc, big.NewInt(2_000_000))
+	usdcDep := depositCalldata("depositToken(address,uint256,string)", [][]byte{usdcAddr.Bytes(), big.NewInt(2_000_000).Bytes()}, evmDID(wallet))
+	const depositTokenGasBound = 150_000 // cannot be estimated before the approve lands
 	{
 		// Upper bounds: before the reserve deposit every send to the vault is
-		// priced as creating its account. F15's two 21,000-gas deposits and
-		// F16's creation tx come later.
-		const laterGas = 2*21_000 + 400_000
-		gas := estimate(wallet, vault, reserveDep, toReserve) + estimate(wallet, vault, userDep, nil) +
-			estimate(wallet, usdcAddr, nil, usdcDep) + estimate(wallet, dc, mdDep, mdCall) + laterGas
+		// priced as creating its account. F15's two 40,000-gas deposits (they
+		// carry deposit_to, EXPLICIT-1) and F16's creation tx come later.
+		const laterGas = 2*40_000 + 400_000
+		gas := estimate(wallet, vault, reserveDep, toReserve) + estimate(wallet, vault, userDep, userData) +
+			estimate(wallet, usdcAddr, nil, usdcApprove) + depositTokenGasBound + estimate(wallet, dc, mdDep, mdCall) + laterGas
 		_, feeCap, err := l1.fees(ctx)
 		if err != nil {
 			t.Fatal(err)
@@ -780,11 +785,14 @@ func TestEVMBridge_WReal_SepoliaProofs(t *testing.T) {
 		t.Fatalf("reserve deposit: %v %+v", err, rcRes)
 	}
 	t.Logf("GLAM-1 MEASURED: the first deposit to the new vault account used %d gas", rcRes.GasUsed)
-	rcEth, err := l1.send(ctx, walletKey, vault, userDep, nil, estimate(wallet, vault, userDep, nil))
+	rcEth, err := l1.send(ctx, walletKey, vault, userDep, userData, estimate(wallet, vault, userDep, userData))
 	if err != nil || rcEth.Status != 1 {
 		t.Fatalf("ETH deposit: %v %+v", err, rcEth)
 	}
-	rcUsdc, err := l1.send(ctx, walletKey, usdcAddr, new(big.Int), usdcDep, estimate(wallet, usdcAddr, nil, usdcDep))
+	if rcAp, err := l1.send(ctx, walletKey, usdcAddr, new(big.Int), usdcApprove, estimate(wallet, usdcAddr, nil, usdcApprove)); err != nil || rcAp.Status != 1 {
+		t.Fatalf("USDC approve for the MagiDeposit: %v %+v", err, rcAp)
+	}
+	rcUsdc, err := l1.send(ctx, walletKey, dc, new(big.Int), usdcDep, estimate(wallet, dc, nil, usdcDep))
 	if err != nil || rcUsdc.Status != 1 {
 		t.Fatalf("USDC deposit: %v %+v", err, rcUsdc)
 	}
@@ -1169,13 +1177,13 @@ func TestEVMBridge_WReal_SepoliaProofs(t *testing.T) {
 	// F15: legacy and access-list deposits; F16: a deposit forwarded by a
 	// contract's creation code (an internal tx to the vault).
 	rcLegacy, err := l1.sendTx(ctx, walletKey, func(n uint64) ethtypes.TxData {
-		return &ethtypes.LegacyTx{Nonce: n, GasPrice: big.NewInt(2e9), Gas: 21000, To: &vault, Value: smallDep}
+		return &ethtypes.LegacyTx{Nonce: n, GasPrice: big.NewInt(2e9), Gas: 40000, To: &vault, Value: smallDep, Data: userData}
 	})
 	if err != nil || rcLegacy.Status != 1 {
 		t.Errorf("F15 NOT RUN: legacy deposit: %v %+v", err, rcLegacy)
 	}
 	rcAL, err := l1.sendTx(ctx, walletKey, func(n uint64) ethtypes.TxData {
-		return &ethtypes.AccessListTx{ChainID: l1.chainID, Nonce: n, GasPrice: big.NewInt(2e9), Gas: 21000, To: &vault, Value: smallDep}
+		return &ethtypes.AccessListTx{ChainID: l1.chainID, Nonce: n, GasPrice: big.NewInt(2e9), Gas: 40000, To: &vault, Value: smallDep, Data: userData}
 	})
 	if err != nil || rcAL.Status != 1 {
 		t.Errorf("F15 NOT RUN: access-list deposit: %v %+v", err, rcAL)

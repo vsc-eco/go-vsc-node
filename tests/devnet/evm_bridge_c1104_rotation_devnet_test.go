@@ -149,17 +149,15 @@ func TestEVMBridge_C1104_RotationFaults(t *testing.T) {
 	if err := anvil.SetBalance(ctx, depAddr, eth(8)); err != nil {
 		t.Fatal(err)
 	}
-	_, ethBlock, err := anvil.SendETH(ctx, depKey, vault0, eth(6))
+	_, ethBlock, err := anvil.SendETHTo(ctx, depKey, vault0, eth(6), evmDID(depAddr))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if rc, err := anvil.SendTx(ctx, ownerKey, &usdc, usdcCall("mint(address,uint256)", depAddr, usd(30)), 100_000); err != nil || rc.Status != 1 {
 		t.Fatalf("mint: %v", err)
 	}
-	rc, err := anvil.SendTx(ctx, depKey, &usdc, usdcCall("transfer(address,uint256)", vault0, usd(25)), 100_000)
-	if err != nil || rc.Status != 1 {
-		t.Fatalf("usdc deposit: %v", err)
-	}
+	// EXPLICIT-1: a token deposit is credited only through MagiDeposit naming its recipient.
+	rc := DepositTokenTo(t, ctx, anvil, depKey, usdc, DeployMagiDeposit(t, ctx, anvil, ownerKey, vault0), usd(25), evmDID(depAddr))
 	for _, b := range []uint64{ethBlock, rc.BlockNumber.Uint64()} {
 		if err := e.plantFinalized(anvil, b); err != nil {
 			t.Fatal(err)

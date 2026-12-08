@@ -30,7 +30,8 @@ func TestRealWasm_E23_DepositsWaitForTheKeysCheckSignature(t *testing.T) {
 	userKey, _ := ethCrypto.GenerateKey()
 	c := &fakeChain{}
 	tx := c.addTx(t, userKey, &types.DynamicFeeTx{
-		GasTipCap: big.NewInt(1e9), GasFeeCap: big.NewInt(30e9), Gas: 21000, To: &vault, Value: big.NewInt(1e18),
+		GasTipCap: big.NewInt(1e9), GasFeeCap: big.NewInt(30e9), Gas: 60000, To: &vault, Value: big.NewInt(1e18),
+		Data: []byte("deposit_to=" + rwDID(ethCrypto.PubkeyToAddress(userKey.PublicKey))), // EXPLICIT-1
 	})
 	rwHeader(ct, c)
 	ct.StateSet(rwBridge, "rl-"+rwRelayer, "1")

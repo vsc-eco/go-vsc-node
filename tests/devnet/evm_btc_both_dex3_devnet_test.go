@@ -131,12 +131,11 @@ func (x *dex3) setup() {
 	if rc, err := b.anvil.SendTx(ctx, b.usdcOwner, &b.usdc, usdcCall("mint(address,uint256)", depAddr, bbUSD(30)), 100_000); err != nil || rc.Status != 1 {
 		t.Fatalf("mint: %v", err)
 	}
-	if _, _, err := b.anvil.SendETH(ctx, depKey, b.vault0, bbEth(2)); err != nil {
+	if _, _, err := b.anvil.SendETHTo(ctx, depKey, b.vault0, bbEth(2), evmDID(depAddr)); err != nil {
 		t.Fatal(err)
 	}
-	if rc, err := b.anvil.SendTx(ctx, depKey, &b.usdc, usdcCall("transfer(address,uint256)", b.vault0, bbUSD(30)), 100_000); err != nil || rc.Status != 1 {
-		t.Fatalf("usdc deposit: %v", err)
-	}
+	// EXPLICIT-1: a token deposit is credited only through MagiDeposit naming its recipient.
+	DepositTokenTo(t, ctx, b.anvil, depKey, b.usdc, DeployMagiDeposit(t, ctx, b.anvil, b.usdcOwner, b.vault0), bbUSD(30), evmDID(depAddr))
 	// 10,000 HBD as the other user DIDs: the transfers below declare rc_limit 5,000,000, and 1,000 HBD
 	// gives only 1,000,000 RC (DEX3 11-11 16:14: "not enough RCS available: 1000000 < 5000000").
 	if err := e.fundDID(dep, "10000.000"); err != nil {

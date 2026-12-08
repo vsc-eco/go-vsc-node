@@ -180,6 +180,9 @@ func TestEVMBridge_W9_MainnetWeather(t *testing.T) {
 			t.Fatalf("mint: %v", err)
 		}
 	}
+	// EXPLICIT-1: the USDC holder deposits through MagiDeposit (deployed while
+	// mining still runs; the batched block below has no room to wait).
+	dc := DeployMagiDeposit(t, ctx, anvil, ownerKey, vault)
 	depAmounts := []*big.Int{eth(1, 1), eth(1, 2), eth(2, 1000)} // 1, 0.5, 0.002 ETH (the floor is 0.001)
 	dustAmounts := []*big.Int{eth(9, 10000), big.NewInt(1)}      // 0.0009 ETH, 1 wei
 	if err := anvilCall("evm_setIntervalMining", 0); err != nil {
@@ -202,7 +205,8 @@ func TestEVMBridge_W9_MainnetWeather(t *testing.T) {
 		}
 	}
 	for i, k := range deps {
-		send(k, 0, vault, depAmounts[i], nil, 21_000)
+		// EXPLICIT-1: a credited deposit names its account (deposit_to).
+		send(k, 0, vault, depAmounts[i], []byte("deposit_to="+evmDID(cryptoPubkeyAddr(k))), 80_000)
 	}
 	for i, k := range dusts {
 		send(k, 0, vault, dustAmounts[i], nil, 21_000)
@@ -214,7 +218,10 @@ func TestEVMBridge_W9_MainnetWeather(t *testing.T) {
 		}
 		return n
 	}
-	send(usdcHolder, usdcNonce(usdcHolder), usdc, new(big.Int), usdcCall("transfer(address,uint256)", vault, usd(5_000_000)), 100_000)
+	hn := usdcNonce(usdcHolder)
+	send(usdcHolder, hn, usdc, new(big.Int), usdcCall("approve(address,uint256)", dc, usd(5_000_000)), 100_000)
+	send(usdcHolder, hn+1, dc, new(big.Int), depositCalldata("depositToken(address,uint256,string)",
+		[][]byte{usdc.Bytes(), usd(5_000_000).Bytes()}, evmDID(cryptoPubkeyAddr(usdcHolder))), 300_000)
 	send(usdcDust, usdcNonce(usdcDust), usdc, new(big.Int), usdcCall("transfer(address,uint256)", vault, usd(50_000)), 100_000) // 0.05 USDC; the floor is 0.1
 	if err := anvil.Mine(ctx, 1); err != nil {
 		t.Fatal(err)

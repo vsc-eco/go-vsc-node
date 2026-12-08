@@ -334,7 +334,10 @@ func prS9EthereumDepositSwapOwedHome(t *testing.T, x *dex3, check prCheck) {
 		t.Fatal(err)
 	}
 	deposit := new(big.Int).Div(bbEth(1), big.NewInt(20)) // 0.05 ETH
-	data := []byte("swap_to=hive:magi.test2&asset_out=hbd&min_amount_out=999999999999")
+	// EXPLICIT-1 / D2: a swap from Ethereum names its chain (MAGI written out), or
+	// the bridge refuses it before the router; this step is the ROUTER failing
+	// (min_amount_out out of reach), so the chain must be there.
+	data := []byte("swap_to=hive:magi.test2&asset_out=hbd&destination_chain=MAGI&min_amount_out=999999999999")
 	rc, err := sendValue(ctx, b.anvil, key, b.vault0, deposit, data, 100_000)
 	if err != nil || rc.Status != 1 {
 		t.Fatalf("deposit with a swap: %v", err)
