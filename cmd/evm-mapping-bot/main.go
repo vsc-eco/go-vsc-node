@@ -710,10 +710,23 @@ type SentTx struct {
 // this long was deleted from the pool (it lost its nonce) and never ran.
 var confirmVanishGrace = 10 * time.Minute
 
-// checkRelayerRegistered logs at ERROR when the bot's DID is not a registered
-// relayer (B10): the contract refuses ETH deposit maps from any other caller, so
-// every ETH deposit would fail on chain and be dead-lettered. Non-fatal: ERC-20
-// maps and withdrawals do not need the registration, and it can be added later.
+// checkRelayerRegistered reports whether the bot's DID is a registered relayer
+// (B10).
+//
+// It used to log this at ERROR, saying the contract refuses ETH deposit maps
+// without the registration. That was true of the May 2026 contract, whose
+// HandleMap gated the native-ETH branch on IsWhitelistedRelayer because routing
+// intent then came from the relayer-supplied params.Instructions. Intent now
+// comes from the PROVEN L1 calldata, params.Instructions is dead, and the map
+// export has no caller gate at all -- IsWhitelistedRelayer has exactly two
+// callers left in the contract: retryPayoutReturn, and sendHome with owed=1
+// (which also accepts the owed address itself). Verified against the deployed
+// contract 2026-12-05; this bot mapped real deposits on testnet while
+// unregistered.
+//
+// So an unregistered bot maps fine. The registration only buys retryPayoutReturn
+// and the ability to refund someone else's owed-home balance. Logged at INFO: an
+// ERROR here sends an operator chasing a problem that is not there.
 func checkRelayerRegistered(ctx context.Context, gql *vscGraphQL, contractID, did string) {
 	state, err := gql.fetchContractState(ctx, contractID, []string{"rl-" + did})
 	if err != nil {
@@ -721,7 +734,7 @@ func checkRelayerRegistered(ctx context.Context, gql *vscGraphQL, contractID, di
 		return
 	}
 	if state["rl-"+did] != "1" {
-		slog.Error("this bot's DID is not a registered relayer: the contract refuses its ETH deposit maps until registerRelayer runs",
+		slog.Info("this bot's DID is not a registered relayer: maps and withdrawals are unaffected; only retryPayoutReturn and refunding another address's owed-home need it",
 			"did", did, "contract", contractID)
 	}
 }
