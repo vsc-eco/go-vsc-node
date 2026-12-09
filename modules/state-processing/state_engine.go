@@ -150,6 +150,11 @@ type StateEngine struct {
 	//First Tx of batch
 	firstTxHeight uint64
 
+	// slotCallRc is the RC user contract calls have used in slot
+	// slotCallRcSlot (0.20.0 slot call budget, slot_call_budget.go).
+	slotCallRcSlot uint64
+	slotCallRc     int64
+
 	slotStatus *SlotStatus
 
 	BlockHeight int
@@ -2909,8 +2914,23 @@ func (se *StateEngine) ExecuteBatch() {
 				boundCall.meta = lastContractMeta
 				boundCall.stateCid = lastStateCid
 			}
+			// 0.20.0 (COMPUTE-PER-BLOCK-UNBOUNDED-1): a slot's user calls share
+			// params.MAX_SLOT_CALL_RC (slot_call_budget.go). A call that finds
+			// it used fails before it runs, charged the 100 RC minimum; it
+			// takes the failed-call path below, so its output carries the
+			// reason.
+			slotBudgeted := vscTx.Type() == "call" && slotCallBudgetCounts(payer) &&
+				consensusversion.SlotCallBudgetActive(versionAt(vscTx.TxSelf().BlockHeight))
 			execOpStart := time.Now()
-			result := executeTxSafely(vscTx, se, ledgerSession, rcSession, callSession, payer)
+			var result TxResult
+			if slotBudgeted && slotCallBudgetFull(se.slotCallRcUsed(se.slotStatus.SlotHeight)) {
+				result = slotCallBudgetUsedResult()
+			} else {
+				result = executeTxSafely(vscTx, se, ledgerSession, rcSession, callSession, payer)
+				if slotBudgeted {
+					se.addSlotCallRc(se.slotStatus.SlotHeight, result.RcUsed)
+				}
+			}
 			se.profiler.Record(PhaseExecuteBatchOp(vscTx.Type()), time.Since(execOpStart))
 
 			log.Debug(

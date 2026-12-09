@@ -35,6 +35,25 @@ const MAX_TX_COMPUTE_RC = 3_000
 // MAX_TX_INSTR_COST is MAX_TX_COMPUTE_RC in WasmEdge instruction cost.
 const MAX_TX_INSTR_COST = MAX_TX_COMPUTE_RC * CYCLE_GAS_PER_RC
 
+// MAX_SLOT_CALL_RC is the RC that user contract calls may use in one slot
+// (consensus 0.20.0, COMPUTE-PER-BLOCK-UNBOUNDED-1). MAX_TX_COMPUTE_RC bounds
+// one call; nothing bounded how many run in a slot, so calls a payer could
+// afford kept every node busy past the slot (90 capped calls stalled a devnet
+// ~10 min). Once a slot's calls have used this much, the slot's later calls
+// fail before they run and are charged the 100 RC minimum of a call that fails
+// before it runs; the next slot starts again from zero. Calls signed by the
+// network's oracle DIDs are not counted. A call counts at its RcUsed, storage
+// included, so a storage-heavy call uses the budget too.
+//
+// Measured on mainnet, 28 days to Hive 112,324,529 (RC-record deltas and dry
+// runs): the busiest slots' user calls used 11,360 RC, a bot's 10 claim_pool
+// calls, and run in order against this budget no call of those 28 days would
+// have been refused. A call is counted at its full RC: a host-call loop that
+// holds a node 7-12.5 s pays 46k RC or more, so it is the only call of its
+// slot. At the instruction rate of a capped call (3,000 RC in ~4.2 s),
+// 15,000 RC is ~21 s of a 30 s slot.
+const MAX_SLOT_CALL_RC = 15_000
+
 // Areweave does $10.5 per GB we can use less b/c we charge for reads and modifications as well
 // 19 RCs per new written byte ($4/GB)
 // 1 RC per read or modified byte ($0.21/GB)

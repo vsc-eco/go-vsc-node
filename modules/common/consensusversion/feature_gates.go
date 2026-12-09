@@ -1542,3 +1542,13 @@ func PendulumAprWithheldActive(active Version) bool {
 func GatewayDustLastActive(active Version) bool {
 	return Version0_20_0Active(active)
 }
+
+// SlotCallBudgetActive (0.20.0, COMPUTE-PER-BLOCK-UNBOUNDED-1) reports whether
+// a slot's user contract calls share params.MAX_SLOT_CALL_RC: once the slot's
+// calls have used it, later calls in that slot fail before they run and are
+// charged the 100 RC minimum of a call that fails before it runs. Calls signed
+// by an oracle DID are neither counted nor refused. Resolve `active` from the
+// call's block height.
+func SlotCallBudgetActive(active Version) bool {
+	return Version0_20_0Active(active)
+}
