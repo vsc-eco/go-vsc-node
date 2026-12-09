@@ -550,14 +550,16 @@ func (e *evmBridgeEnv) fundDID(did, hbdAmount string) error {
 
 // depositETH performs a full ETH deposit (L1 anvil -> mock-planted header -> map)
 // and returns the credited L2 DID. The relayer (ownerAcct) must be registered.
-// amountWei is the deposit value, credited in full (DEPOSIT-FREE-1).
+// amountWei is the deposit value, credited in full (DEPOSIT-FREE-1). The
+// transfer names the depositor's own DID in its calldata: under EXPLICIT-1 a
+// plain transfer with no instruction is owed home, never credited.
 func (e *evmBridgeEnv) depositETH(anvil *Anvil, depKey *ecdsa.PrivateKey, vaultAddr ethcommon.Address, amountWei *big.Int) (string, error) {
 	ctx := e.ctx
 	depAddr := ethCrypto.PubkeyToAddress(depKey.PublicKey)
 	if err := anvil.SetBalance(ctx, depAddr, new(big.Int).Add(amountWei, big.NewInt(1e18))); err != nil {
 		return "", err
 	}
-	txHash, blockM, err := anvil.SendETH(ctx, depKey, vaultAddr, amountWei)
+	txHash, blockM, err := anvil.SendETHTo(ctx, depKey, vaultAddr, amountWei, evmDID(depAddr))
 	if err != nil {
 		return "", fmt.Errorf("deposit send: %w", err)
 	}

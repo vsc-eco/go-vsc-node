@@ -427,7 +427,7 @@ func TestEVMBridge_C1104_RotationFaults(t *testing.T) {
 	if err := anvil.SetBalance(ctx, dep2Addr, eth(1)); err != nil {
 		t.Fatal(err)
 	}
-	_, dep2Block, err := anvil.SendETH(ctx, dep2Key, vault0, big.NewInt(5e16))
+	_, dep2Block, err := anvil.SendETHTo(ctx, dep2Key, vault0, big.NewInt(5e16), user2)
 	if err != nil {
 		t.Fatal(err)
 	}
