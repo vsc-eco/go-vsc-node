@@ -563,39 +563,8 @@ func (e *evmBridgeEnv) depositETH(anvil *Anvil, depKey *ecdsa.PrivateKey, vaultA
 	if err != nil {
 		return "", fmt.Errorf("deposit send: %w", err)
 	}
-	_ = anvil.Mine(ctx, 6)
-	if err := pollUntil(ctx, 60*time.Second, func() bool { f, e2 := anvil.Finalized(ctx); return e2 == nil && f >= blockM }); err != nil {
-		return "", fmt.Errorf("deposit block %d not finalized", blockM)
-	}
-	hdr, err := anvil.Header(ctx, blockM)
-	if err != nil {
+	if err := e.mapETHTx(anvil, txHash, blockM); err != nil {
 		return "", err
-	}
-	if err := e.plantHeader(hdr, evmChainID); err != nil {
-		return "", err
-	}
-	txIndex, err := anvil.FindTxIndex(ctx, blockM, txHash)
-	if err != nil {
-		return "", err
-	}
-	rawHex, proofHex, err := anvil.TxTrieProof(ctx, blockM, txIndex)
-	if err != nil {
-		return "", err
-	}
-	// FAILDEP-1: an ETH map carries the receipt proof so the contract can check
-	// the tx succeeded (a reverted transfer moved nothing).
-	_, rcptProofHex, err := anvil.ReceiptTrieProof(ctx, blockM, txIndex)
-	if err != nil {
-		return "", err
-	}
-	rcptProofB64, err := b64Proof(rcptProofHex)
-	if err != nil {
-		return "", err
-	}
-	payload := fmt.Sprintf(`{"tx_data":{"block_height":%d,"tx_index":%d,"raw_hex":"%s","merkle_proof_hex":"%s","receipt_proof":"%s","deposit_type":"eth"},"instructions":[]}`,
-		blockM, txIndex, rawHex, proofHex, rcptProofB64)
-	if _, err := e.callOnce(e.ownerNode, e.amID, "map", payload); err != nil {
-		return "", fmt.Errorf("map: %w", err)
 	}
 	did := evmDID(depAddr)
 	balKey := "a-" + did + "-eth"
@@ -606,6 +575,49 @@ func (e *evmBridgeEnv) depositETH(anvil *Anvil, depKey *ecdsa.PrivateKey, vaultA
 		return "", fmt.Errorf("deposit not credited to %s", did)
 	}
 	return did, nil
+}
+
+// mapETHTx maps the ETH transfer txHash (mined in blockM) as the relayer: it
+// finalizes the block, plants its header in the mock verifier and calls map
+// with the tx and receipt proofs. The transfer's own calldata carries its
+// instruction (deposit_to=..., to_reserve=1).
+func (e *evmBridgeEnv) mapETHTx(anvil *Anvil, txHash ethcommon.Hash, blockM uint64) error {
+	ctx := e.ctx
+	_ = anvil.Mine(ctx, 6)
+	if err := pollUntil(ctx, 60*time.Second, func() bool { f, e2 := anvil.Finalized(ctx); return e2 == nil && f >= blockM }); err != nil {
+		return fmt.Errorf("deposit block %d not finalized", blockM)
+	}
+	hdr, err := anvil.Header(ctx, blockM)
+	if err != nil {
+		return err
+	}
+	if err := e.plantHeader(hdr, evmChainID); err != nil {
+		return err
+	}
+	txIndex, err := anvil.FindTxIndex(ctx, blockM, txHash)
+	if err != nil {
+		return err
+	}
+	rawHex, proofHex, err := anvil.TxTrieProof(ctx, blockM, txIndex)
+	if err != nil {
+		return err
+	}
+	// FAILDEP-1: an ETH map carries the receipt proof so the contract can check
+	// the tx succeeded (a reverted transfer moved nothing).
+	_, rcptProofHex, err := anvil.ReceiptTrieProof(ctx, blockM, txIndex)
+	if err != nil {
+		return err
+	}
+	rcptProofB64, err := b64Proof(rcptProofHex)
+	if err != nil {
+		return err
+	}
+	payload := fmt.Sprintf(`{"tx_data":{"block_height":%d,"tx_index":%d,"raw_hex":"%s","merkle_proof_hex":"%s","receipt_proof":"%s","deposit_type":"eth"},"instructions":[]}`,
+		blockM, txIndex, rawHex, proofHex, rcptProofB64)
+	if _, err := e.callOnce(e.ownerNode, e.amID, "map", payload); err != nil {
+		return fmt.Errorf("map: %w", err)
+	}
+	return nil
 }
 
 // getTssPubKey returns the contract's "primary" TSS public key (empty until keygen completes).
