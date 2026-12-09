@@ -236,8 +236,10 @@ func TestSwapSafety_EveryRefundPathTogether(t *testing.T) {
 		check(err == nil, "S5 failed ETH payout refunded to return_address %s (eth %q -> %q)", ssSender, retBefore, strings.SplitN(e.stateStr("a-"+ssSender+"-eth"), "|", 2)[0])
 	}
 
-	// S6: a CEX-style ETH deposit (no calldata) lands on the sender's own 0-RC
-	// account; a third party's sendHome returns it to the sending address.
+	// S6 (EXPLICIT-1, owner 12-02, THORChain refundTx): a CEX-style ETH deposit
+	// (no calldata) is credited to NOBODY: it is owed home and the bot's keeper
+	// sends it back to the sending address on Ethereum by itself, no third-party
+	// sendHome. Waits for the refund so S7's empty-hold check holds.
 	cexKey := mustKey(t)
 	cexAddr := ethCrypto.PubkeyToAddress(cexKey.PublicKey)
 	if err := b.anvil.SetBalance(ctx, cexAddr, bbEth(2)); err != nil {
@@ -247,20 +249,18 @@ func TestSwapSafety_EveryRefundPathTogether(t *testing.T) {
 		t.Fatal(err)
 	}
 	cexDID := evmDID(cexAddr)
-	err := b.botPoll(20*time.Minute, func() bool { return e.stateStr("rf-eth-"+cexDID) != "" })
-	check(err == nil, "S6 plain ETH deposit recorded refundable for %s (%q)", cexDID, e.stateStr("rf-eth-"+cexDID))
-	if err == nil {
-		l1Before := b.l1Balance(cexAddr)
-		id, cerr := d.CallContract(ctx, 2, e.amID, "sendHome", "address="+strings.ToLower(cexAddr.Hex())+"&asset=eth")
-		ok, msg := false, fmt.Sprint(cerr)
-		if cerr == nil {
-			ok, msg = e.outResult(ctx, id)
+	s6L1Before := b.l1Balance(cexAddr)
+	s6Credited := ""
+	s6Werr := b.botPoll(30*time.Minute, func() bool {
+		if v := e.stateStr("a-" + cexDID + "-eth"); v != "" && s6Credited == "" {
+			s6Credited = v
 		}
-		check(ok, "S6 sendHome by a third party: %s", msg)
-		werr := b.botPoll(30*time.Minute, func() bool { return b.l1Balance(cexAddr).Cmp(l1Before) > 0 })
-		got := new(big.Int).Sub(b.l1Balance(cexAddr), l1Before)
-		check(werr == nil && got.Cmp(new(big.Int).Div(bbEth(9), big.NewInt(10))) > 0, "S6 %s wei back at the sending address (deposit 1 ETH less fees)", got)
-	}
+		return b.l1Balance(cexAddr).Cmp(s6L1Before) > 0
+	})
+	check(s6Credited == "", "S6 plain ETH deposit never credited to the sender's Magi account (saw %q)", s6Credited)
+	s6Got := new(big.Int).Sub(b.l1Balance(cexAddr), s6L1Before)
+	check(s6Werr == nil && s6Got.Cmp(new(big.Int).Div(bbEth(9), big.NewInt(10))) > 0, "S6 the keeper sent %s wei back to the sending address by itself (deposit 1 ETH less fees)", s6Got)
+	check(e.stateStr("oh-eth-"+cexDID) == "", "S6 nothing still owed home to %s after the refund (%q)", cexDID, e.stateStr("oh-eth-"+cexDID))
 
 	// The final payout rules on the EVM side: the router wired on the bridge
 	// the way mainnet must (timelocked), a refused Hive-paid payout held and

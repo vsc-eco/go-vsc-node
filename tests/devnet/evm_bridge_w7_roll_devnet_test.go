@@ -80,6 +80,7 @@ func TestEVMBridge_W7_StuckWithdrawalRolledBack(t *testing.T) {
 		UnsignedTxHex string   `json:"unsigned_tx_hex"`
 		BlockHeight   uint64   `json:"block_height"`
 		Rolled        bool     `json:"rolled"`
+		GasCost       *big.Int `json:"gas_cost"`
 	}
 	readPS := func() (pendingSpend, bool) {
 		var ps pendingSpend
@@ -130,14 +131,62 @@ func TestEVMBridge_W7_StuckWithdrawalRolledBack(t *testing.T) {
 	if fin < orig.BlockHeight+1200 {
 		t.Fatalf("planted L1 block %d is not past the window (queued at %d)", fin, orig.BlockHeight)
 	}
+	reserve := func() *big.Int {
+		v, ok := new(big.Int).SetString(e.stateStr("gr"), 10)
+		if !ok {
+			return new(big.Int)
+		}
+		return v
+	}
+	orNil := func(v *big.Int) *big.Int {
+		if v == nil {
+			return new(big.Int)
+		}
+		return v
+	}
+
+	// (2a) Deposits are free, so only a to_reserve top-up funds the gas
+	// reserve, and it is still empty here. The roll would burn more than the
+	// withdrawal prepaid, so it is refused before anything is booked or signed
+	// (EVM-RESIGN-GASDEBT-DRIFT-1). Before that fix it was signed anyway and
+	// the vault burned ETH nobody booked.
+	if ok, msg := roll(); ok || !strings.Contains(msg, "EVM-RESIGN-GASDEBT-DRIFT-1") {
+		t.Fatalf("(2a) roll with an empty gas reserve: ok=%v %q, want refused (EVM-RESIGN-GASDEBT-DRIFT-1)", ok, msg)
+	}
+	if ps, _ := readPS(); ps.Rolled || reserve().Sign() != 0 || orNil(ps.GasCost).Cmp(orNil(orig.GasCost)) != 0 {
+		t.Fatalf("(2a) the refused roll changed state: rolled=%v reserve=%s prepaid %s -> %s", ps.Rolled, reserve(), orNil(orig.GasCost), orNil(ps.GasCost))
+	}
+	t.Logf("(2a) PASS: roll refused while the gas reserve is empty; nothing booked or signed")
+
+	// (2b) A to_reserve top-up (0.06 ETH, as the a01/c1104 waves; mainnet's
+	// reserve held about 0.07 ETH) funds the reserve.
+	topUp := new(big.Int).Div(eth(6), big.NewInt(100))
+	resHash, resBlock, err := anvil.SendToReserve(ctx, depKey, vault, topUp)
+	if err != nil {
+		t.Fatalf("(2b) to_reserve top-up: %v", err)
+	}
+	if err := e.mapETHTx(anvil, resHash, resBlock); err != nil {
+		t.Fatalf("(2b) map the top-up: %v", err)
+	}
+	if err := pollUntil(ctx, evmL2Wait, func() bool { return reserve().Cmp(topUp) == 0 }); err != nil {
+		t.Fatalf("(2b) the top-up was not mapped: reserve %s, want %s", reserve(), topUp)
+	}
+	t.Logf("(2b) PASS: the gas reserve holds the %s wei top-up", topUp)
+
+	// (2c) Now the roll goes through, and the reserve pays exactly what the
+	// withdrawal's prepaid gas grew by.
 	if ok, msg := roll(); !ok {
-		t.Fatalf("(2) roll past the window refused: %s", msg)
+		t.Fatalf("(2c) roll past the window with a funded reserve refused: %s", msg)
 	}
 	var rolled pendingSpend
 	if err := pollUntil(ctx, evmL2Wait, func() bool { var ok bool; rolled, ok = readPS(); return ok && rolled.Rolled }); err != nil {
-		t.Fatal("(2) the withdrawal is not marked rolled")
+		t.Fatal("(2c) the withdrawal is not marked rolled")
 	}
-	t.Logf("(2) PASS: a third party rolled the withdrawal past the window")
+	extra := new(big.Int).Sub(orNil(rolled.GasCost), orNil(orig.GasCost))
+	if extra.Sign() <= 0 || new(big.Int).Add(reserve(), extra).Cmp(topUp) != 0 {
+		t.Fatalf("(2c) reserve %s + prepaid growth %s (%s -> %s) != top-up %s", reserve(), extra, orNil(orig.GasCost), orNil(rolled.GasCost), topUp)
+	}
+	t.Logf("(2c) PASS: a third party rolled the withdrawal past the window; the reserve paid exactly the %s wei the prepaid gas grew by", extra)
 
 	// (3) The bot, started only now (the withdrawal was never broadcast), finds
 	// the rolled spend, broadcasts the TSS-signed roll and confirms it; the

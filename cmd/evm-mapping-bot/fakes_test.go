@@ -113,7 +113,7 @@ func (f *fakeL1) rpc(t *testing.T) *ethRPC {
 			txs := make([]map[string]string, len(c.txs))
 			for i, tx := range c.txs {
 				from, _ := types.Sender(types.LatestSignerForChainID(tx.ChainId()), tx)
-				txs[i] = map[string]string{"hash": tx.Hash().Hex(), "from": from.Hex(), "to": tx.To().Hex(), "value": hexutil.EncodeBig(tx.Value())}
+				txs[i] = map[string]string{"hash": tx.Hash().Hex(), "from": from.Hex(), "to": tx.To().Hex(), "value": hexutil.EncodeBig(tx.Value()), "nonce": hexutil.EncodeUint64(tx.Nonce())}
 			}
 			result = map[string]any{"number": hexutil.EncodeUint64(n), "transactions": txs, "transactionsRoot": c.txRoot().Hex(), "receiptsRoot": c.receiptRoot().Hex()}
 		case "eth_getBlockReceipts":

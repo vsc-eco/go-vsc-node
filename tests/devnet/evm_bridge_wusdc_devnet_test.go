@@ -179,7 +179,7 @@ func TestEVMBridge_WUSDC_BotEndToEnd(t *testing.T) {
 	if err := anvil.SetBalance(ctx, depAddr, eth(7)); err != nil {
 		t.Fatal(err)
 	}
-	_, ethBlock, err := anvil.SendETH(ctx, depKey, vault, eth(6))
+	_, ethBlock, err := anvil.SendETHTo(ctx, depKey, vault, eth(6), evmDID(depAddr))
 	if err != nil {
 		t.Fatalf("ETH deposit: %v", err)
 	}
@@ -201,10 +201,8 @@ func TestEVMBridge_WUSDC_BotEndToEnd(t *testing.T) {
 	if rc, err := anvil.SendTx(ctx, ownerKey, &usdc, usdcCall("mint(address,uint256)", depAddr, usd(30)), 100_000); err != nil || rc.Status != 1 {
 		t.Fatalf("mint: %v %+v", err, rc)
 	}
-	rc, err := anvil.SendTx(ctx, depKey, &usdc, usdcCall("transfer(address,uint256)", vault, usd(25)), 100_000)
-	if err != nil || rc.Status != 1 {
-		t.Fatalf("USDC deposit transfer: %v %+v", err, rc)
-	}
+	// EXPLICIT-1: a token deposit is credited only through MagiDeposit naming its recipient.
+	rc := DepositTokenTo(t, ctx, anvil, depKey, usdc, DeployMagiDeposit(t, ctx, anvil, ownerKey, vault), usd(25), evmDID(depAddr))
 	if err := e.plantFinalized(anvil, rc.BlockNumber.Uint64()); err != nil {
 		t.Fatal(err)
 	}
@@ -315,11 +313,19 @@ func TestEVMBridge_WUSDC_BotEndToEnd(t *testing.T) {
 	}
 	t.Logf("(4) PASS: 12 USDC withdrawn (L1 gas used %d of %d), settled by the bot; the reserve paid %s wei (estimate)", rc0.GasUsed, tx0.Gas(), new(big.Int).Sub(gr0, gr1))
 
-	// (5) USDC-1: 8 USDC to the token's own address, which it blacklists. The
+	// (5) USDC-1: 8 USDC to an address the token blacklists. The
 	// transfer mines and reverts; confirmSpend refunds the user; the reserve
 	// and the vault's ETH paid for it.
 	vaultETH, _ := anvil.cli.BalanceAt(ctx, vault, nil)
-	q1, queued1 := withdraw(usdc, usd(8), 1)
+	// TC04-1 (account-mapping ed3d61c, 11-14, live): the bridge refuses a
+	// withdrawal to the token contract itself up front, so the mined revert is
+	// produced the other way Circle's rules give: a recipient the token
+	// blacklists (MockUSDC.blacklist, owner only).
+	blocked := ethCrypto.PubkeyToAddress(mustKey(t).PublicKey)
+	if rc, err := anvil.SendTx(ctx, ownerKey, &usdc, usdcCall("blacklist(address)", blocked), 100_000); err != nil || rc.Status != 1 {
+		t.Fatalf("blacklist the recipient: %v", err)
+	}
+	q1, queued1 := withdraw(blocked, usd(8), 1)
 	gr2, _ := new(big.Int).SetString(e.stateStr("gr"), 10)
 	tx1, rc1 := sent(1, rc0.BlockNumber.Uint64())
 	mined1 := time.Now() // wall: compared with the bot's /health checkedAt, its own wall clock
@@ -341,9 +347,18 @@ func TestEVMBridge_WUSDC_BotEndToEnd(t *testing.T) {
 	if got := e.stateStr("s-usdc"); got != "13000000|13000000|0|0" {
 		t.Fatalf("s-usdc=%q after the refund", got)
 	}
-	if got := e.stateStr("gr"); got != gr2.String() {
-		t.Fatalf("gas reserve %s after the refund, want it to stay at %s", got, gr2)
+	// EVM-FEE-1 / PAYOUT-1 (live): a token withdrawal's gas is fronted by the
+	// reserve at the signed maximum (gas x fee cap); settlement books the real
+	// cost (gas used x price) and gives the reserve back the rest, a reverted
+	// transfer included. So the reserve rises by the unused part, never by more
+	// than it fronted.
+	maxGas1 := new(big.Int).Mul(new(big.Int).SetUint64(q1.Gas), q1.GasFeeCap)
+	grAfter, _ := new(big.Int).SetString(e.stateStr("gr"), 10)
+	if grAfter == nil || grAfter.Cmp(gr2) <= 0 || new(big.Int).Sub(grAfter, gr2).Cmp(maxGas1) > 0 {
+		t.Fatalf("gas reserve %s -> %q after the refund: want the unused gas back (0..%s wei)", gr2, e.stateStr("gr"), maxGas1)
 	}
+	t.Logf("(5) reserve got back %s wei of unused gas (fronted at most %s; used %d gas at %s)",
+		new(big.Int).Sub(grAfter, gr2), maxGas1, rc1.GasUsed, rc1.EffectiveGasPrice)
 	vaultETH2, _ := anvil.cli.BalanceAt(ctx, vault, nil)
 	paid := new(big.Int).Mul(new(big.Int).SetUint64(rc1.GasUsed), rc1.EffectiveGasPrice)
 	if spent := new(big.Int).Sub(vaultETH, vaultETH2); spent.Cmp(paid) != 0 {

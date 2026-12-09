@@ -133,6 +133,10 @@ type BridgeActions interface {
 	Get(id string) (*ActionRecord, error)
 	SetStatus(id string, status string)
 	GetPendingActions(bh uint64, t ...string) ([]ActionRecord, error)
+	// GetPendingActionsDustLast is GetPendingActions (same order, same batch
+	// limit) except that Hive withdrawals (hive/hbd) below dustBelow come only
+	// after every other pending action. Row 26.
+	GetPendingActionsDustLast(bh uint64, dustBelow int64, t ...string) ([]ActionRecord, error)
 	GetPendingActionsByEpoch(epoch uint64, t ...string) ([]ActionRecord, error)
 	GetActionsRange(txId *string, actionId *string, account *string, byTypes []string, asset *Asset, status *string, fromBlock *uint64, toBlock *uint64, offset int, limit int) ([]ActionRecord, error)
 	GetAccountPendingConsensusUnstake(account string) (int64, error)

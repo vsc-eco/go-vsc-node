@@ -513,7 +513,10 @@ func buildSigningBundle(
 	if err != nil {
 		return signingBundle{}, hivego.HiveTransaction{}, fmt.Errorf("serialize transaction: %w", err)
 	}
-	digest := hivego.HashTxForSig(serialized, hiveClient.ChainID)
+	digest, err := hivego.HashTxForSig(serialized, hiveClient.ChainID)
+	if err != nil {
+		return signingBundle{}, hivego.HiveTransaction{}, fmt.Errorf("signing digest: %w", err)
+	}
 	txid, err := tx.GenerateTrxId()
 	if err != nil {
 		return signingBundle{}, hivego.HiveTransaction{}, fmt.Errorf("compute transaction id: %w", err)
@@ -625,7 +628,12 @@ func broadcastSignedBundle(
 		fmt.Println("failed to re-serialize transaction", err)
 		os.Exit(1)
 	}
-	digest := hex.EncodeToString(hivego.HashTxForSig(serialized, hiveClient.ChainID))
+	digestBytes, err := hivego.HashTxForSig(serialized, hiveClient.ChainID)
+	if err != nil {
+		fmt.Println("failed to compute the signing digest", err)
+		os.Exit(1)
+	}
+	digest := hex.EncodeToString(digestBytes)
 	if bundle.SigningDigest != "" && digest != bundle.SigningDigest {
 		fmt.Printf(
 			"refusing to broadcast: reconstructed signing digest %s does not match bundle's %s\n",

@@ -88,6 +88,10 @@ func TestSimulateRunsWithTheChainsGates(t *testing.T) {
 		guard bool
 		// budget: the call tree shares one instruction budget (0.19.0, row 4).
 		budget bool
+		// ephem: every ephem_db host call pays a base price (0.20.0).
+		ephem bool
+		// savings: hbd_savings intent limits use the strict parse (0.20.0).
+		savings bool
 	}
 	const listed, unlisted = "vsc1TheBridge", "vsc1SomeoneElse"
 	for _, tc := range []struct {
@@ -105,12 +109,13 @@ func TestSimulateRunsWithTheChainsGates(t *testing.T) {
 		{"0.17.0: a pull needs the debited account's active auth", v(17), gates{try: true, sp1: true, big: true, write: 1, size: true, nested: true, pullActive: true, overhead: 250_000, noSlash: true}},
 		{"0.18.0: no admission guard yet", v(18), gates{try: true, sp1: true, big: true, write: 1, size: true, nested: true, pullActive: true, overhead: 250_000, noSlash: true}},
 		{"0.19.0: the wasm admission guard runs", v(19), gates{try: true, sp1: true, big: true, write: 1, size: true, nested: true, pullActive: true, overhead: 250_000, noSlash: true, guard: true, budget: true}},
+		{"0.20.0: ephem_db is priced, hbd_savings limits are strict", v(20), gates{try: true, sp1: true, big: true, write: 1, size: true, nested: true, pullActive: true, overhead: 250_000, noSlash: true, guard: true, budget: true, ephem: true, savings: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			opts := stateEngine.ContractCallGatesFor(true, params.ConsensusParams{}, nil, 2000, tc.active)
 			ctx := contract_execution_context.New(contract_execution_context.Environment{ContractId: unlisted}, 1000, 100000, 100000, nil,
 				contract_session.NewCallSession(nil, nil, nil, &test_utils.MockTssKeysDb{Keys: map[string]tss_db.TssKey{}}, &test_utils.MockTssCommitmentsDb{}, 0, nil), 0, opts...)
-			got := gates{try: ctx.TryCatchActive(), sp1: ctx.Sp1WorkPricingActive(), big: ctx.BigSwapAmountsActive(), write: ctx.IoWriteRcCost(), size: ctx.StateSizeBoundActive(), nested: ctx.TssKeyAllowlistNestedActive(), pullActive: ctx.PullRequiresCallerActive(), overhead: ctx.NestedCallOverheadGas(), noSlash: ctx.StateKeySlashRefusedActive(), guard: ctx.WasmAdmissionGuardActive(), budget: ctx.TxComputeBudgetActive()}
+			got := gates{try: ctx.TryCatchActive(), sp1: ctx.Sp1WorkPricingActive(), big: ctx.BigSwapAmountsActive(), write: ctx.IoWriteRcCost(), size: ctx.StateSizeBoundActive(), nested: ctx.TssKeyAllowlistNestedActive(), pullActive: ctx.PullRequiresCallerActive(), overhead: ctx.NestedCallOverheadGas(), noSlash: ctx.StateKeySlashRefusedActive(), guard: ctx.WasmAdmissionGuardActive(), budget: ctx.TxComputeBudgetActive(), ephem: ctx.EphemCallPricedActive(), savings: ctx.StrictSavingsIntentLimitsActive()}
 			if got != tc.want {
 				t.Fatalf("gates %+v, want %+v", got, tc.want)
 			}
@@ -142,6 +147,11 @@ func TestContractContextBuildersTakeTheirGatesFromOneList(t *testing.T) {
 		}
 		if builds && !strings.Contains(string(src), "ContractCallGates(") {
 			t.Errorf("%s does not call ContractCallGates", f)
+		}
+		// PENDULUM-WARMUP-APR-DIVERGE-1: the pendulum env reaches a contract only
+		// through PendulumEnvAt, which applies the 0.20.0 APR rule.
+		if builds && !strings.Contains(string(src), "PendulumEnvAt(") {
+			t.Errorf("%s gives a contract the pendulum env without stateEngine.PendulumEnvAt (the 0.20.0 APR rule)", f)
 		}
 		for _, m := range direct.FindAllStringSubmatch(string(src), -1) {
 			if m[1] != "PendulumApplier" {

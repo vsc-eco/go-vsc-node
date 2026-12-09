@@ -69,6 +69,9 @@ type contractExecutionContext struct {
 	stateKeyNoSlash bool
 	// strictIntentLimits: 0.17.0 rows 19/63 (WithStrictIntentLimits).
 	strictIntentLimits bool
+	// strictSavingsIntentLimits extends the strict limit parse to hbd_savings
+	// (0.19.0, SAVINGS-INTENT-LIMIT-SCALE-1).
+	strictSavingsIntentLimits bool
 	// nestedCallOverhead: 0.17.0, gas added to every contracts.call
 	// (params.NESTED_CALL_OVERHEAD_GAS; 0 before the line).
 	nestedCallOverhead uint
@@ -116,6 +119,9 @@ type contractExecutionContext struct {
 	instrBudget   uint
 	instrUsage    uint
 	childInstr    uint
+	// ephemCallPriced: every ephem_db host call pays
+	// params.EPHEM_CALL_BASE_GAS (0.19.0, EPHEM-CALL-UNDERPRICED-1).
+	ephemCallPriced bool
 
 	// keyResharedActive gates TssGetKey's fifth field (consensus 0.11.0): "1"
 	// once the key has been reshared since the keygen that created it. Like
@@ -234,7 +240,7 @@ func (ctx *contractExecutionContext) parseIntentLimits() {
 			continue
 		}
 		seenTypes[key] = true
-		if ctx.strictIntentLimits && (token == "hive" || token == "hbd") {
+		if ctx.strictIntentLimits && (token == "hive" || token == "hbd" || (ctx.strictSavingsIntentLimits && token == "hbd_savings")) {
 			// Same parse as before in every case but the two defects: the
 			// effective precision (the `decimals` arg, else the string's own
 			// fractional digits) may not exceed the asset's 3 decimals, and a
@@ -384,6 +390,17 @@ func (ctx *contractExecutionContext) TxComputeBudgetActive() bool {
 	return ctx.computeBudget
 }
 
+// WithEphemCallPriced charges every ephem_db host call
+// params.EPHEM_CALL_BASE_GAS (consensus 0.19.0, consensusversion.EphemCallPricedActive).
+func WithEphemCallPriced(active bool) Option {
+	return func(ctx *contractExecutionContext) { ctx.ephemCallPriced = active }
+}
+
+// EphemCallPricedActive reports whether ephem_db host calls pay the base price.
+func (ctx *contractExecutionContext) EphemCallPricedActive() bool {
+	return ctx.ephemCallPriced
+}
+
 // InstrLimit is the instruction cost this VM may still reach: the budget less
 // what its nested calls used (never below zero).
 func (ctx *contractExecutionContext) InstrLimit() uint {
@@ -437,6 +454,17 @@ func WithPullRequiresCallerActive(active bool) Option {
 // (consensusversion.IntentLimitsStrictActive, rows 19 / 63).
 func WithStrictIntentLimits(active bool) Option {
 	return func(ctx *contractExecutionContext) { ctx.strictIntentLimits = active }
+}
+
+// WithStrictSavingsIntentLimits reads hbd_savings intent limits with the strict
+// parse (consensus 0.19.0, consensusversion.SavingsIntentLimitsStrictActive).
+func WithStrictSavingsIntentLimits(active bool) Option {
+	return func(ctx *contractExecutionContext) { ctx.strictSavingsIntentLimits = active }
+}
+
+// StrictSavingsIntentLimitsActive reports whether hbd_savings intent limits use the strict parse.
+func (ctx *contractExecutionContext) StrictSavingsIntentLimitsActive() bool {
+	return ctx.strictSavingsIntentLimits
 }
 
 // WithNestedCallOverhead charges params.NESTED_CALL_OVERHEAD_GAS per
@@ -1040,12 +1068,15 @@ func (ctx *contractExecutionContext) ContractCall(
 				WithPullRequiresCallerActive(ctx.pullRequiresCallerActive),
 				WithNestedCallOverhead(ctx.nestedCallOverhead > 0),
 				WithStrictIntentLimits(ctx.strictIntentLimits),
+				WithStrictSavingsIntentLimits(ctx.strictSavingsIntentLimits),
 				// The callee's module is admitted by the same guard as the caller's:
 				// a nested call must not be a way around it.
 				WithWasmAdmissionGuard(ctx.wasmAdmissionGuard),
 				// One instruction budget for the whole call tree (row 4): the callee
 				// gets what is left of the caller's, as it gets what is left of its gas.
 				WithTxComputeBudget(ctx.computeBudget),
+				// The callee's ephem_db calls cost what the caller's do.
+				WithEphemCallPriced(ctx.ephemCallPriced),
 				withInstrBudget(ctx.childInstrBudget()))
 
 			callPayload := payload

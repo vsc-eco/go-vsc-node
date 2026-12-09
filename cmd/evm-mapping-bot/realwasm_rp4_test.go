@@ -31,7 +31,8 @@ func rwETHUser(t *testing.T, c rwChain) string {
 	ethKey, _ := ethCrypto.GenerateKey()
 	chain := &fakeChain{}
 	tx := chain.addTx(t, ethKey, &types.DynamicFeeTx{
-		GasTipCap: big.NewInt(1e9), GasFeeCap: big.NewInt(30e9), Gas: 21000, To: &c.vault, Value: big.NewInt(1e18),
+		GasTipCap: big.NewInt(1e9), GasFeeCap: big.NewInt(30e9), Gas: 60000, To: &c.vault, Value: big.NewInt(1e18),
+		Data: []byte("deposit_to=" + rwDID(ethCrypto.PubkeyToAddress(ethKey.PublicKey))), // EXPLICIT-1
 	})
 	rwHeaderAt(c.ct, 102, chain, rwBlockTime)
 	dep := detectedDeposit{BlockHeight: 102, TxIndex: 0, LogIndex: -1, TxHash: tx.Hash().Hex(), DepositType: "eth"}
@@ -185,12 +186,9 @@ func TestRealWasm_USDC1B_RevertFeeIsKept(t *testing.T) {
 	if msg, ok := rwRegisterTokenJSON(t, c, `{"address":"`+rwUSDC+`","symbol":"usdc","decimals":6,"min_withdrawal":1000000,"revert_fee":250000}`); !ok {
 		t.Fatalf("register usdc with a revert fee: %s", msg)
 	}
-	chain, dep := erc20DepositFixture(t, vault, big.NewInt(25_000_000))
-	rwHeader(ct, chain)
-	if r := rwCall(ct, rwRelayer, "map", buildMapPayloadFromRPC(context.Background(), chain.rpc(t), dep, dep.BlockHeight)); !r.Success {
-		t.Fatalf("map: %s: %s", r.Err, r.ErrMsg)
-	}
-	user := rwDID(common.BytesToAddress(chain.receipts[dep.TxIndex].Logs[0].Topics[1].Bytes()))
+	// EXPLICIT-1: funded through MagiDeposit naming its own account.
+	rwAttestDeposit(t, ct, vault, 0, 99)
+	user := rwFundUSDCExplicit(t, ct, vault, big.NewInt(25_000_000), 101)
 	ct.StateSet(rwBridge, "gr", "100000000000000000")
 	ct.StateSet(rwBridge, "s-eth", "100000000000000000|0|0|0")
 	ct.Deposit(user, 1_000_000, ledgerDb.AssetHbd)
@@ -229,10 +227,13 @@ func TestRealWasm_GLAM1_ETHWithdrawalCarriesItsGasLimit(t *testing.T) {
 func TestRealWasm_RP7_MagiDepositCreditsTheRecipient(t *testing.T) {
 	c, _ := rwUSDCBridge(t)
 	// I-28: the bridge names its MagiDeposit only once the code is proven on L1.
-	if r := rwCall(c.ct, "hive:anyone", "depositAddress", []byte(`{}`)); !r.Success || r.Ret != "" {
+	// rwUSDCBridge attests it for the EXPLICIT-1 funding, so the
+	// before-attestation case runs on a fresh bridge.
+	fresh := rwContract(t)
+	rwVaultKey(t, fresh)
+	if r := rwCall(fresh, "hive:anyone", "depositAddress", []byte(`{}`)); !r.Success || r.Ret != "" {
 		t.Fatalf("depositAddress before the attestation: %v %q, want \"\"", r.Success, r.Ret)
 	}
-	rwAttestDeposit(t, c.ct, c.vault, 0, 99)
 	r := rwCall(c.ct, "hive:anyone", "depositAddress", []byte(`{}`))
 	if !r.Success || !common.IsHexAddress(r.Ret) || !strings.EqualFold(r.Ret, depositContractAddress(c.vault.Hex())) {
 		t.Fatalf("depositAddress: %v %q %s", r.Success, r.Ret, r.ErrMsg)

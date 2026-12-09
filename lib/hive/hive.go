@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"math/rand"
 	"time"
@@ -72,6 +73,38 @@ func (t *TransactionBroadcaster) Broadcast(tx hivego.HiveTransaction) (string, e
 // closed connection before returning the first response byte"); the next try
 // gets a live connection. Without the expiration the transaction cannot be
 // signed, so one such failure used to drop the whole broadcast.
+// getBlock is Client.GetBlock with a panic inside hivego turned into an
+// error. hivego (pin 508b8c39) slices the block ID of a get_block reply
+// without a length check, and a real API answers a block it does not have yet
+// with an empty result (api.hive.blog, 12-03); the gateway leader asks for its
+// own just-processed height, so one API backend a block behind crashed the
+// node (HIVE-API-MALFORMED-REPLY-CRASH-1).
+func getBlock(c *hivego.HiveRpcNode, n int) (b hivego.Block, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("hive get_block %d: malformed reply: %v", n, r)
+		}
+	}()
+	return c.GetBlock(n)
+}
+
+// RefBlockPrefix is a transaction's ref_block_prefix: bytes 4..8 of the
+// reference block's ID, little-endian. A Hive block ID is 20 bytes; anything
+// else (a malformed or empty API reply, e.g. GetBlock returning no block with
+// a nil error) is refused with an error instead of panicking on the slice
+// (HIVE-API-MALFORMED-REPLY-CRASH-1 site B: one bad API reply crashed the
+// node, the callers run in goroutines without recover).
+func RefBlockPrefix(blockID string) (uint32, error) {
+	b, err := hex.DecodeString(blockID)
+	if err != nil {
+		return 0, fmt.Errorf("reference block id %q: %w", blockID, err)
+	}
+	if len(b) != 20 {
+		return 0, fmt.Errorf("reference block id %q is %d bytes, a Hive block id is 20", blockID, len(b))
+	}
+	return binary.LittleEndian.Uint32(b[4:8]), nil
+}
+
 const populateAttempts = 3
 
 func (t *TransactionBroadcaster) PopulateSigningProps(tx *hivego.HiveTransaction, bh []int) error {
@@ -93,18 +126,23 @@ func (t *TransactionBroadcaster) PopulateSigningProps(tx *hivego.HiveTransaction
 func (t *TransactionBroadcaster) populateSigningProps(tx *hivego.HiveTransaction, bh []int) error {
 	if len(bh) > 0 {
 		bha := bh[0]
-		hBlock, err := t.Client.GetBlock(bha)
+		hBlock, err := getBlock(t.Client, bha)
 
 		if err != nil {
 			return err
+		}
+		// HIVEGO-GETBLOCK-NO-HEIGHT-CHECK-1: hivego accepts a get_block reply for
+		// another height; TaPoS from the wrong block makes the leader's and the
+		// co-signers' txids differ or the tx born expired, so the round fails.
+		if hBlock.BlockNumber != bha {
+			return fmt.Errorf("hive get_block %d: the API answered block %d", bha, hBlock.BlockNumber)
 		}
 
 		refBlockNum := uint16(hBlock.BlockNumber & 0xffff)
-		hbidB, err := hex.DecodeString(hBlock.BlockID)
+		refBlockPrefix, err := RefBlockPrefix(hBlock.BlockID)
 		if err != nil {
 			return err
 		}
-		refBlockPrefix := binary.LittleEndian.Uint32(hbidB[4:])
 
 		exp, err := time.Parse("2006-01-02T15:04:05", hBlock.Timestamp)
 		if err != nil {
@@ -129,11 +167,10 @@ func (t *TransactionBroadcaster) populateSigningProps(tx *hivego.HiveTransaction
 		}
 
 		refBlockNum := uint16(props.HeadBlockNumber & 0xffff)
-		hbidB, err := hex.DecodeString(props.HeadBlockId)
+		refBlockPrefix, err := RefBlockPrefix(props.HeadBlockId)
 		if err != nil {
 			return err
 		}
-		refBlockPrefix := binary.LittleEndian.Uint32(hbidB[4:])
 
 		exp, err := time.Parse("2006-01-02T15:04:05", props.Time)
 		if err != nil {

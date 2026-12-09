@@ -42,7 +42,11 @@ func TestSigningRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("serialize original: %v", err)
 	}
-	wantDigest := hex.EncodeToString(hivego.HashTxForSig(serialized, chainId))
+	wantRaw, err := hivego.HashTxForSig(serialized, chainId)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantDigest := hex.EncodeToString(wantRaw)
 	wantTxId, err := tx.GenerateTrxId()
 	if err != nil {
 		t.Fatalf("txid original: %v", err)
@@ -78,7 +82,11 @@ func TestSigningRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("serialize reconstructed: %v", err)
 	}
-	gotDigest := hex.EncodeToString(hivego.HashTxForSig(reSerialized, chainId))
+	gotRaw, err := hivego.HashTxForSig(reSerialized, chainId)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotDigest := hex.EncodeToString(gotRaw)
 	gotTxId, err := reTx.GenerateTrxId()
 	if err != nil {
 		t.Fatalf("txid reconstructed: %v", err)

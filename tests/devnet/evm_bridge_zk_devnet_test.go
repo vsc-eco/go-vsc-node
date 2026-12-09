@@ -45,6 +45,7 @@ import (
 	"context"
 	"fmt"
 	"math/big"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -119,10 +120,27 @@ func TestEVMBridge_ZK_VerifierRejectPaths(t *testing.T) {
 	// beacon-chain anchoring; placeholders do for the committee, as no proof
 	// is accepted here, but the genesis root must be Sepolia's own (A05: a
 	// public chain's label takes only its canonical root).
+	// STALE-HEAD-1: submitProof refuses a start head over 7 days old by Hive
+	// block time, before the verify, so (b) reaches the verify only from a
+	// head about as old as the devnet's Hive head time (which leads wall clock
+	// under FastBlocks).
+	var props struct {
+		Time string `json:"time"`
+	}
+	if err := pmRPC(ctx, &http.Client{Timeout: 10 * time.Second}, e.d.HiveRPCEndpoint(),
+		`{"jsonrpc":"2.0","id":1,"method":"database_api.get_dynamic_global_properties"}`, &props); err != nil {
+		t.Fatalf("hive head time: %v", err)
+	}
+	hiveNow, err := time.Parse("2006-01-02T15:04:05", props.Time)
+	if err != nil {
+		t.Fatalf("hive head time %q: %v", props.Time, err)
+	}
+	const sepoliaBeaconGenesis = 1655733600
+	initialHead := (uint64(hiveNow.Unix())-sepoliaBeaconGenesis)/12/32*32 - 32
 	initPayload := fmt.Sprintf(
 		`{"groth16_vk":"%s","vk_root":"%s","sp1_vkey_hash":"%s","max_retention":10000,"initial_height":1,"initial_block_hash":"%s","is_testnet":true,"expected_chain_id":%d,"genesis_root":"%s","initial_sync_committee_hash":"%s","initial_head":%d}`,
 		zkGroth16VkPlaceholder, zkVkRoot, zkSp1VkeyHash, zkInitialBlockHash, zkExpectedChainId,
-		"0xd8ea171f3c94aea21ebc42a1ed61052acf3f9209c00e4efbaaddac09ed9b8078", "0x"+strings.Repeat("5c", 32), 8192,
+		"0xd8ea171f3c94aea21ebc42a1ed61052acf3f9209c00e4efbaaddac09ed9b8078", "0x"+strings.Repeat("5c", 32), initialHead,
 	)
 	initTx, err := e.callOnce(e.ownerNode, verifierID, "init", initPayload)
 	if err != nil {

@@ -393,6 +393,58 @@ func Spin(a *string) *string {
 	return &out
 }
 
+// hostLoop repeats one host call count times (0 = until the gas runs out):
+// the payload is "op,count". Test-only, to measure node time per RC of each
+// host call against plain instructions (techcoderx 12-01: a call that runs long
+// on few RC is underpriced).
+//
+//go:wasmexport hostLoop
+func HostLoop(a *string) *string {
+	params := strings.SplitN(*a, ",", 2)
+	if len(params) < 2 {
+		sdk.Abort("invalid payload")
+	}
+	n, _ := strconv.Atoi(params[1])
+	if params[0] == "get" || params[0] == "set" {
+		sdk.StateSetObject("k", "v")
+	}
+	for i := 0; n == 0 || i < n; i++ {
+		switch params[0] {
+		case "nop":
+		case "ephemset":
+			sdk.EphemStateSetObject("k", "v")
+		case "ephemrm":
+			sdk.EphemStateDeleteObject("k")
+		case "get":
+			sdk.StateGetObject("k")
+		case "getmiss":
+			sdk.StateGetObject("miss" + strconv.Itoa(i))
+		case "set":
+			sdk.StateSetObject("k", "v")
+		case "setnew":
+			sdk.StateSetObject("n"+strconv.Itoa(i), "v")
+		case "del":
+			sdk.StateDeleteObject("miss" + strconv.Itoa(i))
+		case "log":
+			sdk.Log("x")
+		case "env":
+			sdk.GetEnv()
+		case "bal":
+			sdk.GetBalance(sdk.Address("hive:alice"), sdk.AssetHbd)
+		case "ephem":
+			sdk.EphemStateGetObject("vscbudgetb", "k")
+		case "xget":
+			sdk.ContractStateGet("vscbudgetb", "k")
+		case "tssget":
+			sdk.TssGetKey("nokey")
+		default:
+			sdk.Abort("unknown op")
+		}
+	}
+	out := params[0]
+	return &out
+}
+
 // relayLoop calls another contract count times: the payload is
 // "contractId,action,payload,count". Test-only, for the 0.19.0 compute budget:
 // a loop of nested calls must not multiply a call's node time.

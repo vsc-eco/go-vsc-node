@@ -119,7 +119,7 @@ func rwCall(ct *test_utils.ContractTest, caller, action string, payload []byte) 
 			RequiredAuths: []string{caller}, RequiredPostingAuths: []string{},
 		},
 		ContractId: rwBridge, Action: action, Payload: payload,
-		RcLimit: 10000, Intents: []contracts.Intent{}, Caller: caller,
+		RcLimit: 20000, Intents: []contracts.Intent{}, Caller: caller,
 	})
 }
 
@@ -199,8 +199,9 @@ func TestRealWasm_ConfirmSpendRefusesHighSVaultSignature(t *testing.T) {
 	}
 }
 
-// An ERC-20 deposit built by the bot is proven and credited.
-func TestRealWasm_ERC20DepositIsCredited(t *testing.T) {
+// EXPLICIT-1: a plain ERC-20 deposit built by the bot is proven and mapped, and
+// owed home to its sender, never credited (a CEX withdrawal looks like this).
+func TestRealWasm_ERC20PlainDepositIsOwedHome(t *testing.T) {
 	ct := rwContract(t)
 	_, vault := rwVaultKey(t, ct)
 	c, dep := erc20DepositFixture(t, vault, big.NewInt(25_000_000))
@@ -212,8 +213,11 @@ func TestRealWasm_ERC20DepositIsCredited(t *testing.T) {
 		t.Fatalf("map failed: %s: %s", r.Err, r.ErrMsg)
 	}
 	user := common.BytesToAddress(c.receipts[dep.TxIndex].Logs[0].Topics[1].Bytes())
-	if got := ct.StateGet(rwBridge, "a-"+rwDID(user)+"-USDC"); got != "25000000" {
-		t.Fatalf("depositor balance %q, want 25000000", got)
+	if got := ct.StateGet(rwBridge, "a-"+rwDID(user)+"-USDC"); got != "" {
+		t.Fatalf("depositor balance %q, want nothing (EXPLICIT-1)", got)
+	}
+	if got := ct.StateGet(rwBridge, "oh-USDC-"+rwDID(user)); got != "25000000" {
+		t.Fatalf("owed home %q, want 25000000", got)
 	}
 }
 
@@ -225,7 +229,8 @@ func TestRealWasm_ETHDepositIsCredited(t *testing.T) {
 	userKey, _ := ethCrypto.GenerateKey()
 	c := &fakeChain{}
 	tx := c.addTx(t, userKey, &types.DynamicFeeTx{
-		GasTipCap: big.NewInt(1e9), GasFeeCap: big.NewInt(30e9), Gas: 21000, To: &vault, Value: big.NewInt(1e18),
+		GasTipCap: big.NewInt(1e9), GasFeeCap: big.NewInt(30e9), Gas: 60000, To: &vault, Value: big.NewInt(1e18),
+		Data: []byte("deposit_to=" + rwDID(ethCrypto.PubkeyToAddress(userKey.PublicKey))), // EXPLICIT-1
 	})
 	rwHeader(ct, c)
 	ct.StateSet(rwBridge, "rl-"+rwRelayer, "1")
@@ -285,8 +290,20 @@ func TestRealWasm_D3_StuckWithdrawalIsRolledBack(t *testing.T) {
 		t.Fatal("rolled 1199 L1 blocks after the withdrawal was queued, want refused")
 	}
 	rwHeaderAt(ct, 1300, &fakeChain{}, now)
+	// EVM-RESIGN-GASDEBT-DRIFT-1: the roll's gas beyond what the withdrawal
+	// prepaid (none here) comes from the gas reserve; an empty reserve refuses
+	// it, and nothing is signed.
+	if r := rwCall(ct, "hive:carol", "rollWithdrawal", []byte(`{"nonce":0}`)); r.Success || !strings.Contains(r.ErrMsg, "EVM-RESIGN-GASDEBT-DRIFT-1") {
+		t.Fatalf("roll with an empty gas reserve: success %v %s, want refused", r.Success, r.ErrMsg)
+	}
+	// Mainnet's gas reserve, 12-08, and the custody that holds it.
+	ct.StateSet(rwBridge, "gr", "70399088088106536")
+	ct.StateSet(rwBridge, "s-eth", "70399088088106536|0|0|0")
 	if r := rwCall(ct, "hive:carol", "rollWithdrawal", []byte(`{"nonce":0}`)); !r.Success {
 		t.Fatalf("rollWithdrawal: %s: %s", r.Err, r.ErrMsg)
+	}
+	if gr, _ := new(big.Int).SetString(ct.StateGet(rwBridge, "gr"), 10); gr == nil || gr.Cmp(big.NewInt(70399088088106536)) >= 0 {
+		t.Fatalf("gas reserve %q after the roll, want the roll's gas taken from it", ct.StateGet(rwBridge, "gr"))
 	}
 	ps := parsePendingSpend(0, ct.StateGet(rwBridge, "d-0"))
 	if ps == nil {
@@ -339,7 +356,8 @@ func TestRealWasm_A12_UnmapLogsTheWithdrawal(t *testing.T) {
 	c := &fakeChain{}
 	six := new(big.Int).Mul(big.NewInt(6), big.NewInt(1e18))
 	tx := c.addTx(t, userKey, &types.DynamicFeeTx{
-		GasTipCap: big.NewInt(1e9), GasFeeCap: big.NewInt(30e9), Gas: 21000, To: &vault, Value: six,
+		GasTipCap: big.NewInt(1e9), GasFeeCap: big.NewInt(30e9), Gas: 60000, To: &vault, Value: six,
+		Data: []byte("deposit_to=" + rwDID(ethCrypto.PubkeyToAddress(userKey.PublicKey))), // EXPLICIT-1
 	})
 	rwHeader(ct, c)
 	ct.StateSet(rwBridge, "rl-"+rwRelayer, "1")
