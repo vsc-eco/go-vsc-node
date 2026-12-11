@@ -13,14 +13,14 @@ import (
 // the operator, though nothing is wrong with the deposit. Maps wait while the
 // bridge is paused (I-13), so it is put on the bounded auto-retry path a
 // vanished map takes: parked during the pause, mapped again after it. Any other
-// on-chain failure is still left to the operator.
+// on-chain failure goes on the dead-letter backoff (BOT-DEADLETTER-PURGE-STUCK-1).
 func TestB12_MapFailedOnAPauseIsRetried(t *testing.T) {
 	for _, c := range []struct {
-		errMsg    string
-		autoRetry bool
+		errMsg  string
+		backoff bool
 	}{
-		{"init_error: contract is paused", true},
-		{"proof_failed: merkle proof verification failed", false},
+		{"init_error: contract is paused", false},
+		{"proof_failed: merkle proof verification failed", true},
 	} {
 		l1 := newFakeL1()
 		l2, gql, rpc, sub, cfg, vault := bridgeWorld(t, l1, 101)
@@ -35,8 +35,8 @@ func TestB12_MapFailedOnAPauseIsRetried(t *testing.T) {
 		if len(cp.DeadLetters) != 1 || cp.DeadLetters[0].DepositTx != dep.Hash().Hex() || !strings.Contains(cp.DeadLetters[0].Reason, msg) {
 			t.Fatalf("%q: dead letters %+v, want the deposit with its reason", msg, cp.DeadLetters)
 		}
-		if cp.DeadLetters[0].AutoRetry != c.autoRetry {
-			t.Fatalf("%q: AutoRetry %v, want %v", msg, cp.DeadLetters[0].AutoRetry, c.autoRetry)
+		if d := cp.DeadLetters[0]; !d.AutoRetry || (d.RetryAt > time.Now().Unix()) != c.backoff {
+			t.Fatalf("%q: AutoRetry %v RetryAt %d, want the bot's own retry, backoff %v", msg, d.AutoRetry, d.RetryAt, c.backoff)
 		}
 	}
 }

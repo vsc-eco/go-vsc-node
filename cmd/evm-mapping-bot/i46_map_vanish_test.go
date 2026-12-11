@@ -25,7 +25,8 @@ func mapCalls(t *testing.T, l2 *fakeL2) int {
 // it) never failed on chain, so the bot maps the deposit again, as B-R1 re-sends
 // a vanished confirmSpend and the BTC bot retries a map that did not land; it
 // was dead-lettered for the operator. Up to mapVanishRetries times, then the
-// operator; a vanished map that is mapped again and lands clears the count.
+// dead-letter backoff (BOT-DEADLETTER-PURGE-STUCK-1); a vanished map that is
+// mapped again and lands clears the count.
 func TestI46_AVanishedMapIsMappedAgain(t *testing.T) {
 	old := mapResultTimeout
 	mapResultTimeout = time.Nanosecond
@@ -56,24 +57,24 @@ func TestI46_AVanishedMapIsMappedAgain(t *testing.T) {
 			t.Fatalf("tick %d: /health counts %d dead letter(s) to map by hand; the bot maps this one itself", i, h.deadLetters)
 		}
 	}
-	tick() // vanishes once more: now left to the operator
-	if len(cp.DeadLetters) != 1 || cp.DeadLetters[0].AutoRetry || !strings.Contains(cp.DeadLetters[0].Reason, "vanished 4 times") {
-		t.Fatalf("after %d+1 vanishes: dead letters %+v, want one for the operator", mapVanishRetries, cp.DeadLetters)
+	tick() // vanishes once more: now on the backoff
+	if len(cp.DeadLetters) != 1 || !cp.DeadLetters[0].AutoRetry || cp.DeadLetters[0].RetryAt <= time.Now().Unix() || !strings.Contains(cp.DeadLetters[0].Reason, "vanished 4 times") {
+		t.Fatalf("after %d+1 vanishes: dead letters %+v, want one on the backoff", mapVanishRetries, cp.DeadLetters)
 	}
 	calls := mapCalls(t, l2)
 	tick()
 	if n := mapCalls(t, l2); n != calls {
-		t.Fatalf("an operator dead letter was mapped again by the bot (%d -> %d map calls)", calls, n)
+		t.Fatalf("a dead letter on its backoff was mapped again before its time (%d -> %d map calls)", calls, n)
 	}
 	h.recordTick(time.Now(), nil, cp)
-	if h.deadLetters != 1 {
-		t.Fatalf("/health counts %d dead letters, want the operator's 1", h.deadLetters)
+	if h.deadLetters != 0 || h.retrying != 1 {
+		t.Fatalf("/health counts %d dead letters by hand and %d retrying, want 0 and 1", h.deadLetters, h.retrying)
 	}
 }
 
 // I-46: a vanished map mapped again that lands clears the count; a map that
-// FAILED on chain, or is still pending at the timeout, is the operator's as
-// before (no automatic retry).
+// FAILED on chain, or is still pending at the timeout, goes on the dead-letter
+// backoff (BOT-DEADLETTER-PURGE-STUCK-1), not mapped again before its time.
 func TestI46_OnlyAVanishedMapIsRetriedAndALandedOneClearsTheCount(t *testing.T) {
 	old := mapResultTimeout
 	mapResultTimeout = time.Nanosecond
@@ -109,8 +110,8 @@ func TestI46_OnlyAVanishedMapIsRetriedAndALandedOneClearsTheCount(t *testing.T) 
 				t.Fatal(err)
 			}
 		}
-		if n := mapCalls(t, l2); n != 1 || len(cp.DeadLetters) != 1 || cp.DeadLetters[0].AutoRetry {
-			t.Fatalf("%s: %d map calls, dead letters %+v; want one map and an operator dead letter", st, n, cp.DeadLetters)
+		if n := mapCalls(t, l2); n != 1 || len(cp.DeadLetters) != 1 || !cp.DeadLetters[0].AutoRetry || cp.DeadLetters[0].RetryAt <= time.Now().Unix() {
+			t.Fatalf("%s: %d map calls, dead letters %+v; want one map and a dead letter on the backoff", st, n, cp.DeadLetters)
 		}
 	}
 }

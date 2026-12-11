@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 // BOT-RC-EXHAUST-1 (testnet 11-17 16:18): the bot ran out of RC during a header
@@ -98,9 +99,10 @@ func TestBOTRCEXHAUST1_ACostLimitFailureGetsOneRetry(t *testing.T) {
 	if len(l2.submitted) != 1+mapCostLimitRetries {
 		t.Fatalf("%d map submissions, want %d (the map and %d retry)", len(l2.submitted), 1+mapCostLimitRetries, mapCostLimitRetries)
 	}
-	if len(cp.DeadLetters) != 1 || cp.DeadLetters[0].AutoRetry || !strings.EqualFold(cp.DeadLetters[0].DepositTx, dep.Hash().Hex()) ||
+	// BOT-DEADLETTER-PURGE-STUCK-1: then the dead-letter backoff.
+	if len(cp.DeadLetters) != 1 || !cp.DeadLetters[0].AutoRetry || cp.DeadLetters[0].RetryAt <= time.Now().Unix() || !strings.EqualFold(cp.DeadLetters[0].DepositTx, dep.Hash().Hex()) ||
 		!strings.Contains(cp.DeadLetters[0].Reason, "ran out of its RC limit 2 times") {
-		t.Fatalf("dead letters %+v, want the deposit left to the operator after its second cost-limit failure", cp.DeadLetters)
+		t.Fatalf("dead letters %+v, want the deposit on the backoff after its second cost-limit failure", cp.DeadLetters)
 	}
 }
 

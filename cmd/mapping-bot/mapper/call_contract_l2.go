@@ -65,6 +65,11 @@ func (b *Bot) callContractL2(
 	} else {
 		rcLimit = b.sizeCallByDryRun(ctx, did.String(), action, string(contractInput), rcLimit)
 	}
+	if rcBoosted(ctx) {
+		// BOT-DEADLETTER-PURGE-STUCK-1: a map that ran out of its limit, sent once
+		// more; the pre-flight below still refuses it unless the bot holds this.
+		rcLimit *= 2
+	}
 
 	// VR2-04: refuse before submitting rather than stalling mid-cycle.
 	//

@@ -176,6 +176,9 @@ func (m *mockGraphQL) FetchTransactionStatus(ctx context.Context, txId string) (
 
 func (m *mockGraphQL) FetchTransactionError(ctx context.Context, txId string) (string, error) {
 	m.recordCall("FetchTransactionError", txId)
+	if err := m.readErr["FetchTransactionError"]; err != nil {
+		return "", err
+	}
 	return m.txErrors[txId], nil
 }
 
@@ -256,12 +259,16 @@ type mockContractCaller struct {
 	mu    sync.Mutex
 	calls []contractCall
 	err   error // optional error to return
+	// boosted: per call, whether it was sent with the doubled RC limit
+	// (BOT-DEADLETTER-PURGE-STUCK-1).
+	boosted []bool
 }
 
 func (m *mockContractCaller) CallContract(ctx context.Context, contractInput json.RawMessage, action string) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.calls = append(m.calls, contractCall{Action: action, Payload: contractInput})
+	m.boosted = append(m.boosted, rcBoosted(ctx))
 	return "mock-tx-id", m.err
 }
 
