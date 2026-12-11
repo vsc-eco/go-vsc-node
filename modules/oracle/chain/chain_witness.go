@@ -54,11 +54,34 @@ func witnessChainData(c *ChainOracle, msg *chainOracleMessage) (*chainRelayRespo
 		)
 	}
 
-	// Independently fetch the same blocks from our own RPC. Pass endBlock as
-	// the valid-height cap — we want exactly the range the producer submitted;
-	// if the producer exceeded its own validity threshold, the resulting CID
-	// will differ from what our local chain would have produced and this
-	// witness will refuse to sign.
+	// ORACLE-WITNESS-ANY-RANGE-1: sign only a range that follows what the
+	// contract already holds. The producer starts at the contract height + 1
+	// (fetchChainStatus); a range at or below it is old, and signing it lets
+	// any peer spend every witness's RPC fetches and an oracle nonce on a
+	// transaction the contract refuses. The read is local and non-blocking; if
+	// it fails, or the contract has no height yet, sign as before: the
+	// contract itself refuses a range that does not link to its last header.
+	if contractHeight, err := c.getContractBlockHeight(request.ContractId); err == nil && contractHeight > 0 && startBlock <= contractHeight {
+		return nil, fmt.Errorf("range %d-%d already relayed: the contract holds %s up to %d", startBlock, endBlock, chainSymbol, contractHeight)
+	}
+
+	// ORACLE-WITNESS-TIP-MARGIN-1: sign only blocks this witness's own node
+	// counts as valid (tip minus the chain's validity threshold, the same
+	// height the producer relays up to). ChainData below is capped at endBlock,
+	// so without this a peer's range up to the tip was signed at 0
+	// confirmations; with autoReorg off (mainnet BTC) an orphaned tip header
+	// would then stop the relay. A witness whose node is a block behind
+	// refuses; the round is retried at the next relay tick.
+	latest, err := chain.GetLatestValidHeight()
+	if err != nil {
+		return nil, fmt.Errorf("failed to read this witness's valid %s height: %w", chainSymbol, err)
+	}
+	if endBlock > latest.blockHeight {
+		return nil, fmt.Errorf("range %d-%d passes this witness's valid %s height %d", startBlock, endBlock, chainSymbol, latest.blockHeight)
+	}
+
+	// Independently fetch the same blocks from our own RPC, exactly the range
+	// the producer submitted.
 	count := (endBlock - startBlock) + 1
 	chainDataStart := time.Now()
 	blocks, err := chain.ChainData(c.ctx, startBlock, count, endBlock)
