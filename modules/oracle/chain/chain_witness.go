@@ -176,6 +176,21 @@ func witnessReplaceBlock(c *ChainOracle, sessionID string, request *chainRelayRe
 		return nil, errInvalidChainSymbol
 	}
 
+	// The same contract check as the add path: the contract ID comes from the
+	// peer, and without it any peer could have the witnesses sign an oracle
+	// replaceBlocks (RC-free, outside the slot budget) against a contract it
+	// deployed with a junk header at its stored tip.
+	localContractId := chain.ContractId()
+	if localContractId == "" {
+		return nil, fmt.Errorf("no contract ID configured locally for %s", chainSymbol)
+	}
+	if localContractId != request.ContractId {
+		return nil, fmt.Errorf(
+			"contract ID mismatch for %s: local=%s, request=%s",
+			chainSymbol, localContractId, request.ContractId,
+		)
+	}
+
 	// Get the contract height to know which blocks to replace
 	contractHeight, err := c.getContractBlockHeight(request.ContractId)
 	if err != nil {
