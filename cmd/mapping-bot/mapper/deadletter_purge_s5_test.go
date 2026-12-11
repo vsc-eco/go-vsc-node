@@ -230,3 +230,69 @@ func TestS5BTC_PurgeAlarmWindow(t *testing.T) {
 	bot.ChainParams = &chaincfg.TestNet4Params
 	assert.NotEmpty(t, bot.failedMapPurgeAlarm(d, vaults, 1000), "testnet: from the Inactive height")
 }
+
+// The doubled limit never goes above callAboveCapCeiling (row 96d's bound on a
+// crafted deposit's map): a map already sized at the ceiling is not sent again.
+func TestS5BTC_TheBoostStopsAtTheCeiling(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		rcUsed int64
+		want   uint64 // 0: not sent
+	}{
+		{"sized below half the ceiling: doubled", 40_000, 160_000},
+		{"sized above half: up to the ceiling", 60_000, callAboveCapCeiling},
+		{"sized at the ceiling: not sent", int64(simulateRcCap), 0},
+	} {
+		gql := &mockGraphQL{nonces: map[string]uint64{}, sim: &SimulatedCall{Success: true, RcUsed: c.rcUsed}}
+		bot, _ := buildBotForL2Test(t, gql)
+		_, err := bot.callContractL2(withRcBoost(context.Background()), json.RawMessage(`{"tx_data":{"block_height":1,"raw_tx_hex":"ab","merkle_proof_hex":"cd","tx_index":0},"instructions":["to=alice"]}`), "map")
+		if c.want == 0 {
+			assert.ErrorIs(t, err, errRcBoostAtCeiling, c.name)
+			assert.Len(t, gql.submitted, 0, c.name)
+			continue
+		}
+		require.NoError(t, err, c.name)
+		raw, err := base64.URLEncoding.DecodeString(gql.submitted[0].TxB64)
+		require.NoError(t, err)
+		var shell transactionpool.VSCTransactionShell
+		require.NoError(t, common.DecodeCbor(raw, &shell))
+		assert.Equal(t, c.want, shell.Headers.RcLimit, c.name)
+	}
+}
+
+// A recorded map that ran out of its RC limit is priced by its instruction:
+// the bot does not map it again on the backoff (a crafted deposit would drain
+// the bot's RC each time); it stays recorded for the operator.
+func TestS5BTC_ACostLimitRecordIsNotRetried(t *testing.T) {
+	bot, _, caller, _, _, failed, blockBytes := s5World(t, "cost limit exceeded")
+	require.True(t, bot.HandleMap(blockBytes, 100))
+	calls := len(caller.getCalls())
+	bot.RetryFailedMaps() // its schedule exists, not due yet
+	s5DueNow(bot)
+	bot.RetryFailedMaps()
+	assert.Equal(t, calls, len(caller.getCalls()), "not mapped again")
+	s5DueNow(bot)
+	bot.RetryFailedMaps()
+	assert.Equal(t, calls, len(caller.getCalls()), "nor on a later pass")
+	all, _ := failed.GetAll(context.Background())
+	assert.Len(t, all, 1, "still recorded for the operator")
+}
+
+// Retries wait while the contract is paused or its pause flag cannot be read
+// (every map is refused then, and charged), and go on after the unpause.
+func TestS5BTC_RetriesWaitWhilePaused(t *testing.T) {
+	bot, gql, caller, _, _ := s5Record(t)
+	calls := len(caller.getCalls())
+	bot.RetryFailedMaps() // its schedule exists, not due yet
+	gql.paused = true
+	s5DueNow(bot)
+	bot.RetryFailedMaps()
+	assert.Equal(t, calls, len(caller.getCalls()), "paused: waits")
+	gql.paused = false
+	gql.readErr = map[string]error{"FetchPaused": errors.New("gql down")}
+	bot.RetryFailedMaps()
+	assert.Equal(t, calls, len(caller.getCalls()), "flag unreadable: waits")
+	gql.readErr = nil
+	bot.RetryFailedMaps()
+	assert.Equal(t, calls+1, len(caller.getCalls()), "unpaused: mapped again")
+}

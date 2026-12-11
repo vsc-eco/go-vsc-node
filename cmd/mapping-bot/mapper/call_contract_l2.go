@@ -21,6 +21,10 @@ import (
 // makes both the bot pre-flight and the node refusal recognisable by errors.Is.
 var errTxTooLarge = errors.New("L2 tx too large for the transaction pool")
 
+// errRcBoostAtCeiling: a map that ran out of its limit already declared
+// callAboveCapCeiling, so a doubled limit is not sent.
+var errRcBoostAtCeiling = errors.New("the map already declared the most a map may (callAboveCapCeiling); not sent again with a doubled limit")
+
 // errBotEthKeyMissing is returned when the bot is asked to submit an L2 tx but
 // no signing key is configured.
 var errBotEthKeyMissing = errors.New("L2 signing key not configured for this bot")
@@ -68,7 +72,13 @@ func (b *Bot) callContractL2(
 	if rcBoosted(ctx) {
 		// BOT-DEADLETTER-PURGE-STUCK-1: a map that ran out of its limit, sent once
 		// more; the pre-flight below still refuses it unless the bot holds this.
-		rcLimit *= 2
+		// Never above callAboveCapCeiling, row 96d's bound on what a crafted
+		// deposit's map declares: one that already declared it is not sent again.
+		boosted := min(rcLimit*2, max(rcLimit, callAboveCapCeiling))
+		if boosted <= rcLimit {
+			return "", errRcBoostAtCeiling
+		}
+		rcLimit = boosted
 	}
 
 	// VR2-04: refuse before submitting rather than stalling mid-cycle.

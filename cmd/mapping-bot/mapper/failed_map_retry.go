@@ -24,9 +24,11 @@ import (
 //     short of RC, a failure whose reason cannot be read) is not recorded and
 //     keeps its block, as a full slot does (callWithRetry);
 //   - a map that ran out of its RC limit is sent once more with the limit
-//     doubled, then recorded;
-//   - a recorded map is mapped again by the bot, 1 h doubling to 24 h, until its
-//     deposit's generation is purged (RetryFailedMaps);
+//     doubled (never above callAboveCapCeiling), then recorded, and not mapped
+//     again by the bot: its instruction prices it, so it fails the same way;
+//   - any other recorded map is mapped again by the bot, 1 h doubling to 24 h,
+//     while the contract is unpaused, until its deposit's generation is purged
+//     (RetryFailedMaps);
 //   - a recorded map whose generation is within 7 days of its purge, or past it,
 //     is an ERROR and a /health issue (PurgeAlarms). Past the purge it is hand
 //     recovery: the key is kept and the coins stay at the address.
@@ -215,7 +217,7 @@ func (b *Bot) RetryFailedMaps() {
 	alarmsKnown := verr == nil && herr == nil && perr == nil
 	var alarms []string
 	live := map[string]bool{}
-	rcChecked, rcLow, tried := false, false, 0
+	gateChecked, hold, tried := false, false, 0
 	for _, rec := range maps {
 		var in MappingInputData
 		if err := json.Unmarshal(rec.Payload, &in); err != nil || in.TxData == nil {
@@ -255,16 +257,38 @@ func (b *Bot) RetryFailedMaps() {
 		if time.Now().Before(st.next) || tried >= maxFailedMapRetriesPerPass {
 			continue
 		}
-		if !rcChecked {
-			rcChecked = true
-			// Retries wait while the bot's RC is low (the sendHomeRcReserve
+		if !gateChecked {
+			gateChecked = true
+			// Retries wait while the contract is paused (BOT-PAUSE-1: every map
+			// is refused on chain, and charged; a flag that cannot be read holds
+			// them too) and while the bot's RC is low (the sendHomeRcReserve
 			// pattern; an unreadable balance does not hold them).
-			if rc, known, rcErr := b.gql().FetchAccountRC(ctx, b.botEthDID.String()); rcErr == nil && known && rc < sendHomeRcReserve {
-				rcLow = true
+			if paused, perr := b.gql().FetchPaused(ctx); perr != nil || paused {
+				hold = true
+				b.L.Warn("failed-map retry: retries wait, the contract is paused or its pause flag cannot be read", "paused", paused, "err", perr)
+			} else if rc, known, rcErr := b.gql().FetchAccountRC(ctx, b.botEthDID.String()); rcErr == nil && known && rc < sendHomeRcReserve {
+				hold = true
 				b.L.Warn("failed-map retry: retries wait, the bot's RC is below the reserve", "rc", rc, "reserve", sendHomeRcReserve)
 			}
 		}
-		if rcLow {
+		if hold {
+			continue
+		}
+		// A map that ran out of its RC limit, also with the limit doubled
+		// (callWithRetry), is priced by the deposit's instruction: sent again it
+		// fails the same way and is charged its whole limit each time, so a
+		// crafted deposit would drain the bot's RC on every backoff (row 96d
+		// bounded it to one map). The operator's (/retry), alerted on near the
+		// purge, as the EVM bot never sends a map over the dry-run cap. A reason
+		// that cannot be read decides nothing: read again next pass.
+		msg, merr := b.gql().FetchTransactionError(ctx, rec.TxId)
+		if merr != nil {
+			continue
+		}
+		if strings.Contains(msg, errCostLimitText) {
+			st.stopped = true
+			b.L.Error("BOT-DEADLETTER-PURGE-STUCK-1: a failed map ran out of its RC limit (its instruction prices it); not retried, the operator's (/retry)",
+				"btcTxId", d.tx, "blockHeight", d.block, "txId", rec.TxId)
 			continue
 		}
 		allowed, err := b.failedTxDB().TryMarkRetrying(ctx, rec.TxId, retryTxThrottle)
