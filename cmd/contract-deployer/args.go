@@ -4,7 +4,24 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 )
+
+// stringList collects a flag that may be repeated, and also accepts several
+// comma-separated values per occurrence. Used for -signature, because an
+// N-of-M authority needs more than one.
+type stringList []string
+
+func (s *stringList) String() string { return strings.Join(*s, ",") }
+
+func (s *stringList) Set(v string) error {
+	for _, part := range strings.Split(v, ",") {
+		if part = strings.TrimSpace(part); part != "" {
+			*s = append(*s, part)
+		}
+	}
+	return nil
+}
 
 type args struct {
 	network       string
@@ -29,7 +46,8 @@ type args struct {
 	out             string
 	expiration      int
 	broadcastSigned string
-	signature       string
+	signatures      stringList
+	signBundle      string
 
 	// one-shot Ledger signing: prepare -> sign via external command -> broadcast
 	ledgerSignCmd string
@@ -84,12 +102,18 @@ func ParseArgs() (args, error) {
 	broadcastSigned := flag.String(
 		"broadcast-signed",
 		"",
-		"Path to a signing bundle previously produced by -no-broadcast. Broadcasts it using the signature from -signature. Requires no private key and no WASM proof.",
+		"Path to a signing bundle previously produced by -no-broadcast. Broadcasts it using the signatures from -signature plus any already stored in the bundle. Requires no private key and no WASM proof.",
 	)
-	signature := flag.String(
+	var signatures stringList
+	flag.Var(
+		&signatures,
 		"signature",
+		"Hex-encoded signature to attach when broadcasting with -broadcast-signed. Repeat the flag, or comma-separate, to satisfy an N-of-M authority; signatures already present in the bundle count too.",
+	)
+	signBundle := flag.String(
+		"sign-bundle",
 		"",
-		"Hex-encoded signature (from the external signer) to attach when broadcasting with -broadcast-signed.",
+		"Path to a signing bundle produced by -no-broadcast. Adds one signature to it and broadcasts nothing: use for each member of an N-of-M authority. Signs with the local active key, or with -ledger-sign-cmd via that signer. Prints the signature hex; with -out, writes a copy of the bundle with the signature appended, so one bundle can travel from signer to signer.",
 	)
 	ledgerSignCmd := flag.String(
 		"ledger-sign-cmd",
@@ -120,7 +144,8 @@ func ParseArgs() (args, error) {
 		out:             *out,
 		expiration:      *expiration,
 		broadcastSigned: *broadcastSigned,
-		signature:       *signature,
+		signatures:      signatures,
+		signBundle:      *signBundle,
 		ledgerSignCmd:   *ledgerSignCmd,
 		ledgerPath:      *ledgerPath,
 	}
@@ -135,11 +160,29 @@ func ParseArgs() (args, error) {
 		if parsed.noBroadcast {
 			return parsed, fmt.Errorf("-broadcast-signed cannot be combined with -no-broadcast")
 		}
-		if parsed.signature == "" {
-			return parsed, fmt.Errorf("-broadcast-signed requires -signature")
-		}
 		if parsed.ledgerSignCmd != "" {
 			return parsed, fmt.Errorf("-broadcast-signed cannot be combined with -ledger-sign-cmd")
+		}
+		if parsed.signBundle != "" {
+			return parsed, fmt.Errorf("-broadcast-signed cannot be combined with -sign-bundle")
+		}
+		if parsed.wasmPath != "" {
+			return parsed, fmt.Errorf(
+				"-broadcast-signed re-sends the operations already in the bundle; -wasmPath would be ignored",
+			)
+		}
+		// Signatures may come from -signature, from the bundle's own
+		// "signatures" array, or both; the count is checked once the bundle is
+		// read, in broadcastSignedBundle.
+	}
+	if parsed.signBundle != "" {
+		if parsed.noBroadcast {
+			return parsed, fmt.Errorf("-sign-bundle cannot be combined with -no-broadcast")
+		}
+		if len(parsed.signatures) > 0 {
+			return parsed, fmt.Errorf(
+				"-sign-bundle produces a signature; pass other members' signatures to -broadcast-signed instead",
+			)
 		}
 	}
 	if parsed.ledgerSignCmd != "" && parsed.noBroadcast {
