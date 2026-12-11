@@ -100,7 +100,11 @@ func TestDigestIgnoresSignatures(t *testing.T) {
 		Operations:     ops,
 	}
 
-	bareB, _, err := legacySigDigest(tx, chainId)
+	serialized, err := hivego.SerializeTx(tx)
+	if err != nil {
+		t.Fatalf("serialize bare: %v", err)
+	}
+	bareB, err := hivego.HashTxForSig(serialized, chainId)
 	if err != nil {
 		t.Fatalf("digest bare: %v", err)
 	}
@@ -111,7 +115,11 @@ func TestDigestIgnoresSignatures(t *testing.T) {
 	if len(tx.Signatures) != 2 {
 		t.Fatalf("AddSig did not accumulate: %v", tx.Signatures)
 	}
-	signedB, _, err := legacySigDigest(tx, chainId)
+	serialized, err = hivego.SerializeTx(tx)
+	if err != nil {
+		t.Fatalf("serialize signed: %v", err)
+	}
+	signedB, err := hivego.HashTxForSig(serialized, chainId)
 	if err != nil {
 		t.Fatalf("digest signed: %v", err)
 	}
@@ -144,7 +152,11 @@ func TestTwoSignersOneBundle(t *testing.T) {
 		Expiration:     "2026-12-11T12:00:00",
 		Operations:     ops,
 	}
-	digest, _, err := legacySigDigest(tx, chainId)
+	serialized, err := hivego.SerializeTx(tx)
+	if err != nil {
+		t.Fatalf("serialize: %v", err)
+	}
+	digest, err := hivego.HashTxForSig(serialized, chainId)
 	if err != nil {
 		t.Fatalf("digest: %v", err)
 	}
@@ -178,12 +190,16 @@ func TestTwoSignersOneBundle(t *testing.T) {
 		if err != nil {
 			t.Fatalf("wireToOps: %v", err)
 		}
-		reDigest, _, err := legacySigDigest(hivego.HiveTransaction{
+		reSerialized, err := hivego.SerializeTx(hivego.HiveTransaction{
 			RefBlockNum:    read.Transaction.RefBlockNum,
 			RefBlockPrefix: read.Transaction.RefBlockPrefix,
 			Expiration:     read.Transaction.Expiration,
 			Operations:     reOps,
-		}, read.ChainId)
+		})
+		if err != nil {
+			t.Fatalf("serialize reconstructed: %v", err)
+		}
+		reDigest, err := hivego.HashTxForSig(reSerialized, read.ChainId)
 		if err != nil {
 			t.Fatalf("digest reconstructed: %v", err)
 		}

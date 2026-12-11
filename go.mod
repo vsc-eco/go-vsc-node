@@ -38,7 +38,7 @@ require (
 	github.com/tetratelabs/wazero v1.12.0
 	github.com/tinylib/msgp v1.6.3
 	github.com/vektah/gqlparser/v2 v2.5.33
-	github.com/vsc-eco/hivego v0.0.0-20260609190001-4d6efe6e222d
+	github.com/vsc-eco/hivego v0.0.0-20261211122835-637e1545e3d8
 	go.mongodb.org/mongo-driver v1.17.7
 )
 
