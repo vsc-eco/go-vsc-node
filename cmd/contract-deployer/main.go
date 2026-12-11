@@ -324,12 +324,12 @@ func submitOrPrepare(
 	hiveClient.ChainID = sysConfig.HiveChainId()
 
 	if args.noBroadcast {
-		prepareSigningBundle(hiveClient, hiveConfig.Get().HiveURIs, ops, user, args)
+		prepareSigningBundle(hiveClient, ops, user, args)
 		return
 	}
 
 	if args.ledgerSignCmd != "" {
-		signWithLedgerAndBroadcast(hiveClient, hiveConfig.Get().HiveURIs, ops, user, args)
+		signWithLedgerAndBroadcast(hiveClient, ops, user, args)
 		return
 	}
 
@@ -341,28 +341,7 @@ func submitOrPrepare(
 		return
 	}
 
-	// Build, sign and broadcast by hand rather than calling hiveClient.Broadcast:
-	// that signs over hivego's serialization, which gets assets wrong (see
-	// legacy_serialize.go), so a transaction carrying the deploy fee would be
-	// rejected as a missing authority.
-	bundle, tx, err := buildSigningBundle(hiveClient, hiveConfig.Get().HiveURIs, ops, user, args)
-	if err != nil {
-		fmt.Println("failed to build contract tx:", err)
-		os.Exit(1)
-	}
-	digest, err := hex.DecodeString(bundle.SigningDigest)
-	if err != nil {
-		fmt.Println("failed to decode signing digest:", err)
-		os.Exit(1)
-	}
-	sigBytes, err := hivego.SignDigest(digest, &wif)
-	if err != nil {
-		fmt.Println("failed to sign contract tx:", err)
-		os.Exit(1)
-	}
-	tx.AddSig(hex.EncodeToString(sigBytes))
-
-	txid, err := hiveClient.BroadcastRaw(tx)
+	txid, err := hiveClient.Broadcast(ops, &wif)
 	if err != nil {
 		fmt.Println("failed to broadcast contract tx", err)
 		printMultisigHint(err, args)
@@ -390,12 +369,11 @@ func reportBroadcast(txid string, ops []hivego.HiveOperation, args args) {
 // the signature hex on stdout.
 func signWithLedgerAndBroadcast(
 	hiveClient *hivego.HiveRpcNode,
-	hiveURIs []string,
 	ops []hivego.HiveOperation,
 	user string,
 	args args,
 ) {
-	bundle, tx, err := buildSigningBundle(hiveClient, hiveURIs, ops, user, args)
+	bundle, tx, err := buildSigningBundle(hiveClient, ops, user, args)
 	if err != nil {
 		fmt.Println("failed to build transaction for signing:", err)
 		os.Exit(1)
@@ -523,7 +501,6 @@ type signingBundle struct {
 // canonical source for the digest/txid in the bundle.
 func buildSigningBundle(
 	hiveClient *hivego.HiveRpcNode,
-	hiveURIs []string,
 	ops []hivego.HiveOperation,
 	user string,
 	args args,
@@ -565,24 +542,17 @@ func buildSigningBundle(
 		Operations:     ops,
 	}
 
-	// legacySigDigest, not hivego.SerializeTx: see legacy_serialize.go. An
-	// asset-carrying transaction (every paid deploy/update) gets a digest hived
-	// does not recognise if hivego serializes it.
-	digest, serialized, err := legacySigDigest(tx, hiveClient.ChainID)
+	serialized, err := hivego.SerializeTx(tx)
 	if err != nil {
 		return signingBundle{}, hivego.HiveTransaction{}, fmt.Errorf("serialize transaction: %w", err)
 	}
-	txid, err := legacyTxId(tx)
+	digest, err := hivego.HashTxForSig(serialized, hiveClient.ChainID)
+	if err != nil {
+		return signingBundle{}, hivego.HiveTransaction{}, fmt.Errorf("signing digest: %w", err)
+	}
+	txid, err := tx.GenerateTrxId()
 	if err != nil {
 		return signingBundle{}, hivego.HiveTransaction{}, fmt.Errorf("compute transaction id: %w", err)
-	}
-
-	// Ask the node to serialize the same transaction and compare bytes. This is
-	// the only check that can catch a serialization drift without a key and
-	// without broadcasting; hived answers a wrong digest with a
-	// missing-authority error that looks like a permissions problem.
-	if err := verifyAgainstNode(hiveURIs, tx, serialized); err != nil {
-		return signingBundle{}, hivego.HiveTransaction{}, err
 	}
 
 	opsJs, err := opsToWire(ops)
@@ -611,12 +581,11 @@ func buildSigningBundle(
 
 func prepareSigningBundle(
 	hiveClient *hivego.HiveRpcNode,
-	hiveURIs []string,
 	ops []hivego.HiveOperation,
 	user string,
 	args args,
 ) {
-	bundle, _, err := buildSigningBundle(hiveClient, hiveURIs, ops, user, args)
+	bundle, _, err := buildSigningBundle(hiveClient, ops, user, args)
 	if err != nil {
 		fmt.Println("failed to build signing bundle:", err)
 		os.Exit(1)
@@ -696,12 +665,17 @@ func broadcastSignedBundle(
 	// Guard against a tampered/mismatched bundle: the signature was produced
 	// over the digest computed at prepare time, so a reconstruction that does
 	// not reproduce that digest would broadcast an invalid signature.
-	digestB, _, err := legacySigDigest(tx, hiveClient.ChainID)
+	serialized, err := hivego.SerializeTx(tx)
 	if err != nil {
 		fmt.Println("failed to re-serialize transaction", err)
 		os.Exit(1)
 	}
-	digest := hex.EncodeToString(digestB)
+	digestBytes, err := hivego.HashTxForSig(serialized, hiveClient.ChainID)
+	if err != nil {
+		fmt.Println("failed to compute the signing digest", err)
+		os.Exit(1)
+	}
+	digest := hex.EncodeToString(digestBytes)
 	if bundle.SigningDigest != "" && digest != bundle.SigningDigest {
 		fmt.Printf(
 			"refusing to broadcast: reconstructed signing digest %s does not match bundle's %s\n",
@@ -790,9 +764,14 @@ func signExistingBundle(
 		Operations:     ops,
 	}
 
-	digest, _, err := legacySigDigest(tx, sysConfig.HiveChainId())
+	serialized, err := hivego.SerializeTx(tx)
 	if err != nil {
 		fmt.Println("failed to re-serialize transaction", err)
+		os.Exit(1)
+	}
+	digest, err := hivego.HashTxForSig(serialized, sysConfig.HiveChainId())
+	if err != nil {
+		fmt.Println("failed to compute the signing digest", err)
 		os.Exit(1)
 	}
 	if bundle.SigningDigest != "" && hex.EncodeToString(digest) != bundle.SigningDigest {
