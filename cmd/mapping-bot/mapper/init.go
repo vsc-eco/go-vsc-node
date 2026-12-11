@@ -333,6 +333,23 @@ func (b *Bot) callWithRetry(ctx context.Context, payload json.RawMessage, action
 			b.L.Info("VSC transaction confirmed", "action", action, "txId", txId, "status", status)
 			return txId, nil
 		case "FAILED":
+			// BOT-SLOT-BUDGET-1: from consensus 0.20 a call is refused while its
+			// slot's user calls already used 15,000 RC. Nothing is wrong with the
+			// call: send it again in a later slot instead of recording it for a
+			// manual /retry. If every attempt is refused the error is not
+			// ErrTxFailed, so a map keeps its block for the next cycle.
+			if msg, e := b.gql().FetchTransactionError(ctx, txId); e == nil && strings.Contains(msg, errSlotBudget) {
+				b.L.Warn("BOT-SLOT-BUDGET-1: the slot was full; sending the call again in a later slot", "action", action, "txId", txId, "attempt", attempt)
+				lastErr = fmt.Errorf("slot budget refused %s (%s): %s", action, txId, msg)
+				if attempt < maxBroadcastAttempts {
+					select {
+					case <-time.After(slotBudgetRetryDelay):
+					case <-ctx.Done():
+						return "", ctx.Err()
+					}
+				}
+				continue
+			}
 			b.L.Warn("VSC transaction failed on-chain", "action", action, "txId", txId)
 			b.recordFailedTx(ctx, txId, action, payload)
 			return txId, fmt.Errorf("%w: action=%s txId=%s", ErrTxFailed, action, txId)
@@ -344,6 +361,14 @@ func (b *Bot) callWithRetry(ctx context.Context, payload json.RawMessage, action
 	}
 	return "", lastErr
 }
+
+// errSlotBudget: the node's text for a call the 0.20 slot budget refused
+// (go-vsc-node slot_call_budget.go slotCallBudgetUsedResult).
+const errSlotBudget = "send the call again in a later slot"
+
+// slotBudgetRetryDelay: wait before re-sending a call the slot budget refused
+// (a slot is 10 Hive blocks, 30 s). A var so tests can shorten it.
+var slotBudgetRetryDelay = 30 * time.Second
 
 const (
 	// initialStatusDelay is how long to wait after broadcast before the first

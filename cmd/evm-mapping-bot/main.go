@@ -562,7 +562,15 @@ func (cp *Checkpoint) mapDone(depositTx string) {
 const (
 	errRcNotMet  = "minimum RC requirement is not met"
 	errCostLimit = "cost limit exceeded"
+	// errSlotBudget: the 0.20 slot budget refused the call (go-vsc-node
+	// slot_call_budget.go slotCallBudgetUsedResult). Nothing is wrong with the
+	// deposit or the bot's RC; the same call is good in a later slot.
+	errSlotBudget = "send the call again in a later slot"
 )
+
+// slotBudgetRetryDelay: a call the slot budget refused is sent again after one
+// slot (10 Hive blocks, 30 s). A var so tests can shorten it.
+var slotBudgetRetryDelay = 30 * time.Second
 
 // mapCostLimitRetries: how many times a deposit whose map ran out of its RC
 // limit is mapped again by the bot before it is left to the operator. Each of
@@ -5077,6 +5085,24 @@ func handleConfirmations(
 					nextConfirmable++
 				}
 			case err == nil && status == "FAILED":
+				msg, merr := gql.fetchTransactionError(ctx, stx.ConfirmTxId)
+				if merr != nil {
+					// CG-A3: the failure's reason is not readable; read it again next tick.
+					slog.Warn("could not read why confirmSpend failed; reading again next tick", "nonce", stx.Nonce, "l2Tx", stx.ConfirmTxId, "err", merr)
+					break
+				}
+				if strings.Contains(msg, errSlotBudget) {
+					// BOT-SLOT-BUDGET-1: the call's slot was full, so it never ran.
+					// Sent again next slot, not counted in ConfirmFailures: a
+					// griefer filling slots must not push the confirm out to the
+					// hour-long backoff (each refusal costs the bot 100 RC and the
+					// griefer at least 15,000).
+					slog.Warn("BOT-SLOT-BUDGET-1: confirmSpend's slot was full; sending it again next slot", "nonce", stx.Nonce, "l2Tx", stx.ConfirmTxId)
+					stx.ConfirmTxId = ""
+					stx.NextConfirmAt = time.Now().Add(slotBudgetRetryDelay).Unix()
+					store(nonceKey, stx)
+					break
+				}
 				stx.ConfirmFailures++
 				wait := confirmBackoff(stx.ConfirmFailures)
 				slog.Error("confirmSpend failed on chain, re-sending after a backoff",
@@ -5415,6 +5441,16 @@ func resolvePendingMaps(ctx context.Context, gql *vscGraphQL, cp *Checkpoint) {
 			}
 			if strings.Contains(msg, errCostLimit) {
 				cp.mapAgainForRC(pm.Block, pm.DepositTx, txID, reason, true)
+				break
+			}
+			if strings.Contains(msg, errSlotBudget) {
+				// BOT-SLOT-BUDGET-1: the map's slot was full. Not counted against
+				// mapVanishRetries: each refusal costs the bot 100 RC and whoever
+				// filled the slot at least 15,000.
+				slog.Warn("BOT-SLOT-BUDGET-1: the map's slot was full; mapping the deposit again", "block", pm.Block, "tx", pm.DepositTx, "mapTx", txID)
+				cp.mu.Lock()
+				cp.DeadLetters = append(cp.DeadLetters, DeadLetter{Block: pm.Block, DepositTx: pm.DepositTx, MapTxId: txID, Reason: reason, At: time.Now().Unix(), AutoRetry: true})
+				cp.mu.Unlock()
 				break
 			}
 			cp.deadLetter(pm.Block, pm.DepositTx, txID, reason)
