@@ -659,6 +659,8 @@ github.com/vsc-eco/hivego v0.0.0-20260224180332-508b8c394435 h1:ecSftlzwXr/JmFic
 github.com/vsc-eco/hivego v0.0.0-20260224180332-508b8c394435/go.mod h1:YTtRIiFkjGYkThkqWE4zf+mKZIJkNXrjJDiRW5D2Py8=
 github.com/vsc-eco/hivego v0.0.0-20260609190001-4d6efe6e222d h1:XSX8bBk3ZjhLNxtQWlckuq6DxpXPC5u6EYxGLE7vcyE=
 github.com/vsc-eco/hivego v0.0.0-20260609190001-4d6efe6e222d/go.mod h1:YTtRIiFkjGYkThkqWE4zf+mKZIJkNXrjJDiRW5D2Py8=
+github.com/vsc-eco/hivego v0.0.0-20261211122835-637e1545e3d8 h1:CB0g9ToQn80upfCg7892cX33QA45cYvpwF8kiP99pgM=
+github.com/vsc-eco/hivego v0.0.0-20261211122835-637e1545e3d8/go.mod h1:+b9MIheLGHkog0d6slEhwk1jEsaDpInylZIIMfykRik=
 github.com/warpfork/go-testmark v0.12.1 h1:rMgCpJfwy1sJ50x0M0NgyphxYYPMOODIJHhsXyEHU0s=
 github.com/warpfork/go-testmark v0.12.1/go.mod h1:kHwy7wfvGSPh1rQJYKayD4AbtNaeyZdcGi9tNJTaa5Y=
 github.com/warpfork/go-wish v0.0.0-20220906213052-39a1cc7a02d0 h1:GDDkbFiaK8jsSDJfjId/PEGEShv6ugrt4kYsC5UIDaQ=
