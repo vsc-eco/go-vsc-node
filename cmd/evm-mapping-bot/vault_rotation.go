@@ -1349,8 +1349,11 @@ func retireWait(ctx context.Context, gql *vscGraphQL, cp *Checkpoint, cfg EVMBot
 	// so one stuck deposit stalled the rotation). As THORChain retires a vault
 	// with nothing booked, a dead-lettered deposit is retried by the bot on a
 	// backoff and alerted on 7 days before its generation purges
-	// (deadLetterPurgeAlarms); past the purge it is hand recovery, the key kept
-	// and the coins still at the address.
+	// (deadLetterPurgeAlarms); past the purge no map credits it (a purged
+	// generation is no longer a deposit target), so it is hand recovery. Its
+	// ETH went to the next vault with the generation's ETH sweep (the whole
+	// proven balance); a token, swept only by what is booked, stays at the
+	// address, the key kept.
 	cp.mu.Unlock()
 	if why != "" {
 		return why
@@ -1382,7 +1385,8 @@ func purgeAlertBlocks(chainID uint64) uint64 {
 // deadLetterPurgeAlarms lists the dead letters whose deposit may be lost to a
 // purge: one to an Inactive generation within purgeAlertBlocks of its purge
 // height (InactiveHeight + purgeWaitBlocks), one to a Purged generation (hand
-// recovery: the key is kept, the coins stay at the address), and one with no
+// recovery: its ETH went to the next vault with the sweep, a token stays at
+// the address with the key kept), and one with no
 // recorded vault (from before the field) while any generation is that close.
 // scanned is the bot's L1 height.
 func deadLetterPurgeAlarms(dls []DeadLetter, gens []vaultGen, chainID, scanned uint64) []string {
@@ -1417,7 +1421,7 @@ func deadLetterPurgeAlarms(dls []DeadLetter, gens []vaultGen, chainID, scanned u
 			}
 			if g.Status == btcvault.VaultStatusPurged {
 				seen[key] = true
-				out = append(out, fmt.Sprintf("BOT-DEADLETTER-PURGE-STUCK-1: deposit %s (block %d) to generation %d was not credited and the generation is purged: recover it by hand (the key is kept, the coins are at %s) (%s)",
+				out = append(out, fmt.Sprintf("BOT-DEADLETTER-PURGE-STUCK-1: deposit %s (block %d) to generation %d was not credited and the generation is purged, so no map credits it now: recover it by hand (its ETH went to the next vault with the generation's sweep; a token is still at %s, the key kept) (%s)",
 					dl.DepositTx, dl.Block, g.Gen, g.Address, dl.Reason))
 			} else if at, near := purgeAt(g); near {
 				seen[key] = true
