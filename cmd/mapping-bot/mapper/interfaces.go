@@ -33,6 +33,9 @@ type GraphQLFetcher interface {
 	// submitTransactionV1-submitted). Returns the status string (e.g. "INCLUDED",
 	// "CONFIRMED", "FAILED") or an error if the transaction is not found.
 	FetchTransactionStatus(ctx context.Context, txId string) (string, error)
+	// FetchTransactionError returns the error message a FAILED transaction's
+	// contract output carries ("" when there is none). BOT-SLOT-BUDGET-1.
+	FetchTransactionError(ctx context.Context, txId string) (string, error)
 	// FetchAccountNonce returns the next unused nonce for the given VSC account
 	// (a did:* or hive:* identifier). Used by the L2 submission path.
 	FetchAccountNonce(ctx context.Context, account string) (uint64, error)

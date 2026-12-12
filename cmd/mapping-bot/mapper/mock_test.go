@@ -39,6 +39,7 @@ type mockGraphQL struct {
 	keySets    *DepositKeySets
 	observedTx map[string]bool   // key: "txid:vout" (display/reversed hex)
 	txStatuses map[string]string // key: tx ID, value: status
+	txErrors   map[string]string // key: tx ID, value: the FAILED result's errMsg (BOT-SLOT-BUDGET-1)
 	// keyCommitment: TSS key id -> type of its newest keygen/reshare commitment.
 	keyCommitment map[string]string
 
@@ -173,6 +174,14 @@ func (m *mockGraphQL) FetchTransactionStatus(ctx context.Context, txId string) (
 	return "", fmt.Errorf("transaction %s not found", txId)
 }
 
+func (m *mockGraphQL) FetchTransactionError(ctx context.Context, txId string) (string, error) {
+	m.recordCall("FetchTransactionError", txId)
+	if err := m.readErr["FetchTransactionError"]; err != nil {
+		return "", err
+	}
+	return m.txErrors[txId], nil
+}
+
 func (m *mockGraphQL) FetchAccountNonce(ctx context.Context, account string) (uint64, error) {
 	m.recordCall("FetchAccountNonce", account)
 	m.mu.Lock()
@@ -250,12 +259,16 @@ type mockContractCaller struct {
 	mu    sync.Mutex
 	calls []contractCall
 	err   error // optional error to return
+	// boosted: per call, whether it was sent with the doubled RC limit
+	// (BOT-DEADLETTER-PURGE-STUCK-1).
+	boosted []bool
 }
 
 func (m *mockContractCaller) CallContract(ctx context.Context, contractInput json.RawMessage, action string) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.calls = append(m.calls, contractCall{Action: action, Payload: contractInput})
+	m.boosted = append(m.boosted, rcBoosted(ctx))
 	return "mock-tx-id", m.err
 }
 

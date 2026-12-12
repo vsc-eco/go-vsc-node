@@ -1552,3 +1552,10 @@ func GatewayDustLastActive(active Version) bool {
 func SlotCallBudgetActive(active Version) bool {
 	return Version0_20_0Active(active)
 }
+
+// TxSelfCopyActive (0.20.0) reports whether ToTransaction gives the ops their
+// own copy of the transaction's TxSelf slices instead of the header's. Resolve
+// `active` from the height the transaction is anchored at.
+func TxSelfCopyActive(active Version) bool {
+	return Version0_20_0Active(active)
+}

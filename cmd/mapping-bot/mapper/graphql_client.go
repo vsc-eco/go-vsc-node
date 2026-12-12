@@ -547,6 +547,70 @@ func (b *Bot) FetchTransactionStatus(ctx context.Context, txId string) (string, 
 	return result.Data.FindTransaction[0].Status, nil
 }
 
+// FetchTransactionError reads the error message of a transaction's result in
+// the contract outputs that hold it (modules/db/vsc/contracts
+// ContractOutputResults errMsg); "" when none carries one (BOT-SLOT-BUDGET-1).
+func (b *Bot) FetchTransactionError(ctx context.Context, txId string) (string, error) {
+	post := func(query string, vars map[string]any, out any) error {
+		reqBody, err := json.Marshal(map[string]any{"query": query, "variables": vars})
+		if err != nil {
+			return err
+		}
+		var res struct {
+			Data   json.RawMessage `json:"data"`
+			Errors []struct {
+				Message string `json:"message"`
+			} `json:"errors"`
+		}
+		if err := b.gqlHTTPPost(ctx, reqBody, func(resp *http.Response) error {
+			return json.NewDecoder(resp.Body).Decode(&res)
+		}); err != nil {
+			return err
+		}
+		if len(res.Errors) > 0 {
+			return fmt.Errorf("graphql error: %s", res.Errors[0].Message)
+		}
+		return json.Unmarshal(res.Data, out)
+	}
+	var tx struct {
+		FindTransaction []struct {
+			Output []struct {
+				ID string `json:"id"`
+			} `json:"output"`
+		} `json:"findTransaction"`
+	}
+	if err := post(`query FindTransaction($filterOptions: TransactionFilter) { findTransaction(filterOptions: $filterOptions) { output { id } } }`,
+		map[string]any{"filterOptions": map[string]any{"byId": txId}}, &tx); err != nil {
+		return "", err
+	}
+	if len(tx.FindTransaction) == 0 {
+		return "", fmt.Errorf("transaction %s not found", txId)
+	}
+	for _, o := range tx.FindTransaction[0].Output {
+		var dag struct {
+			GetDagByCID string `json:"getDagByCID"`
+		}
+		if err := post(`query($c: String!) { getDagByCID(cidString: $c) }`, map[string]any{"c": o.ID}, &dag); err != nil {
+			return "", err
+		}
+		var out struct {
+			Inputs  []string `json:"inputs"`
+			Results []struct {
+				ErrMsg string `json:"errMsg"`
+			} `json:"results"`
+		}
+		if err := json.Unmarshal([]byte(dag.GetDagByCID), &out); err != nil {
+			return "", fmt.Errorf("decode output %s: %w", o.ID, err)
+		}
+		for i, in := range out.Inputs {
+			if in == txId && i < len(out.Results) && out.Results[i].ErrMsg != "" {
+				return out.Results[i].ErrMsg, nil
+			}
+		}
+	}
+	return "", nil
+}
+
 // FetchAccountNonce queries the VSC node for the next unused nonce of a given
 // account (did:* or hive:*). Used as the nonce header on L2-submitted txs.
 func (b *Bot) FetchAccountNonce(ctx context.Context, account string) (uint64, error) {

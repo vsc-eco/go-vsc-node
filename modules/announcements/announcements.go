@@ -256,7 +256,7 @@ func (a *AnnouncementsManager) announce(ctx context.Context) error {
 	}
 
 	// get the account's memo key based on their account username
-	accounts, err := a.client.GetAccount([]string{a.conf.Get().HiveUsername})
+	accounts, err := a.safeGetAccount([]string{a.conf.Get().HiveUsername})
 	if err != nil {
 		return fmt.Errorf("failed to get account: %w", err)
 	}
@@ -427,6 +427,20 @@ func (a *AnnouncementsManager) Announce() {
 
 func (a *AnnouncementsManager) PeerConnect() {
 
+}
+
+// safeGetAccount turns a panic inside hivego into an error. hivego's CustomTime
+// panics on a time field shorter than 2 bytes, so one malformed get_accounts
+// reply from a Hive API used to exit the node: announce runs in a goroutine
+// without recover, at startup and on every cron tick. The gateway wraps the
+// same call (modules/gateway/multisig.go getAccounts).
+func (a *AnnouncementsManager) safeGetAccount(names []string) (out []hivego.AccountData, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			out, err = nil, fmt.Errorf("hive get_accounts %v: malformed reply: %v", names, r)
+		}
+	}()
+	return a.client.GetAccount(names)
 }
 
 func (a *AnnouncementsManager) safePeerAddrs() (out []multiaddr.Multiaddr) {

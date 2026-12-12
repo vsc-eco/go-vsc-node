@@ -408,9 +408,16 @@ type Checkpoint struct {
 	// chain ("cost limit exceeded"), by deposit tx in lowercase
 	// (BOT-RC-EXHAUST-1).
 	MapRcFails map[string]int `json:"map_rc_fails,omitempty"`
+	// MapRetries: how many times a deposit went on the dead-letter backoff
+	// (BOT-DEADLETTER-PURGE-STUCK-1), for the next wait; cleared once it lands.
+	MapRetries map[string]int `json:"map_retries,omitempty"`
 	// rcShort: this tick the bot holds too little RC to send an RcWait
 	// dead letter again. Set every tick, never saved.
 	rcShort bool
+	// purgeAlarms: BOT-DEADLETTER-PURGE-STUCK-1, the dead letters near or
+	// past their generation's purge (deadLetterPurgeAlarms). Set every tick,
+	// never saved.
+	purgeAlarms []string
 	// RP-9: blocks whose header the bot needs stored (first seen, unix), the
 	// EIP-2935 proofs fetched for them by root block, and since when the
 	// operator has been asked for a proof (NEEDS_FILE).
@@ -496,16 +503,61 @@ type DeadLetter struct {
 	// (BOT-RC-EXHAUST-1). An AutoRetry one that waits until the bot holds RC
 	// again, so the retries do not eat the RC that is coming back.
 	RcWait bool `json:"rc_wait,omitempty"`
+	// Vault: the vault generation's address the deposit paid, lower case
+	// (BOT-DEADLETTER-PURGE-STUCK-1). Empty on one from before the field: its
+	// generation is unknown, so it is alerted on, never held for.
+	Vault string `json:"vault,omitempty"`
+	// RetryAt: an AutoRetry one on its backoff is mapped again from then on
+	// (unix seconds; 0: the next unpaused tick).
+	RetryAt int64 `json:"retry_at,omitempty"`
 }
 
-// deadLetter records a deposit the bot will not map automatically. Caller
-// must not hold cp.mu.
-func (cp *Checkpoint) deadLetter(block uint64, depositTx, mapTxId, reason string) {
+// deadLetter puts a deposit whose map failed for a reason that may pass back
+// on the bot's own retry path, on a backoff of 1 h doubling to 24 h, until the
+// deposit's generation is Purged (BOT-DEADLETTER-PURGE-STUCK-1, the THORChain
+// way). It used to wait for the operator's /retry, and every such dead letter
+// held every purge until then: a rotation stalled on an operator. The purge no
+// longer waits; a deposit still uncredited near its generation's purge is
+// alerted on (deadLetterPurgeAlarms). Caller must not hold cp.mu.
+func (cp *Checkpoint) deadLetter(block uint64, depositTx, mapTxId, vault, reason string) {
+	key := strings.ToLower(depositTx)
+	cp.mu.Lock()
+	if cp.MapRetries == nil {
+		cp.MapRetries = map[string]int{}
+	}
+	cp.MapRetries[key]++
+	n := cp.MapRetries[key]
+	wait := mapRetryBackoff(n)
+	cp.DeadLetters = append(cp.DeadLetters, DeadLetter{Block: block, DepositTx: depositTx, MapTxId: mapTxId, Reason: reason, At: time.Now().Unix(),
+		AutoRetry: true, Vault: strings.ToLower(vault), RetryAt: time.Now().Add(wait).Unix()})
+	cp.mu.Unlock()
+	slog.Error("deposit dead-lettered: mapping it again after a backoff",
+		"block", block, "tx", depositTx, "mapTx", mapTxId, "reason", reason, "try", n, "wait", wait)
+}
+
+// deadLetterFinal records a deposit no map from this bot can credit (its
+// payload is over the node's cap, its map is over the dry-run RC cap, its
+// token is not registered): for the operator, alerted on near its
+// generation's purge, holding nothing. Caller must not hold cp.mu.
+func (cp *Checkpoint) deadLetterFinal(block uint64, depositTx, mapTxId, vault, reason string) {
 	slog.Error("deposit dead-lettered: it will not be mapped automatically",
 		"block", block, "tx", depositTx, "mapTx", mapTxId, "reason", reason)
 	cp.mu.Lock()
-	cp.DeadLetters = append(cp.DeadLetters, DeadLetter{Block: block, DepositTx: depositTx, MapTxId: mapTxId, Reason: reason, At: time.Now().Unix()})
+	cp.DeadLetters = append(cp.DeadLetters, DeadLetter{Block: block, DepositTx: depositTx, MapTxId: mapTxId, Reason: reason, At: time.Now().Unix(), Vault: strings.ToLower(vault)})
 	cp.mu.Unlock()
+}
+
+// mapRetryBackoff is the wait before a dead-lettered deposit's try n+1: 1 h
+// doubling to 24 h, so a deposit failing for the whole ~31-day mainnet purge
+// window costs about 35 failed maps.
+func mapRetryBackoff(n int) time.Duration {
+	if n < 1 {
+		n = 1
+	}
+	if n > 6 {
+		return 24 * time.Hour
+	}
+	return min(time.Hour<<(n-1), 24*time.Hour)
 }
 
 // mapVanishRetries: how many times a deposit whose map vanished is mapped
@@ -519,16 +571,16 @@ const mapVanishRetries = 3
 // (BOT-MAP-SKIP-1), the deposit is mapped again: up to mapVanishRetries times,
 // then it is left to the operator. A map that did land after all is refused
 // as already processed on the retry, which closes it.
-func (cp *Checkpoint) mapVanished(block uint64, depositTx, mapTxId, reason string) {
-	cp.mapAgain(block, depositTx, mapTxId, reason, "its map vanished",
+func (cp *Checkpoint) mapVanished(block uint64, depositTx, mapTxId, vault, reason string) {
+	cp.mapAgain(block, depositTx, mapTxId, vault, reason, "its map vanished",
 		"I-46: the node no longer knows this deposit's map (it lost its nonce or was dropped); mapping the deposit again")
 }
 
 // mapAgain puts a deposit whose map did not credit it, through no fault of the
 // deposit, on the bot's own retry path (an AutoRetry dead letter, re-scanned
 // and mapped on a later unpaused tick): up to mapVanishRetries times per
-// deposit, then it is left to the operator.
-func (cp *Checkpoint) mapAgain(block uint64, depositTx, mapTxId, reason, what, logMsg string) {
+// deposit, then on the backoff (deadLetter).
+func (cp *Checkpoint) mapAgain(block uint64, depositTx, mapTxId, vault, reason, what, logMsg string) {
 	key := strings.ToLower(depositTx)
 	cp.mu.Lock()
 	if cp.MapVanishes == nil {
@@ -538,12 +590,12 @@ func (cp *Checkpoint) mapAgain(block uint64, depositTx, mapTxId, reason, what, l
 	n := cp.MapVanishes[key]
 	cp.mu.Unlock()
 	if n > mapVanishRetries {
-		cp.deadLetter(block, depositTx, mapTxId, fmt.Sprintf("%s; %s %d times", reason, what, n))
+		cp.deadLetter(block, depositTx, mapTxId, vault, fmt.Sprintf("%s; %s %d times", reason, what, n))
 		return
 	}
 	slog.Warn(logMsg, "block", block, "tx", depositTx, "mapTx", mapTxId, "try", n, "of", mapVanishRetries)
 	cp.mu.Lock()
-	cp.DeadLetters = append(cp.DeadLetters, DeadLetter{Block: block, DepositTx: depositTx, MapTxId: mapTxId, Reason: reason, At: time.Now().Unix(), AutoRetry: true})
+	cp.DeadLetters = append(cp.DeadLetters, DeadLetter{Block: block, DepositTx: depositTx, MapTxId: mapTxId, Reason: reason, At: time.Now().Unix(), AutoRetry: true, Vault: strings.ToLower(vault)})
 	cp.mu.Unlock()
 }
 
@@ -552,6 +604,7 @@ func (cp *Checkpoint) mapDone(depositTx string) {
 	cp.mu.Lock()
 	delete(cp.MapVanishes, strings.ToLower(depositTx))
 	delete(cp.MapRcFails, strings.ToLower(depositTx))
+	delete(cp.MapRetries, strings.ToLower(depositTx))
 	cp.mu.Unlock()
 }
 
@@ -562,7 +615,15 @@ func (cp *Checkpoint) mapDone(depositTx string) {
 const (
 	errRcNotMet  = "minimum RC requirement is not met"
 	errCostLimit = "cost limit exceeded"
+	// errSlotBudget: the 0.20 slot budget refused the call (go-vsc-node
+	// slot_call_budget.go slotCallBudgetUsedResult). Nothing is wrong with the
+	// deposit or the bot's RC; the same call is good in a later slot.
+	errSlotBudget = "send the call again in a later slot"
 )
+
+// slotBudgetRetryDelay: a call the slot budget refused is sent again after one
+// slot (10 Hive blocks, 30 s). A var so tests can shorten it.
+var slotBudgetRetryDelay = 30 * time.Second
 
 // mapCostLimitRetries: how many times a deposit whose map ran out of its RC
 // limit is mapped again by the bot before it is left to the operator. Each of
@@ -576,8 +637,8 @@ const mapCostLimitRetries = 1
 // "minimum RC requirement is not met. RCs available: 0" and were given up on,
 // "a map that fails on chain is final"). Nothing is wrong with such a deposit.
 // It is mapped again once the bot holds RC (RcWait). costLimit counts the
-// failure, at most mapCostLimitRetries per deposit, then the operator.
-func (cp *Checkpoint) mapAgainForRC(block uint64, depositTx, mapTxId, reason string, costLimit bool) {
+// failure, at most mapCostLimitRetries per deposit, then the backoff.
+func (cp *Checkpoint) mapAgainForRC(block uint64, depositTx, mapTxId, vault, reason string, costLimit bool) {
 	key := strings.ToLower(depositTx)
 	if costLimit {
 		cp.mu.Lock()
@@ -588,14 +649,14 @@ func (cp *Checkpoint) mapAgainForRC(block uint64, depositTx, mapTxId, reason str
 		n := cp.MapRcFails[key]
 		cp.mu.Unlock()
 		if n > mapCostLimitRetries {
-			cp.deadLetter(block, depositTx, mapTxId, fmt.Sprintf("%s; its map ran out of its RC limit %d times", reason, n))
+			cp.deadLetter(block, depositTx, mapTxId, vault, fmt.Sprintf("%s; its map ran out of its RC limit %d times", reason, n))
 			return
 		}
 	}
 	slog.Warn("BOT-RC-EXHAUST-1: the map failed for the bot's RC; mapping the deposit again once the bot holds RC",
 		"block", block, "tx", depositTx, "mapTx", mapTxId, "reason", reason)
 	cp.mu.Lock()
-	cp.DeadLetters = append(cp.DeadLetters, DeadLetter{Block: block, DepositTx: depositTx, MapTxId: mapTxId, Reason: reason, At: time.Now().Unix(), AutoRetry: true, RcWait: true})
+	cp.DeadLetters = append(cp.DeadLetters, DeadLetter{Block: block, DepositTx: depositTx, MapTxId: mapTxId, Reason: reason, At: time.Now().Unix(), AutoRetry: true, RcWait: true, Vault: strings.ToLower(vault)})
 	cp.mu.Unlock()
 }
 
@@ -611,7 +672,7 @@ func (cp *Checkpoint) noteBotRC(ctx context.Context, gql *vscGraphQL, did string
 	cp.mu.Lock()
 	waiting := false
 	for _, dl := range cp.DeadLetters {
-		if dl.AutoRetry && dl.RcWait {
+		if dl.AutoRetry && (dl.RcWait || dl.RetryAt != 0) {
 			waiting = true
 			break
 		}
@@ -1652,6 +1713,10 @@ const errAlreadyProcessed = "deposit already processed"
 // errContractPaused is the bridge's refusal of any paused-gated call
 // (account-mapping AssertNotPaused).
 const errContractPaused = "contract is paused"
+
+// errTokenNotRegistered: the bridge's text for a deposit of a token it has not
+// registered (account-mapping proof.go ErrInvalidToken).
+const errTokenNotRegistered = "token not registered"
 
 // errTxNotFound: the node holds no transaction with that id. Right after a
 // submission that can be gossip; much later the transaction is gone (the pool
@@ -3949,6 +4014,8 @@ func RunLoop(ctx context.Context, cfg EVMBotConfig, ethKey *ecdsa.PrivateKey, di
 			cfg.VaultGens = v.Gens
 		}
 
+		// BOT-DEADLETTER-PURGE-STUCK-1: dead letters near their generation's purge
+		notePurgeAlarms(loopCtx, gql, cp, cfg)
 		gql.rankByHead(loopCtx) // I-39
 		err := runOnceSafe(loopCtx, rpc, gql, submitter, cp, cfg, tssKeyID)
 		if err != nil {
@@ -4580,7 +4647,7 @@ func mapDeposits(ctx context.Context, rpc *ethRPC, submitter *l2Submitter, cp *C
 		// with ~2 KB of calldata), so holding the block for it would stop
 		// every later deposit. Dead-letter it and move on.
 		if n := nodePayloadSize(payload); n > params.MAX_CONTRACT_PAYLOAD_SIZE {
-			cp.deadLetter(h, dep.TxHash, "", fmt.Sprintf("map payload is %d bytes as the node counts it, over the node's %d-byte contract-payload cap", n, params.MAX_CONTRACT_PAYLOAD_SIZE))
+			cp.deadLetterFinal(h, dep.TxHash, "", dep.Vault, fmt.Sprintf("map payload is %d bytes as the node counts it, over the node's %d-byte contract-payload cap", n, params.MAX_CONTRACT_PAYLOAD_SIZE))
 			markMapped(cp, h, dep)
 			continue
 		}
@@ -4589,7 +4656,7 @@ func mapDeposits(ctx context.Context, rpc *ethRPC, submitter *l2Submitter, cp *C
 		if errors.Is(err, errMapOverDryRunCap) {
 			// Not sent, nothing spent. Like B6 it must not hold the block:
 			// anyone can make such a deposit.
-			cp.deadLetter(h, dep.TxHash, "", fmt.Sprintf("the map needs more than %d RC (its dry run hit the cap): not sent, left to the operator", simulateRcCap))
+			cp.deadLetterFinal(h, dep.TxHash, "", dep.Vault, fmt.Sprintf("the map needs more than %d RC (its dry run hit the cap): not sent, left to the operator", simulateRcCap))
 			markMapped(cp, h, dep)
 			continue
 		}
@@ -5077,6 +5144,24 @@ func handleConfirmations(
 					nextConfirmable++
 				}
 			case err == nil && status == "FAILED":
+				msg, merr := gql.fetchTransactionError(ctx, stx.ConfirmTxId)
+				if merr != nil {
+					// CG-A3: the failure's reason is not readable; read it again next tick.
+					slog.Warn("could not read why confirmSpend failed; reading again next tick", "nonce", stx.Nonce, "l2Tx", stx.ConfirmTxId, "err", merr)
+					break
+				}
+				if strings.Contains(msg, errSlotBudget) {
+					// BOT-SLOT-BUDGET-1: the call's slot was full, so it never ran.
+					// Sent again next slot, not counted in ConfirmFailures: a
+					// griefer filling slots must not push the confirm out to the
+					// hour-long backoff (each refusal costs the bot 100 RC and the
+					// griefer at least 15,000).
+					slog.Warn("BOT-SLOT-BUDGET-1: confirmSpend's slot was full; sending it again next slot", "nonce", stx.Nonce, "l2Tx", stx.ConfirmTxId)
+					stx.ConfirmTxId = ""
+					stx.NextConfirmAt = time.Now().Add(slotBudgetRetryDelay).Unix()
+					store(nonceKey, stx)
+					break
+				}
 				stx.ConfirmFailures++
 				wait := confirmBackoff(stx.ConfirmFailures)
 				slog.Error("confirmSpend failed on chain, re-sending after a backoff",
@@ -5405,19 +5490,35 @@ func resolvePendingMaps(ctx context.Context, gql *vscGraphQL, cp *Checkpoint) {
 				// the pause landed); nothing is wrong with the deposit. Maps wait
 				// while the bridge is paused (I-13), so it is mapped again after
 				// the unpause, bounded as a vanished map is.
-				cp.mapAgain(pm.Block, pm.DepositTx, txID, reason, "its map ran while the bridge was paused",
+				cp.mapAgain(pm.Block, pm.DepositTx, txID, pm.Vault, reason, "its map ran while the bridge was paused",
 					"B-12: the map ran while the bridge was paused; mapping the deposit again once it is unpaused")
 				break
 			}
 			if strings.Contains(msg, errRcNotMet) {
-				cp.mapAgainForRC(pm.Block, pm.DepositTx, txID, reason, false)
+				cp.mapAgainForRC(pm.Block, pm.DepositTx, txID, pm.Vault, reason, false)
 				break
 			}
 			if strings.Contains(msg, errCostLimit) {
-				cp.mapAgainForRC(pm.Block, pm.DepositTx, txID, reason, true)
+				cp.mapAgainForRC(pm.Block, pm.DepositTx, txID, pm.Vault, reason, true)
 				break
 			}
-			cp.deadLetter(pm.Block, pm.DepositTx, txID, reason)
+			if strings.Contains(msg, errSlotBudget) {
+				// BOT-SLOT-BUDGET-1: the map's slot was full. Not counted against
+				// mapVanishRetries: each refusal costs the bot 100 RC and whoever
+				// filled the slot at least 15,000.
+				slog.Warn("BOT-SLOT-BUDGET-1: the map's slot was full; mapping the deposit again", "block", pm.Block, "tx", pm.DepositTx, "mapTx", txID)
+				cp.mu.Lock()
+				cp.DeadLetters = append(cp.DeadLetters, DeadLetter{Block: pm.Block, DepositTx: pm.DepositTx, MapTxId: txID, Reason: reason, At: time.Now().Unix(), AutoRetry: true, Vault: strings.ToLower(pm.Vault)})
+				cp.mu.Unlock()
+				break
+			}
+			if strings.Contains(msg, errTokenNotRegistered) {
+				// BOT-DEADLETTER-PURGE-STUCK-1: no retry credits it until the
+				// token is registered; the operator's /retry maps it then.
+				cp.deadLetterFinal(pm.Block, pm.DepositTx, txID, pm.Vault, reason)
+				break
+			}
+			cp.deadLetter(pm.Block, pm.DepositTx, txID, pm.Vault, reason)
 		case err != nil && !errors.Is(err, errTxNotFound):
 			// CG-A3: the status could not be read (the node's GraphQL down or
 			// erroring), so nothing is known about this map and nothing is
@@ -5428,9 +5529,9 @@ func resolvePendingMaps(ctx context.Context, gql *vscGraphQL, cp *Checkpoint) {
 		case time.Since(time.Unix(pm.SubmittedAt, 0)) > mapResultTimeout:
 			reason := fmt.Sprintf("no on-chain result after %s (status %q, err %v)", mapResultTimeout, status, err)
 			if errors.Is(err, errTxNotFound) {
-				cp.mapVanished(pm.Block, pm.DepositTx, txID, reason)
+				cp.mapVanished(pm.Block, pm.DepositTx, txID, pm.Vault, reason)
 			} else {
-				cp.deadLetter(pm.Block, pm.DepositTx, txID, reason)
+				cp.deadLetter(pm.Block, pm.DepositTx, txID, pm.Vault, reason)
 			}
 		default:
 			continue // not final yet

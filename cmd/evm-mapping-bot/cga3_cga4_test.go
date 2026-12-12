@@ -104,8 +104,9 @@ func TestCGA3_DecidedTimeoutsUnchanged(t *testing.T) {
 	cp.PendingMaps["maptx2"] = PendingMap{Block: 11, DepositTx: "0xdep2", SubmittedAt: old}
 	l2.status = func(string) string { return "UNCONFIRMED" }
 	resolvePendingMaps(ctx, l2.gql(t), cp)
-	if len(cp.PendingMaps) != 0 || len(cp.DeadLetters) != 2 || cp.DeadLetters[1].AutoRetry {
-		t.Fatalf("not final past the timeout: pending %d, dead letters %+v; want an operator dead letter", len(cp.PendingMaps), cp.DeadLetters)
+	// BOT-DEADLETTER-PURGE-STUCK-1: the bot's own retry, on the backoff.
+	if len(cp.PendingMaps) != 0 || len(cp.DeadLetters) != 2 || !cp.DeadLetters[1].AutoRetry || cp.DeadLetters[1].RetryAt <= time.Now().Unix() {
+		t.Fatalf("not final past the timeout: pending %d, dead letters %+v; want a dead letter on the backoff", len(cp.PendingMaps), cp.DeadLetters)
 	}
 }
 
