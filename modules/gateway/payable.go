@@ -91,7 +91,7 @@ func (ms *MultiSig) hiveDestinationsExist(actions []ledgerDb.ActionRecord) map[s
 	done := make(chan lookup, 1)
 	go func() {
 		defer destLookupInFlight.Store(false)
-		a, err := ms.accountClient.GetAccount(names)
+		a, err := getAccounts(ms.accountClient, names)
 		done <- lookup{a, err}
 	}()
 	var r lookup

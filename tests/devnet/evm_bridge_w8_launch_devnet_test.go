@@ -134,7 +134,7 @@ func TestEVMBridge_W8_LaunchFixes(t *testing.T) {
 	if err := anvil.SetBalance(ctx, depAddr, eth(7)); err != nil {
 		t.Fatal(err)
 	}
-	_, depBlock, err := anvil.SendETH(ctx, depKey, vault, eth(6))
+	_, depBlock, err := anvil.SendETHTo(ctx, depKey, vault, eth(6), evmDID(depAddr))
 	if err != nil {
 		t.Fatalf("deposit: %v", err)
 	}
@@ -145,7 +145,7 @@ func TestEVMBridge_W8_LaunchFixes(t *testing.T) {
 	if err := pollUntil(ctx, 8*time.Minute, func() bool { return e.stateStr("a-"+user+"-eth") == "6000000000000000000" }); err != nil {
 		t.Fatalf("RP-8: the unregistered bot never mapped the ETH deposit: %q\nbot:\n%s", e.stateStr("a-"+user+"-eth"), botLogs())
 	}
-	t.Logf("(1) PASS RP-8: an unregistered bot mapped the ETH deposit (%s credited 5.94 ETH)", user)
+	t.Logf("(1) PASS RP-8: an unregistered bot mapped the ETH deposit (%s credited 6 ETH in full)", user)
 
 	// (2) RP-7: MagiDeposit for this vault, deployed by CREATE2.
 	creationHex, err := os.ReadFile(evmArtifact(t, "EVM_MAGI_DEPOSIT_HEX"))
@@ -179,13 +179,13 @@ func TestEVMBridge_W8_LaunchFixes(t *testing.T) {
 	if err := e.plantFinalized(anvil, rc.BlockNumber.Uint64()); err != nil {
 		t.Fatal(err)
 	}
-	if err := pollUntil(ctx, 8*time.Minute, func() bool { return e.stateStr("a-"+recipient+"-eth") == "1980000000000000000" }); err != nil {
+	if err := pollUntil(ctx, 8*time.Minute, func() bool { return e.stateStr("a-"+recipient+"-eth") == "2000000000000000000" }); err != nil {
 		t.Fatalf("RP-7: the ETH MagiDeposit deposit was not credited to %s: %q\nbot:\n%s", recipient, e.stateStr("a-"+recipient+"-eth"), botLogs())
 	}
 	if got := e.stateStr("a-" + evmDID(wallet) + "-eth"); got != "" {
 		t.Fatalf("RP-7: the sending wallet was credited %s", got)
 	}
-	t.Logf("(2b) PASS RP-7 ETH: 2 ETH through MagiDeposit credited %s 1.98 ETH, the wallet nothing", recipient)
+	t.Logf("(2b) PASS RP-7 ETH: 2 ETH through MagiDeposit credited %s 2 ETH in full (DEPOSIT-FREE-1), the wallet nothing", recipient)
 
 	if rc, err := anvil.SendTx(ctx, ownerKey, &usdc, usdcCall("mint(address,uint256)", wallet, usd(10)), 100_000); err != nil || rc.Status != 1 {
 		t.Fatalf("mint: %v", err)

@@ -72,6 +72,17 @@ COPY --from=build /home/app/.wasmedge /home/app/.wasmedge
 # undefined LD_LIBRARY_PATH at build time.
 ENV LD_LIBRARY_PATH=/home/app/.wasmedge/lib
 ENV PATH=/home/app/.wasmedge/bin:$PATH
+# WASMEDGE-GO-BADPTR-OBS-1: WasmEdge-go v0.13.4 passes each host function's
+# index to C as unsafe.Pointer(uintptr(i)) (wasmedge/instance.go:274). When the
+# Go runtime copies a stack holding that frame it finds a small integer in a
+# pointer slot and throws "invalid pointer found on stack", a fatal error that
+# exits magid (audit harnesses: about once per 94,000 contract calls; every
+# contract call takes this path in-process). invalidptr=0 is the Go runtime's
+# setting for exactly this case: the copy leaves the value alone. It is read
+# only at process start, so it must be in the environment (a hand-run node
+# needs it in its start script too). Lasting fix: upstream, index out of a
+# pointer slot.
+ENV GODEBUG=invalidptr=0
 
 # Create entrypoint script using sh instead of bash
 RUN printf '#!/bin/sh\n\

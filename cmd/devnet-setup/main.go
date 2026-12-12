@@ -361,12 +361,13 @@ func main() {
 	// (~5 min); re-run devnet-setup -deployer-only to refresh them.
 	if !args.deployerOnly {
 		hiveOps = []hivego.HiveOperation{
-			func() feedPublishOperation {
-				op := feedPublishOperation{Publisher: args.witCreator}
-				op.ExchangeRate.Base = "1.000 TBD"
-				op.ExchangeRate.Quote = "16.000 TESTS"
-				return op
-			}(),
+			hivego.FeedPublishOperation{
+				Publisher: args.witCreator,
+				ExchangeRate: hivego.Price{
+					Base:  "1.000 TBD",
+					Quote: "16.000 TESTS",
+				},
+			},
 		}
 		txId, err = hiveClient.Broadcast(hiveOps, &args.wif)
 		if err != nil {

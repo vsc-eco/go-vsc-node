@@ -68,8 +68,13 @@ type botHealth struct {
 	unresolvedMaps   int
 	unresolvedOldest int64
 	deadLetters      int
-	checkedAt        time.Time
-	alarms           []string
+	// retrying: dead letters the bot maps again itself (AutoRetry);
+	// purgeAlarms: those near or past their generation's purge
+	// (BOT-DEADLETTER-PURGE-STUCK-1), which make /health unhealthy.
+	retrying    int
+	purgeAlarms []string
+	checkedAt   time.Time
+	alarms      []string
 }
 
 func newBotHealth(poll time.Duration) *botHealth {
@@ -118,12 +123,17 @@ func (h *botHealth) recordTick(now time.Time, err error, cp *Checkpoint) {
 		}
 	}
 	cp.mu.Unlock()
-	h.deadLetters = 0 // for the operator: an AutoRetry one is mapped again by the bot (I-46)
+	h.deadLetters, h.retrying = 0, 0 // for the operator: an AutoRetry one is mapped again by the bot (I-46)
+	cp.mu.Lock()
 	for _, d := range cp.DeadLetters {
 		if !d.AutoRetry {
 			h.deadLetters++
+		} else {
+			h.retrying++
 		}
 	}
+	h.purgeAlarms = append([]string(nil), cp.purgeAlarms...)
+	cp.mu.Unlock()
 }
 
 // due reports whether the alarms are due a check.
@@ -405,6 +415,7 @@ type healthReport struct {
 	Withdrawals      int      `json:"pendingWithdrawals"`
 	PendingMaps      int      `json:"pendingMaps"`
 	DeadLetters      int      `json:"deadLetters"`
+	RetryingMaps     int      `json:"retryingDeadLetters"`
 	CheckedAt        string   `json:"checkedAt,omitempty"`
 	Issues           []string `json:"issues,omitempty"`
 }
@@ -412,7 +423,7 @@ type healthReport struct {
 func (h *botHealth) report(now time.Time) healthReport {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	r := healthReport{GitCommit: buildinfo.Commit(), LastScannedBlock: h.scanned, Withdrawals: h.withdrawals, PendingMaps: h.pendingMaps, DeadLetters: h.deadLetters}
+	r := healthReport{GitCommit: buildinfo.Commit(), LastScannedBlock: h.scanned, Withdrawals: h.withdrawals, PendingMaps: h.pendingMaps, DeadLetters: h.deadLetters, RetryingMaps: h.retrying}
 	if h.lastTickAt.IsZero() {
 		r.Status = "starting"
 		return r
@@ -436,6 +447,7 @@ func (h *botHealth) report(now time.Time) healthReport {
 	if h.unresolvedMaps > 0 {
 		r.Issues = append(r.Issues, fmt.Sprintf("CG-A3: %d map(s) with no readable result for over %s (oldest sent %ds ago): the node's GraphQL cannot answer for them", h.unresolvedMaps, mapResultTimeout, int64(now.Sub(time.Unix(h.unresolvedOldest, 0)).Seconds())))
 	}
+	r.Issues = append(r.Issues, h.purgeAlarms...)
 	r.Issues = append(r.Issues, h.alarms...)
 	r.Status = "ok"
 	if len(r.Issues) > 0 {

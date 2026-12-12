@@ -450,6 +450,38 @@ func (m *MockActionsDb) SetStatus(id string, status string) {
 // Faithful in-memory mirror of actionsDb.GetPendingActions:
 // status=="pending", block_height<=bh, type in t (when t non-empty),
 // sorted by block_height then id.
+// GetPendingActionsDustLast mirrors the real two-query order: non-dust
+// first, then Hive withdrawals below dustBelow, each oldest first.
+func (m *MockActionsDb) GetPendingActionsDustLast(bh uint64, dustBelow int64, t ...string) ([]ledgerDb.ActionRecord, error) {
+	isDust := func(a ledgerDb.ActionRecord) bool {
+		return a.Type == "withdraw" && (a.Asset == "hive" || a.Asset == "hbd") && a.Amount < dustBelow
+	}
+	var first, rest []ledgerDb.ActionRecord
+	for _, action := range m.Actions {
+		if action.Status != "pending" || action.BlockHeight > bh || (len(t) > 0 && !slices.Contains(t, action.Type)) {
+			continue
+		}
+		if isDust(action) {
+			rest = append(rest, action)
+		} else {
+			first = append(first, action)
+		}
+	}
+	order := func(a, b ledgerDb.ActionRecord) int {
+		if a.BlockHeight != b.BlockHeight {
+			return int(a.BlockHeight) - int(b.BlockHeight)
+		}
+		return strings.Compare(a.Id, b.Id)
+	}
+	slices.SortFunc(first, order)
+	slices.SortFunc(rest, order)
+	out := append(first, rest...)
+	if len(out) > ledgerDb.MaxGatewayActionBatch {
+		out = out[:ledgerDb.MaxGatewayActionBatch]
+	}
+	return out, nil
+}
+
 func (m *MockActionsDb) GetPendingActions(bh uint64, t ...string) ([]ledgerDb.ActionRecord, error) {
 	// B8: production sorts by (block_height, id) and applies
 	// SetLimit(MaxGatewayActionBatch). The mock was unbounded and returned map

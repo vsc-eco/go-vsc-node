@@ -962,6 +962,21 @@ func driveSweep(ctx context.Context, rpc *ethRPC, gql *vscGraphQL, sub *l2Submit
 		slog.Info("sweep already on chain; recorded without re-sending (SWEEP-RESTART-1)", "sweep", key, "asset", r.Asset, "tx", v.hash)
 	}
 
+	// SUBST-PROVE-1: the retiring generation sent a transaction at the sweep's
+	// nonce that is none of the signed versions (a copy re-signed by whoever
+	// holds its key). Track it: the confirmation below proves it and the bridge
+	// sets the theft halt (confirmSweep row 54 / C6 sweep site); the submitted
+	// confirm then holds this sweep (no second proof).
+	if h, ok := cp.minedVaultTxAt(gen.Address, r.Nonce); ok && !containsStr(ss.TxHashes, h) {
+		slog.Warn("SUBST-PROVE-1: the retiring vault sent a transaction at the sweep's nonce that the bot did not broadcast; proving it",
+			"sweep", key, "vault", gen.Address, "txHash", h)
+		ss.TxHashes = append(ss.TxHashes, h)
+		if ss.SentAt == 0 {
+			ss.SentAt = time.Now().Unix()
+		}
+		save()
+	}
+
 	// Broadcast each signed version not yet sent; while none has mined, re-post
 	// them every rebroadcastInterval, as an unmined withdrawal (B8): a shallow
 	// reorg or a mempool that dropped the tx would otherwise leave the sweep
@@ -1329,21 +1344,16 @@ func retireWait(ctx context.Context, gql *vscGraphQL, cp *Checkpoint, cfg EVMBot
 			why = fmt.Sprintf("map %s of deposit %s (block %d) to an Inactive generation has no result yet", id, pm.DepositTx, pm.Block)
 		}
 	}
-	// NEW-BOT-6 DEADLETTER-PURGE-STRAND (row 113): a dead-lettered deposit
-	// (proof failure, RPC error, payload or RC cap; retried by the operator via
-	// /retry, dropped after 30 days) was not counted, so a generation could
-	// purge with one of its deposits still unmapped, and that deposit could
-	// then never be credited: its ETH/ERC-20 is swept into the new vault with
-	// no credit. A dead letter records no vault, so, like an entry from before
-	// the Vault field (toInactive("")), every live one holds the purge while a
-	// generation is Inactive; the operator resolves it (/retry, or drop it) and
-	// the purge goes on.
-	for _, dl := range cp.DeadLetters {
-		if why == "" {
-			why = fmt.Sprintf("deposit %s (block %d) is dead-lettered (%s): it may be to the Inactive generation; resolve it (/retry) before the purge",
-				dl.DepositTx, dl.Block, dl.Reason)
-		}
-	}
+	// BOT-DEADLETTER-PURGE-STUCK-1: a dead letter no longer holds the purge
+	// (NEW-BOT-6 row 113 made every live one hold it until the operator acted,
+	// so one stuck deposit stalled the rotation). As THORChain retires a vault
+	// with nothing booked, a dead-lettered deposit is retried by the bot on a
+	// backoff and alerted on 7 days before its generation purges
+	// (deadLetterPurgeAlarms); past the purge no map credits it (a purged
+	// generation is no longer a deposit target), so it is hand recovery. Its
+	// ETH went to the next vault with the generation's ETH sweep (the whole
+	// proven balance); a token, swept only by what is booked, stays at the
+	// address, the key kept.
 	cp.mu.Unlock()
 	if why != "" {
 		return why
@@ -1360,6 +1370,103 @@ func retireWait(ctx context.Context, gql *vscGraphQL, cp *Checkpoint, cfg EVMBot
 		return fmt.Sprintf("deposit scan at block %d, behind the stored L1 height %d", scanned, stored)
 	}
 	return ""
+}
+
+// purgeAlertBlocks is how far ahead of a generation's purge a dead-lettered
+// deposit to it is alerted on (BOT-DEADLETTER-PURGE-STUCK-1): 7 days of L1
+// blocks on mainnet; elsewhere the whole purge wait, from the Inactive height.
+func purgeAlertBlocks(chainID uint64) uint64 {
+	if chainID == 1 {
+		return 7 * 7_200
+	}
+	return purgeWaitBlocks(chainID)
+}
+
+// deadLetterPurgeAlarms lists the dead letters whose deposit may be lost to a
+// purge: one to an Inactive generation within purgeAlertBlocks of its purge
+// height (InactiveHeight + purgeWaitBlocks), one to a Purged generation (hand
+// recovery: its ETH went to the next vault with the sweep, a token stays at
+// the address with the key kept), and one with no
+// recorded vault (from before the field) while any generation is that close.
+// scanned is the bot's L1 height.
+func deadLetterPurgeAlarms(dls []DeadLetter, gens []vaultGen, chainID, scanned uint64) []string {
+	purgeAt := func(g vaultGen) (uint64, bool) {
+		if g.Status != btcvault.VaultStatusInactive || g.InactiveHeight == 0 || chainID == 0 {
+			return 0, false
+		}
+		at := uint64(g.InactiveHeight) + purgeWaitBlocks(chainID)
+		return at, scanned+purgeAlertBlocks(chainID) >= at
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, dl := range dls {
+		key := strings.ToLower(dl.DepositTx)
+		if seen[key] {
+			continue
+		}
+		if dl.Vault == "" {
+			for _, g := range gens {
+				if at, near := purgeAt(g); near {
+					seen[key] = true
+					out = append(out, fmt.Sprintf("BOT-DEADLETTER-PURGE-STUCK-1: deposit %s (block %d) is not credited and has no recorded vault; generation %d purges at L1 height %d (scanned %d): check it is not that generation's (%s)",
+						dl.DepositTx, dl.Block, g.Gen, at, scanned, dl.Reason))
+					break
+				}
+			}
+			continue
+		}
+		for _, g := range gens {
+			if !strings.EqualFold(g.Address, dl.Vault) {
+				continue
+			}
+			if g.Status == btcvault.VaultStatusPurged {
+				seen[key] = true
+				out = append(out, fmt.Sprintf("BOT-DEADLETTER-PURGE-STUCK-1: deposit %s (block %d) to generation %d was not credited and the generation is purged, so no map credits it now: recover it by hand (its ETH went to the next vault with the generation's sweep; a token is still at %s, the key kept) (%s)",
+					dl.DepositTx, dl.Block, g.Gen, g.Address, dl.Reason))
+			} else if at, near := purgeAt(g); near {
+				seen[key] = true
+				out = append(out, fmt.Sprintf("BOT-DEADLETTER-PURGE-STUCK-1: deposit %s (block %d) to generation %d is not credited and the generation purges at L1 height %d (scanned %d): map it before then (/retry) (%s)",
+					dl.DepositTx, dl.Block, g.Gen, at, scanned, dl.Reason))
+			}
+			break
+		}
+	}
+	return out
+}
+
+// notePurgeAlarms sets cp.purgeAlarms for this tick and logs each new one as
+// an error. The bridge's chain id is read only while a dead letter and a
+// generation past Active both exist; unreadable, the alarms stay as they were.
+func notePurgeAlarms(ctx context.Context, gql *vscGraphQL, cp *Checkpoint, cfg EVMBotConfig) {
+	cp.mu.Lock()
+	dls := append([]DeadLetter(nil), cp.DeadLetters...)
+	scanned := cp.LastScannedBlock
+	prev := cp.purgeAlarms
+	cp.mu.Unlock()
+	retired := false
+	for _, g := range cfg.VaultGens {
+		retired = retired || g.Status == btcvault.VaultStatusInactive || g.Status == btcvault.VaultStatusPurged
+	}
+	var alarms []string
+	if len(dls) > 0 && retired {
+		chainID := readBridgeChainID(ctx, gql, cfg.ContractID)
+		if chainID == 0 {
+			return
+		}
+		alarms = deadLetterPurgeAlarms(dls, cfg.VaultGens, chainID, scanned)
+	}
+	was := map[string]bool{}
+	for _, a := range prev {
+		was[a] = true
+	}
+	for _, a := range alarms {
+		if !was[a] {
+			slog.Error(a)
+		}
+	}
+	cp.mu.Lock()
+	cp.purgeAlarms = alarms
+	cp.mu.Unlock()
 }
 
 // purgeWaitBlocks mirrors the bridge's purge wait past a generation's Inactive

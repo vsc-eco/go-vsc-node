@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"vsc-node/lib/btcvault"
 )
 
 // P7 (BTC bot parity: FailedTxStore + POST /retry, http_server.go retryHandler,
@@ -159,12 +161,28 @@ func requeueDeadLetters(rpc *ethRPC, cp *Checkpoint, cfg EVMBotConfig, r *deadLe
 	cp.pruneDeadLetters(time.Now())
 	var txs []string
 	seen := map[string]bool{}
+	now := time.Now().Unix()
 	cp.mu.Lock()
-	for _, dl := range cp.DeadLetters {
-		if dl.RcWait && cp.rcShort {
+	for i, dl := range cp.DeadLetters {
+		if !dl.AutoRetry {
+			continue
+		}
+		if dl.RetryAt > now {
+			continue // BOT-DEADLETTER-PURGE-STUCK-1: on its backoff; an operator's request below still goes
+		}
+		if (dl.RcWait || dl.RetryAt != 0) && cp.rcShort {
 			continue // BOT-RC-EXHAUST-1: waits for the bot's RC; an operator's request below still goes
 		}
-		if k := strings.ToLower(dl.DepositTx); dl.AutoRetry && !seen[k] {
+		if dl.Vault != "" && vaultPurged(cfg.VaultGens, dl.Vault) {
+			// BOT-DEADLETTER-PURGE-STUCK-1: its generation is purged and the
+			// bridge no longer matches the address; no retry can credit it.
+			// Kept and alerted on: hand recovery.
+			cp.DeadLetters[i].AutoRetry = false
+			slog.Error("BOT-DEADLETTER-PURGE-STUCK-1: the dead-lettered deposit's generation is purged; no more retries, recover it by hand",
+				"deposit", dl.DepositTx, "block", dl.Block, "vault", dl.Vault)
+			continue
+		}
+		if k := strings.ToLower(dl.DepositTx); !seen[k] {
 			seen[k] = true
 			txs = append(txs, dl.DepositTx)
 		}
@@ -255,4 +273,14 @@ func requeueDeadLetters(rpc *ethRPC, cp *Checkpoint, cfg EVMBotConfig, r *deadLe
 		cp.mu.Unlock()
 		slog.Info("P7: dead-lettered deposit queued for mapping again", "deposit", tx, "block", block, "deposits", len(found))
 	}
+}
+
+// vaultPurged reports whether vault is the address of a Purged generation.
+func vaultPurged(gens []vaultGen, vault string) bool {
+	for _, g := range gens {
+		if strings.EqualFold(g.Address, vault) {
+			return g.Status == btcvault.VaultStatusPurged
+		}
+	}
+	return false
 }

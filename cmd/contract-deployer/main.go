@@ -63,6 +63,21 @@ func main() {
 		return
 	}
 
+	// Produce ONE signature for an already-prepared bundle and stop. Like
+	// -broadcast-signed this needs no P2P/DA stack and no storage proof: each
+	// member of an N-of-M authority runs this with their own key, then one
+	// person collects the hexes and broadcasts with -broadcast-signed.
+	if args.signBundle != "" {
+		if args.ledgerSignCmd == "" {
+			if err := identityConfig.Init(); err != nil {
+				fmt.Println("failed to init identity config", err)
+				os.Exit(1)
+			}
+		}
+		signExistingBundle(sysConfig, identityConfig, args)
+		return
+	}
+
 	wits := witnesses.NewEmptyWitnesses()
 	p2p := p2pInterface.New(wits, p2pConf, identityConfig, sysConfig, nil)
 	da := datalayer.New(p2p, args.dataDir)
@@ -329,6 +344,7 @@ func submitOrPrepare(
 	txid, err := hiveClient.Broadcast(ops, &wif)
 	if err != nil {
 		fmt.Println("failed to broadcast contract tx", err)
+		printMultisigHint(err, args)
 		return
 	}
 	reportBroadcast(txid, ops, args)
@@ -385,9 +401,26 @@ func signWithLedgerAndBroadcast(
 	txid, err := hiveClient.BroadcastRaw(tx)
 	if err != nil {
 		fmt.Println("failed to broadcast signed transaction:", err)
+		printMultisigHint(err, args)
 		os.Exit(1)
 	}
 	reportBroadcast(txid, ops, args)
+}
+
+// printMultisigHint explains a missing-authority rejection on the one-signature
+// paths. An account whose active authority needs N signatures can never be
+// satisfied in a single run, because every run builds a new transaction: the
+// co-signers have to sign the SAME bytes.
+func printMultisigHint(err error, args args) {
+	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "missing") {
+		return
+	}
+	fmt.Println()
+	fmt.Println("This run attached one signature. If the account's active authority needs")
+	fmt.Println("several (an N-of-M multisig), prepare once and collect signatures instead:")
+	fmt.Printf("  %s -network %s ... -no-broadcast -out tx.json\n", os.Args[0], args.network)
+	fmt.Printf("  %s -sign-bundle tx.json -out tx.json      # each signer, in turn\n", os.Args[0])
+	fmt.Printf("  %s -network %s -broadcast-signed tx.json\n", os.Args[0], args.network)
 }
 
 // runExternalSigner runs the operator-provided signing command via 'sh -c',
@@ -513,7 +546,10 @@ func buildSigningBundle(
 	if err != nil {
 		return signingBundle{}, hivego.HiveTransaction{}, fmt.Errorf("serialize transaction: %w", err)
 	}
-	digest := hivego.HashTxForSig(serialized, hiveClient.ChainID)
+	digest, err := hivego.HashTxForSig(serialized, hiveClient.ChainID)
+	if err != nil {
+		return signingBundle{}, hivego.HiveTransaction{}, fmt.Errorf("signing digest: %w", err)
+	}
 	txid, err := tx.GenerateTrxId()
 	if err != nil {
 		return signingBundle{}, hivego.HiveTransaction{}, fmt.Errorf("compute transaction id: %w", err)
@@ -575,6 +611,15 @@ func prepareSigningBundle(
 		os.Args[0],
 		args.network,
 	)
+	fmt.Println(
+		"For an N-of-M authority, collect one signature per signer and repeat -signature,",
+	)
+	fmt.Println(
+		"or have each signer run -sign-bundle <file> -out <file> in turn. Every signature",
+	)
+	fmt.Println(
+		"must be in before the expiration above; Hive allows at most 1 hour.",
+	)
 
 	if args.out != "" {
 		if err := os.WriteFile(args.out, out, 0600); err != nil {
@@ -625,7 +670,12 @@ func broadcastSignedBundle(
 		fmt.Println("failed to re-serialize transaction", err)
 		os.Exit(1)
 	}
-	digest := hex.EncodeToString(hivego.HashTxForSig(serialized, hiveClient.ChainID))
+	digestBytes, err := hivego.HashTxForSig(serialized, hiveClient.ChainID)
+	if err != nil {
+		fmt.Println("failed to compute the signing digest", err)
+		os.Exit(1)
+	}
+	digest := hex.EncodeToString(digestBytes)
 	if bundle.SigningDigest != "" && digest != bundle.SigningDigest {
 		fmt.Printf(
 			"refusing to broadcast: reconstructed signing digest %s does not match bundle's %s\n",
@@ -636,14 +686,156 @@ func broadcastSignedBundle(
 		os.Exit(1)
 	}
 
-	tx.AddSig(args.signature)
+	// An N-of-M active authority needs several signatures on the SAME
+	// transaction. Take them from the bundle (a signer may have appended its
+	// own with -sign-bundle -out) and from -signature, in that order, dropping
+	// duplicates so passing a bundle around and also naming its signatures on
+	// the command line cannot attach one twice.
+	sigs := dedupeSignatures(append(append([]string{}, bundle.Transaction.Signatures...), args.signatures...))
+	if len(sigs) == 0 {
+		fmt.Println("refusing to broadcast: no signatures. Pass -signature (repeat for an")
+		fmt.Println("N-of-M authority), or sign the bundle first with -sign-bundle -out.")
+		os.Exit(1)
+	}
+	for _, sig := range sigs {
+		tx.AddSig(sig)
+	}
 
 	txid, err := hiveClient.BroadcastRaw(tx)
 	if err != nil {
 		fmt.Println("failed to broadcast signed transaction", err)
+		fmt.Printf("(attached %d signature(s); a threshold not met reads as \"missing required active authority\")\n", len(sigs))
 		os.Exit(1)
 	}
+	fmt.Printf("broadcast with %d signature(s)\n", len(sigs))
 	fmt.Println("tx id:", txid)
+}
+
+// dedupeSignatures keeps the first occurrence of each signature, preserving
+// order. Hive rejects a transaction that carries the same signature twice.
+func dedupeSignatures(in []string) []string {
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, sig := range in {
+		sig = strings.TrimSpace(sig)
+		if sig == "" {
+			continue
+		}
+		if _, dup := seen[sig]; dup {
+			continue
+		}
+		seen[sig] = struct{}{}
+		out = append(out, sig)
+	}
+	return out
+}
+
+// signExistingBundle adds ONE signature to a prepared bundle and prints it,
+// without broadcasting — the co-signer half of an N-of-M flow. It re-derives
+// the digest from the bundle's own operations and refuses when that does not
+// reproduce the bundle's signing_digest, so a tampered or mismatched bundle is
+// never signed. The signature comes from -ledger-sign-cmd when set, otherwise
+// from the active key in identityConfig.
+func signExistingBundle(
+	sysConfig systemconfig.SystemConfig,
+	identityConfig common.IdentityConfig,
+	args args,
+) {
+	data, err := os.ReadFile(args.signBundle)
+	if err != nil {
+		fmt.Println("failed to read signing bundle", err)
+		os.Exit(1)
+	}
+	var bundle signingBundle
+	if err := json.Unmarshal(data, &bundle); err != nil {
+		fmt.Println("failed to parse signing bundle", err)
+		os.Exit(1)
+	}
+
+	ops, err := wireToOps(bundle.Transaction.Operations)
+	if err != nil {
+		fmt.Println("failed to reconstruct operations from bundle", err)
+		os.Exit(1)
+	}
+	tx := hivego.HiveTransaction{
+		RefBlockNum:    bundle.Transaction.RefBlockNum,
+		RefBlockPrefix: bundle.Transaction.RefBlockPrefix,
+		Expiration:     bundle.Transaction.Expiration,
+		Operations:     ops,
+	}
+
+	serialized, err := hivego.SerializeTx(tx)
+	if err != nil {
+		fmt.Println("failed to re-serialize transaction", err)
+		os.Exit(1)
+	}
+	digest, err := hivego.HashTxForSig(serialized, sysConfig.HiveChainId())
+	if err != nil {
+		fmt.Println("failed to compute the signing digest", err)
+		os.Exit(1)
+	}
+	if bundle.SigningDigest != "" && hex.EncodeToString(digest) != bundle.SigningDigest {
+		fmt.Printf(
+			"refusing to sign: reconstructed signing digest %s does not match bundle's %s\n",
+			hex.EncodeToString(digest),
+			bundle.SigningDigest,
+		)
+		fmt.Println("(the bundle may have been edited, or -network / -sysconfig differ from when it was prepared)")
+		os.Exit(1)
+	}
+
+	fmt.Println("account to sign for:", bundle.Account)
+	fmt.Println("expires at (UTC):", bundle.Transaction.Expiration)
+
+	var sig string
+	if args.ledgerSignCmd != "" {
+		// Set the derivation path on a COPY: the bundle we may write back is
+		// passed to the next signer, who derives from their own path.
+		request := bundle
+		request.Path = args.ledgerPath
+		req, err := json.Marshal(request)
+		if err != nil {
+			fmt.Println("failed to encode signing request:", err)
+			os.Exit(1)
+		}
+		fmt.Printf("requesting signature from external signer (path %s) — confirm on your device\n", args.ledgerPath)
+		sig, err = runExternalSigner(args.ledgerSignCmd, req)
+		if err != nil {
+			fmt.Println("external signer failed:", err)
+			fmt.Println("command:", args.ledgerSignCmd)
+			fmt.Println("(is the signer set up? see cmd/contract-deployer/ledger-signer/README.md)")
+			os.Exit(1)
+		}
+	} else {
+		wif := identityConfig.Get().HiveActiveKey
+		if len(wif) == 0 {
+			fmt.Println("cannot sign: no active key in identityConfig.json (use -ledger-sign-cmd to sign on a device)")
+			os.Exit(1)
+		}
+		sigBytes, err := hivego.SignDigest(digest, &wif)
+		if err != nil {
+			fmt.Println("failed to sign bundle", err)
+			os.Exit(1)
+		}
+		sig = hex.EncodeToString(sigBytes)
+	}
+	fmt.Println("\nsignature (share this; it is not secret):")
+	fmt.Println(sig)
+
+	if args.out != "" {
+		bundle.Transaction.Signatures = dedupeSignatures(append(bundle.Transaction.Signatures, sig))
+		updated, err := json.MarshalIndent(bundle, "", "  ")
+		if err != nil {
+			fmt.Println("failed to encode updated bundle", err)
+			os.Exit(1)
+		}
+		if err := os.WriteFile(args.out, updated, 0600); err != nil {
+			fmt.Println("failed to write updated bundle", err)
+			os.Exit(1)
+		}
+		fmt.Printf("\nwrote %s with %d signature(s); pass it to the next signer, or broadcast it\n",
+			args.out, len(bundle.Transaction.Signatures))
+	}
 }
 
 // opsToWire encodes operations into Hive's standard [[name, obj], ...] form.

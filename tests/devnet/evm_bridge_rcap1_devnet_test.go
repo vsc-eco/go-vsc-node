@@ -81,7 +81,7 @@ func TestEVMBridge_RCAP1_OversizedReceiptDoesNotFreezeTheQueue(t *testing.T) {
 	if err := anvil.SetBalance(ctx, depAddr, eth(7)); err != nil {
 		t.Fatal(err)
 	}
-	_, depBlock, err := anvil.SendETH(ctx, depKey, vault, eth(6))
+	_, depBlock, err := anvil.SendETHTo(ctx, depKey, vault, eth(6), evmDID(depAddr))
 	if err != nil {
 		t.Fatalf("deposit send: %v", err)
 	}

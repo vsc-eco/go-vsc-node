@@ -125,7 +125,8 @@ func runDexPhases(t *testing.T, ctx context.Context, e *evmBridgeEnv, poolID, ro
 		t.Fatalf("the bot never took the vault:\n%s", botLogs())
 	}
 
-	// Deposits: 6 ETH (seeds the gas reserve that pays token withdrawals' gas)
+	// Deposits: 6 ETH (credited in full) and a 0.1 ETH to_reserve top-up (the gas
+	// reserve that pays token withdrawals' gas),
 	// and 25 USDC from an Ethereum user, who sends 22 USDC to the trader on L2.
 	depKey := mustKey(t)
 	depAddr := ethCrypto.PubkeyToAddress(depKey.PublicKey)
@@ -133,23 +134,30 @@ func runDexPhases(t *testing.T, ctx context.Context, e *evmBridgeEnv, poolID, ro
 	if err := anvil.SetBalance(ctx, depAddr, eth(7)); err != nil {
 		t.Fatal(err)
 	}
-	_, ethBlock, err := anvil.SendETH(ctx, depKey, vault, eth(6))
+	_, ethBlock, err := anvil.SendETHTo(ctx, depKey, vault, eth(6), evmDID(depAddr))
 	if err != nil {
 		t.Fatalf("ETH deposit: %v", err)
 	}
 	if err := e.plantFinalized(anvil, ethBlock); err != nil {
 		t.Fatal(err)
 	}
+	// DEPOSIT-FREE-1 (live): a deposit is credited in full and no longer seeds
+	// the gas reserve; only a to_reserve deposit funds it, as on mainnet.
+	_, resBlock, err := anvil.SendToReserve(ctx, ownerKey, vault, new(big.Int).Div(eth(1), big.NewInt(10)))
+	if err != nil {
+		t.Fatalf("to_reserve top-up: %v", err)
+	}
+	if err := e.plantFinalized(anvil, resBlock); err != nil {
+		t.Fatal(err)
+	}
 	if err := pollUntil(ctx, 6*time.Minute, func() bool { return e.stateStr("gr") != "" }); err != nil {
-		t.Fatalf("the ETH deposit never seeded the gas reserve\nbot:\n%s", botLogs())
+		t.Fatalf("the to_reserve top-up never funded the gas reserve\nbot:\n%s", botLogs())
 	}
 	if rc, err := anvil.SendTx(ctx, ownerKey, &usdc, usdcCall("mint(address,uint256)", depAddr, usd(30)), 100_000); err != nil || rc.Status != 1 {
 		t.Fatalf("mint: %v", err)
 	}
-	rc, err := anvil.SendTx(ctx, depKey, &usdc, usdcCall("transfer(address,uint256)", vault, usd(25)), 100_000)
-	if err != nil || rc.Status != 1 {
-		t.Fatalf("USDC deposit: %v", err)
-	}
+	// EXPLICIT-1: a token deposit is credited only through MagiDeposit naming its recipient.
+	rc := DepositTokenTo(t, ctx, anvil, depKey, usdc, DeployMagiDeposit(t, ctx, anvil, ownerKey, vault), usd(25), evmDID(depAddr))
 	if err := e.plantFinalized(anvil, rc.BlockNumber.Uint64()); err != nil {
 		t.Fatal(err)
 	}
@@ -280,13 +288,19 @@ func runDexPhases(t *testing.T, ctx context.Context, e *evmBridgeEnv, poolID, ro
 	}
 	t.Logf("D3 PASS (SP-0c): 5 HBD swapped and settled to Ethereum: %s USDC units paid to %s by the bot; the router holds none", paid, l1To.Hex())
 
-	// D4 (refund_to): 3 HBD -> USDC settled to the token's own address, which
-	// MockUSDC refuses (Circle's rule): the L1 transfer reverts and the refund
-	// is the trader's.
+	// D4 (refund_to): 3 HBD -> USDC settled to an address the token refuses:
+	// the L1 transfer reverts and the refund is the trader's. TC04-1
+	// (account-mapping ed3d61c, live) refuses a withdrawal to the token contract
+	// itself up front, so the mined revert comes the other way Circle's rules
+	// give: a recipient the token blacklists (MockUSDC.blacklist, owner only).
+	blocked := ethCrypto.PubkeyToAddress(mustKey(t).PublicKey)
+	if rc, err := anvil.SendTx(ctx, ownerKey, &usdc, usdcCall("blacklist(address)", blocked), 100_000); err != nil || rc.Status != 1 {
+		t.Fatalf("D4: blacklist the recipient: %v", err)
+	}
 	before := e.stateStr("a-" + trader + "-usdc")
-	swap(usdc.Hex(), 3000)
+	swap(blocked.Hex(), 3000)
 	if rc1 := sent(1, rc0.BlockNumber.Uint64()); rc1.Status != 0 {
-		t.Fatalf("D4: the withdrawal to the token's own address did not revert on L1 (status %d)", rc1.Status)
+		t.Fatalf("D4: the withdrawal to the blacklisted recipient did not revert on L1 (status %d)", rc1.Status)
 	}
 	if err := pollUntil(ctx, 30*time.Minute, func() bool { return e.stateStr("a-"+trader+"-usdc") != before }); err != nil {
 		t.Fatalf("D4: the reverted routed withdrawal was never refunded to the trader (refund_to): %q\nbot:\n%s", e.stateStr("a-"+trader+"-usdc"), botLogs())

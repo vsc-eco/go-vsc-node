@@ -47,6 +47,19 @@ type hiveAccountClient interface {
 	GetAccount(accountNames []string) ([]hivego.AccountData, error)
 }
 
+// getAccounts is GetAccount with a panic inside hivego turned into an error:
+// hivego's account parsing (CustomTime, account.go:97-99) panics on a
+// malformed time field from an API, still unfixed upstream
+// (HIVE-API-MALFORMED-REPLY-CRASH-1 site A).
+func getAccounts(c hiveAccountClient, names []string) (a []hivego.AccountData, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			a, err = nil, fmt.Errorf("hive get_accounts %v: malformed reply: %v", names, r)
+		}
+	}()
+	return c.GetAccount(names)
+}
+
 type MultiSig struct {
 	sconf         systemconfig.SystemConfig
 	identity      common.IdentityConfig
@@ -92,7 +105,11 @@ func (ms *MultiSig) goLeading(round func()) {
 	ms.leading.Add(1)
 	go func() {
 		defer ms.leading.Add(-1)
-		round()
+		// A panic in a round must not exit the node (HIVE-API-MALFORMED-REPLY-
+		// CRASH-1: a malformed Hive API reply panicked inside hivego here). The
+		// round holds no lock across calls that can panic; the next interval
+		// starts a fresh round.
+		utils.RecoverGoroutine("gateway leader round", round)
 	}()
 }
 
@@ -677,6 +694,20 @@ func (ms *MultiSig) withdrawRefundActive(bh uint64) bool {
 	return consensusversion.WithdrawRefundActive(elections.ResultVersion(election))
 }
 
+// dustLastActive resolves GatewayDustLastActive from the election in force at
+// bh. A read error reads as inactive: that node builds the old batch and only
+// fails to match its peers that tick.
+func (ms *MultiSig) dustLastActive(bh uint64) bool {
+	if ms == nil || ms.electionDb == nil {
+		return false
+	}
+	election, err := ms.electionDb.GetElectionByHeight(bh)
+	if err != nil {
+		return false
+	}
+	return consensusversion.GatewayDustLastActive(elections.ResultVersion(election))
+}
+
 func (ms *MultiSig) executeActions(bh uint64) (signingPackage, error) {
 	if bh%ACTION_INTERVAL != 0 {
 		return signingPackage{}, errors.New("invalid slot")
@@ -684,7 +715,16 @@ func (ms *MultiSig) executeActions(bh uint64) (signingPackage, error) {
 	actionFilter := []string{
 		"withdraw", "stake", "unstake",
 	}
-	actions, err := ms.ledgerActions.GetPendingActions(bh, actionFilter...)
+	// 0.20.0 (GatewayDustLastActive, GATEWAY-DUST-STARVE-1): Hive withdrawals
+	// below 1.000 come after every other pending action, so dust can never
+	// delay a real payout; it is still paid when the batch has room.
+	var actions []ledgerDb.ActionRecord
+	var err error
+	if ms.dustLastActive(bh) {
+		actions, err = ms.ledgerActions.GetPendingActionsDustLast(bh, ledgerDb.GatewayDustBelow, actionFilter...)
+	} else {
+		actions, err = ms.ledgerActions.GetPendingActions(bh, actionFilter...)
+	}
 
 	// fmt.Println("Tick actions", actions, err)
 	if err != nil {
@@ -1124,7 +1164,7 @@ func (ms *MultiSig) ClaimHBDInterest() {
 }
 
 func (ms *MultiSig) getThreshold() (int, []string, []int, error) {
-	accountData, err := ms.accountClient.GetAccount([]string{ms.sconf.GatewayWallet()})
+	accountData, err := getAccounts(ms.accountClient, []string{ms.sconf.GatewayWallet()})
 
 	if err != nil {
 		return 0, nil, nil, err
@@ -1137,8 +1177,18 @@ func (ms *MultiSig) getThreshold() (int, []string, []int, error) {
 	publicKeys := make([]string, 0)
 	weights := make([]int, 0)
 	for _, key := range gatewayAccount.Owner.KeyAuths {
-		publicKeys = append(publicKeys, key[0].(string))
-		weights = append(weights, int(key[1].(float64)))
+		// HIVE-API-MALFORMED-REPLY-CRASH-1: a malformed key_auths entry from an
+		// API is an error, never a panic.
+		if len(key) < 2 {
+			return 0, nil, nil, fmt.Errorf("gateway owner key_auths entry %v: want [key, weight]", key)
+		}
+		pub, ok1 := key[0].(string)
+		w, ok2 := key[1].(float64)
+		if !ok1 || !ok2 {
+			return 0, nil, nil, fmt.Errorf("gateway owner key_auths entry %v: want [string, number]", key)
+		}
+		publicKeys = append(publicKeys, pub)
+		weights = append(weights, int(w))
 	}
 
 	return gatewayAccount.Owner.WeightThreshold, publicKeys, weights, nil
@@ -1174,7 +1224,10 @@ func (ms *MultiSig) waitForSigs(
 	if err != nil {
 		return nil, 0, err
 	}
-	txHash := hivego.HashTxForSig(txBytes, ms.sconf.HiveChainId())
+	txHash, err := hivego.HashTxForSig(txBytes, ms.sconf.HiveChainId())
+	if err != nil {
+		return nil, 0, err
+	}
 
 	type collectResult struct {
 		sigs   []string
@@ -1266,9 +1319,17 @@ func (ms *MultiSig) waitCheckBh(INTERVAL uint64, blockHeight uint64) error {
 	}
 
 	if blockHeight > ms.bh {
-		//if too far into future!
-		if blockHeight-10 > ms.bh {
-			return nil
+		// GW-STALE-SIGN-1: too far ahead of what THIS node has processed.
+		// This used to return nil (accept), so a co-signer whose processed
+		// height trailed the Hive head by more than 10 blocks rebuilt the
+		// batch from state in which an already-mined batch was still
+		// "pending" and signed a second, different valid payout of the same
+		// withdrawals (fresh ref block, fresh expiry). Refuse instead: the
+		// requester retries at the next interval, by which time this node
+		// has caught up. Within 10 blocks we still wait for the height to
+		// be processed, below.
+		if blockHeight > ms.bh+10 {
+			return errors.New("too far into future")
 		}
 
 		var clear bool

@@ -65,9 +65,10 @@ func main() {
 	fp := fpConf.Get()
 	uris := hiveConf.GetHiveURIs()
 
-	op := feedPublishOperation{Publisher: id.HiveUsername}
-	op.ExchangeRate.Base = fp.Base
-	op.ExchangeRate.Quote = fp.Quote
+	op := hivego.FeedPublishOperation{
+		Publisher:    id.HiveUsername,
+		ExchangeRate: hivego.Price{Base: fp.Base, Quote: fp.Quote},
+	}
 	interval := time.Duration(fp.IntervalSeconds) * time.Second
 	everyBlocks, err := intervalBlocksFromEnv()
 	if err != nil {

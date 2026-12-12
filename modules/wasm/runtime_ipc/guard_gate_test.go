@@ -73,3 +73,5 @@ func deref(s *string) string {
 	}
 	return *s
 }
+
+func (c guardCtx) EphemCallPricedActive() bool { return false }

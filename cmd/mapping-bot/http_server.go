@@ -158,6 +158,8 @@ func healthHandler(bot *mapper.Bot) http.HandlerFunc {
 
 		// B8: the vault keys' expiry (D7), from the bot's last hourly check.
 		issues = append(issues, bot.CachedKeyExpiryIssues()...)
+		// BOT-DEADLETTER-PURGE-STUCK-1: failed maps near or past their purge.
+		issues = append(issues, bot.PurgeAlarms()...)
 
 		if len(issues) > 0 {
 			resp.Status = "unhealthy"

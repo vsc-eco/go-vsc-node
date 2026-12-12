@@ -185,7 +185,7 @@ func (t TxVscCallContract) ExecuteTx(
 		Caller:               caller,
 		Sender:               caller,
 		Intents:              t.Intents,
-		PendulumOracle:       se.PendulumOracleEnv(),
+		PendulumOracle:       PendulumEnvAt(se.PendulumOracleEnv(), activeVersion),
 	}, int64(gas), rcSystem.FreeRcRemaining(rcSession, rcPayer, t.Self.BlockHeight), gasCycles, ledgerSession, callSession, 0,
 		append([]contract_execution_context.Option{contract_execution_context.WithPendulumApplier(se.PendulumApplier())},
 			ContractCallGates(se.SystemConfig(), t.Self.BlockHeight, activeVersion)...)...,
@@ -1526,7 +1526,12 @@ func (tx *OffchainTransaction) TxSelf() TxSelf {
 // identical op list or fails the identical tx, producing the same block CID.
 func (tx *OffchainTransaction) ToTransaction(activeVersion consensusversion.Version, trustedSelfActive bool) ([]VSCTransaction, error) {
 	self := tx.TxSelf()
-	self.RequiredAuths = tx.Headers.RequiredAuths
+	if consensusversion.TxSelfCopyActive(activeVersion) {
+		self = cloneTxSelf(self)
+		self.RequiredAuths = slices.Clone(tx.Headers.RequiredAuths)
+	} else {
+		self.RequiredAuths = tx.Headers.RequiredAuths
+	}
 	// SELF-INJECTION-1: pristine snapshot of the trusted base Self before the op
 	// loop. Each op is decoded via DecodeTxCbor, which (below the gate) may inject
 	// a payload "Self"; above the gate we restore each op's Self from this clone.

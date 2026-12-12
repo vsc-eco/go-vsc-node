@@ -327,6 +327,7 @@ func (r *queryResolver) simulateContractCallsOn(ctx context.Context, input Simul
 				return nil, fmt.Errorf("node database unavailable, retry the preview: %w", verr)
 			}
 			activeVersion = v
+			pendulumOracle = stateEngine.PendulumEnvAt(pendulumOracle, activeVersion)
 			ctxOpts = append(ctxOpts, stateEngine.ContractCallGates(r.StateEngine.SystemConfig(), blockHeight, activeVersion)...)
 		}
 		ctxValue := contract_execution_context.New(

@@ -83,15 +83,10 @@ func rwUSDCBridge(t *testing.T) (rwChain, string) {
 	if msg, ok := rwRegisterToken(t, c, rwUSDC, "usdc"); !ok {
 		t.Fatalf("execute registerToken usdc: %s", msg)
 	}
-	chain, dep := erc20DepositFixture(t, vault, big.NewInt(25_000_000))
-	rwHeader(ct, chain)
-	if r := rwCall(ct, rwRelayer, "map", buildMapPayloadFromRPC(context.Background(), chain.rpc(t), dep, dep.BlockHeight)); !r.Success {
-		t.Fatalf("map: %s: %s", r.Err, r.ErrMsg)
-	}
-	user := rwDID(common.BytesToAddress(chain.receipts[dep.TxIndex].Logs[0].Topics[1].Bytes()))
-	if got := ct.StateGet(rwBridge, "a-"+user+"-usdc"); got != "25000000" {
-		t.Fatalf("depositor usdc balance %q, want 25000000", got)
-	}
+	// EXPLICIT-1: a token deposit is credited only through MagiDeposit naming
+	// its recipient, so the depositor is funded the way Altera funds a user.
+	rwAttestDeposit(t, ct, vault, 0, 99)
+	user := rwFundUSDCExplicit(t, ct, vault, big.NewInt(25_000_000), 101)
 	ct.StateSet(rwBridge, "gr", "100000000000000000")
 	ct.StateSet(rwBridge, "s-eth", "100000000000000000|0|0|0")
 	ct.Deposit(user, 1_000_000, ledgerDb.AssetHbd) // RC for an EVM identity

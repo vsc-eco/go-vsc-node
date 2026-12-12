@@ -174,7 +174,7 @@ func TestEVMBridge_C1104_BotFaults(t *testing.T) {
 	if err := anvil.SetBalance(ctx, ethCrypto.PubkeyToAddress(u0Key.PublicKey), eth(5)); err != nil {
 		t.Fatal(err)
 	}
-	_, b0, err := anvil.SendETH(ctx, u0Key, vault0, eth(2))
+	_, b0, err := anvil.SendETHTo(ctx, u0Key, vault0, eth(2), u0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -304,7 +304,7 @@ func TestEVMBridge_C1104_BotFaults(t *testing.T) {
 	if err := anvil.SetBalance(ctx, u3A, eth(1)); err != nil {
 		t.Fatal(err)
 	}
-	_, b3, err := anvil.SendETH(ctx, u3Key, vault0, milli(100))
+	_, b3, err := anvil.SendETHTo(ctx, u3Key, vault0, milli(100), u3)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -335,7 +335,7 @@ func TestEVMBridge_C1104_BotFaults(t *testing.T) {
 	}
 	var blocks []uint64
 	for i := 0; i < 101; i++ {
-		_, b, err := anvil.SendETH(ctx, u4Key, vault0, milli(10))
+		_, b, err := anvil.SendETHTo(ctx, u4Key, vault0, milli(10), u4)
 		if err != nil {
 			t.Fatalf("deposit %d: %v", i, err)
 		}

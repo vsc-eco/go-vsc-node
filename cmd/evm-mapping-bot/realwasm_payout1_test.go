@@ -522,7 +522,9 @@ func TestRealWasm_PAYOUT1_EthereumDepositSwap(t *testing.T) {
 			min = "999999999"
 		}
 		chain := &fakeChain{}
-		data := []byte("swap_to=hive:po-dest&asset_out=hbd&min_amount_out=" + min)
+		// EXPLICIT-1 / D2: a swap from Ethereum names where it settles; MAGI keeps
+		// this test's settle-on-Magi outcome.
+		data := []byte("swap_to=hive:po-dest&asset_out=hbd&min_amount_out=" + min + "&destination_chain=MAGI")
 		tx := chain.addTx(t, ethKey, &types.DynamicFeeTx{
 			GasTipCap: big.NewInt(1e9), GasFeeCap: big.NewInt(30e9), Gas: 60000, To: &c.vault, Value: big.NewInt(5e16), Data: data,
 		})

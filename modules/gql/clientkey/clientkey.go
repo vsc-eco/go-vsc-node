@@ -47,8 +47,11 @@ func Of(r *http.Request) string {
 		peer = h
 	}
 	ip := net.ParseIP(peer)
-	if ip == nil || !(ip.IsLoopback() || ip.IsPrivate()) {
+	if ip == nil {
 		return peer
+	}
+	if !(ip.IsLoopback() || ip.IsPrivate()) {
+		return keyFor(ip)
 	}
 	xff := r.Header.Values("X-Forwarded-For")
 	parts := make([]string, 0, 4)
@@ -65,10 +68,24 @@ func Of(r *http.Request) string {
 			return peer // a malformed hop: do not guess further left
 		}
 		if !(c.IsLoopback() || c.IsPrivate()) {
-			return c.String()
+			return keyFor(c)
 		}
 	}
 	return peer
+}
+
+// keyFor is the limiter key of a public client address: an IPv4 address as
+// is, an IPv6 address by its /64. SIMULATE-BACKSTOP-DRAIN-1 (R1b row 22): one
+// subscriber holds a whole /64 (2^64 addresses), so keying IPv6 by the full
+// address gave one client as many buckets as it liked, and 21 of them at their
+// own limit held the global backstop (devnet: 80 addresses of one /64 left an
+// honest client 11 of 90 previews). A /64 is the unit a provider hands one
+// customer, the same unit IPv6 rate limiters use.
+func keyFor(ip net.IP) string {
+	if v4 := ip.To4(); v4 != nil {
+		return v4.String()
+	}
+	return ip.Mask(net.CIDRMask(64, 128)).String() + "/64"
 }
 
 // RateLimiter is a per-client token bucket plus a global one (H25 / H31). Each

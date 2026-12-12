@@ -333,7 +333,9 @@ func (b *bothEnv) startEVM(bctx context.Context) {
 	if err := b.anvil.SetBalance(ctx, userAddr, bbEth(20)); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := b.anvil.SendETH(ctx, b.userKey, vault0, bbEth(10)); err != nil {
+	// EXPLICIT-1 (account-mapping 12-02): a deposit is credited only where its own
+	// instructions name the account, as Altera now sends it (deposit_to=<own did:pkh>).
+	if _, _, err := b.anvil.SendETHTo(ctx, b.userKey, vault0, bbEth(10), b.user); err != nil {
 		t.Fatalf("user deposit: %v", err)
 	}
 	if err := e.fundDID(b.user, "10000.000"); err != nil {
@@ -342,14 +344,17 @@ func (b *bothEnv) startEVM(bctx context.Context) {
 	if err := b.botPoll(15*time.Minute, func() bool { return e.stateStr("a-"+b.user+"-eth") != "" }); err != nil {
 		t.Fatalf("the user's ETH deposit was never mapped\nbot:\n%s", b.botLogs())
 	}
-	if b.usdc != (ethcommon.Address{}) {
-		// 25 USDC to generation 0 (a direct ERC-20 transfer, the plain path).
+	// EXPLICIT-1 (account-mapping 12-02): a plain ERC-20 transfer is owed home,
+	// never credited; a token deposit is credited only through MagiDeposit naming
+	// its recipient. So the user is funded the way Altera funds one: approve +
+	// MagiDeposit.depositToken(usdc, 25, <own did:pkh>), the MagiDeposit for
+	// generation 0 deployed through the CREATE2 proxy as evm_bridge_w8_launch does
+	// (the bot attests it). BB_USDC_FUND=0 deploys the token but funds no user.
+	if b.usdc != (ethcommon.Address{}) && os.Getenv("BB_USDC_FUND") != "0" {
 		if rc, err := b.anvil.SendTx(ctx, b.usdcOwner, &b.usdc, usdcCall("mint(address,uint256)", userAddr, bbUSD(30)), 100_000); err != nil || rc.Status != 1 {
 			t.Fatalf("mint usdc: %v", err)
 		}
-		if rc, err := b.anvil.SendTx(ctx, b.userKey, &b.usdc, usdcCall("transfer(address,uint256)", vault0, bbUSD(25)), 100_000); err != nil || rc.Status != 1 {
-			t.Fatalf("usdc deposit: %v", err)
-		}
+		DepositTokenTo(t, ctx, b.anvil, b.userKey, b.usdc, DeployMagiDeposit(t, ctx, b.anvil, b.usdcOwner, vault0), bbUSD(25), b.user)
 		if err := b.botPoll(15*time.Minute, func() bool { return b.userUSDC() == bbUSD(25).String() }); err != nil {
 			t.Fatalf("the user's USDC deposit was never mapped (a-%s-usdc %q)\nbot:\n%s", b.user, e.stateStr("a-"+b.user+"-usdc"), b.botLogs())
 		}

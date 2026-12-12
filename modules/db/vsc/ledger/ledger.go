@@ -726,6 +726,56 @@ func (actionsDb *actionsDb) SetStatus(id string, status string) {
 // subsequent ticks in a stable order across all nodes.
 const MaxGatewayActionBatch = 100
 
+// GatewayDustBelow is the amount (3 decimals: 1.000 HBD or 1.000 HIVE) under
+// which a Hive withdrawal is dust for the gateway's batch order from 0.20.0
+// (GATEWAY-DUST-STARVE-1, GetPendingActionsDustLast).
+const GatewayDustBelow = int64(1_000)
+
+// GetPendingActionsDustLast returns the gateway's next batch with dust last
+// (GATEWAY-DUST-STARVE-1): every pending action that is not a Hive withdrawal
+// below dustBelow, oldest first, then the dust, oldest first, up to
+// MaxGatewayActionBatch in all. Two sorted, limited queries; deterministic.
+func (actionsDb *actionsDb) GetPendingActionsDustLast(bh uint64, dustBelow int64, t ...string) ([]ActionRecord, error) {
+	base := func() bson.M {
+		q := bson.M{"status": "pending", "block_height": bson.M{"$lte": bh}}
+		if len(t) > 0 {
+			q["type"] = bson.M{"$in": t}
+		}
+		return q
+	}
+	dust := bson.M{"type": "withdraw", "asset": bson.M{"$in": []string{"hive", "hbd"}}, "amount": bson.M{"$lt": dustBelow}}
+	find := func(q bson.M, limit int) ([]ActionRecord, error) {
+		opts := options.Find().SetSort(bson.D{{Key: "block_height", Value: 1}, {Key: "id", Value: 1}}).SetLimit(int64(limit))
+		cursor, err := actionsDb.Find(context.Background(), q, opts)
+		if err != nil {
+			return nil, err
+		}
+		defer cursor.Close(context.Background())
+		out := make([]ActionRecord, 0)
+		for cursor.Next(context.Background()) {
+			var a ActionRecord
+			if err := cursor.Decode(&a); err != nil {
+				return nil, err
+			}
+			out = append(out, a)
+		}
+		return out, cursor.Err()
+	}
+	first := base()
+	first["$nor"] = []bson.M{dust}
+	out, err := find(first, MaxGatewayActionBatch)
+	if err != nil || len(out) >= MaxGatewayActionBatch {
+		return out, err
+	}
+	rest := base()
+	rest["$and"] = []bson.M{dust}
+	more, err := find(rest, MaxGatewayActionBatch-len(out))
+	if err != nil {
+		return nil, err
+	}
+	return append(out, more...), nil
+}
+
 func (actionsDb *actionsDb) GetPendingActions(bh uint64, t ...string) ([]ActionRecord, error) {
 	options := options.Find().SetSort(bson.D{
 		{

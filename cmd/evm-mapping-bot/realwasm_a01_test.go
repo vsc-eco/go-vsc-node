@@ -171,15 +171,16 @@ func TestRealWasm_A01_RotationEndToEnd(t *testing.T) {
 	rc.call("hive:owner", "setVaultOperator", []byte(rwRelayer))
 
 	// Deposits to generation 0: 25 USDC (block 101), 6 ETH (block 102).
-	chain, dep := erc20DepositFixture(t, vault0, big.NewInt(25_000_000))
-	rwHeaderAt(ct, 101, chain, rwBlockTime)
-	rc.call(rwRelayer, "map", buildMapPayloadFromRPC(context.Background(), chain.rpc(t), dep, dep.BlockHeight))
+	// EXPLICIT-1: funded through MagiDeposit naming its own account.
+	rwAttestDeposit(t, ct, vault0, 0, 99)
+	rwFundUSDCExplicit(t, ct, vault0, big.NewInt(25_000_000), 101)
 	userKey, _ := ethCrypto.GenerateKey()
 	user := rwDID(ethCrypto.PubkeyToAddress(userKey.PublicKey))
 	ct.Deposit(user, 5_000_000, ledgerDb.AssetHbd)
 	b102 := &fakeChain{}
 	six := new(big.Int).Mul(big.NewInt(6), big.NewInt(1e18))
-	ethTx := b102.addTx(t, userKey, &types.DynamicFeeTx{GasTipCap: big.NewInt(1e9), GasFeeCap: big.NewInt(30e9), Gas: 21000, To: &vault0, Value: six})
+	ethTx := b102.addTx(t, userKey, &types.DynamicFeeTx{GasTipCap: big.NewInt(1e9), GasFeeCap: big.NewInt(30e9), Gas: 60000, To: &vault0, Value: six,
+		Data: []byte("deposit_to=" + user)}) // EXPLICIT-1
 	rwHeaderAt(ct, 102, b102, rwBlockTime)
 	rc.call(rwRelayer, "map", buildMapPayloadFromRPC(context.Background(), b102.rpc(t), detectedDeposit{BlockHeight: 102, TxIndex: 0, LogIndex: -1, TxHash: ethTx.Hash().Hex(), DepositType: "eth"}, 102))
 

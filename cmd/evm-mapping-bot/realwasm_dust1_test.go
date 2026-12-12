@@ -31,7 +31,9 @@ func TestRealWasm_DUST1_ETHBelowTheFloorIsNotCredited(t *testing.T) {
 		_, vault := rwVaultKey(t, ct)
 		userKey, _ := ethCrypto.GenerateKey()
 		chain := &fakeChain{}
-		tx := chain.addTx(t, userKey, &types.DynamicFeeTx{GasTipCap: big.NewInt(1e9), GasFeeCap: big.NewInt(30e9), Gas: 21000, To: &vault, Value: c.value})
+		// EXPLICIT-1: the deposit names its own account (Altera's shape).
+		own := []byte("deposit_to=" + rwDID(ethCrypto.PubkeyToAddress(userKey.PublicKey)))
+		tx := chain.addTx(t, userKey, &types.DynamicFeeTx{GasTipCap: big.NewInt(1e9), GasFeeCap: big.NewInt(30e9), Gas: 60000, To: &vault, Value: c.value, Data: own})
 		rwHeader(ct, chain)
 		dep := detectedDeposit{BlockHeight: 101, TxIndex: 0, LogIndex: -1, TxHash: tx.Hash().Hex(), DepositType: "eth"}
 		r := rwCall(ct, "hive:anyone", "map", buildMapPayloadFromRPC(context.Background(), chain.rpc(t), dep, dep.BlockHeight))
@@ -56,9 +58,12 @@ func TestRealWasm_DUST1_TokenBelowTheFloorIsNotCredited(t *testing.T) {
 		rwHeaderAt(rc.ct, 101, chain, rwBlockTime)
 		r := rwCall(rc.ct, "hive:anyone", "map", buildMapPayloadFromRPC(context.Background(), chain.rpc(t), dep, dep.BlockHeight))
 		user := rwDID(common.BytesToAddress(chain.receipts[dep.TxIndex].Logs[0].Topics[1].Bytes()))
+		// EXPLICIT-1: a plain token transfer is never credited; at or above the
+		// floor it is mapped and owed home, below it the map is refused.
 		bal := rc.ct.StateGet(rwBridge, "a-"+user+"-usdc")
-		if r.Success != c.credited || (bal != "") != c.credited {
-			t.Fatalf("%d USDC units: map success=%v (%s), balance %q; want credited=%v", c.amount, r.Success, r.ErrMsg, bal, c.credited)
+		owed := rc.ct.StateGet(rwBridge, "oh-usdc-"+user)
+		if r.Success != c.credited || bal != "" || (owed != "") != c.credited {
+			t.Fatalf("%d USDC units: map success=%v (%s), balance %q owed %q; want mapped/owed=%v and no balance", c.amount, r.Success, r.ErrMsg, bal, owed, c.credited)
 		}
 	}
 }
@@ -67,8 +72,7 @@ func TestRealWasm_DUST1_TokenBelowTheFloorIsNotCredited(t *testing.T) {
 // Transfer that paid the token one cannot be mapped as a plain ERC-20 deposit
 // instead (it paid a MagiDeposit deposit).
 func TestRealWasm_DUST1_MagiDepositBelowTheFloorIsNotCredited(t *testing.T) {
-	c, _ := rwUSDCBridge(t)
-	rwAttestDeposit(t, c.ct, c.vault, 0, 99) // I-28: depositAddress names it once attested
+	c, _ := rwUSDCBridge(t) // attests the MagiDeposit (EXPLICIT-1 funding)
 	r := rwCall(c.ct, "hive:anyone", "depositAddress", []byte(`{}`))
 	dc := common.HexToAddress(r.Ret)
 	userKey, _ := ethCrypto.GenerateKey()

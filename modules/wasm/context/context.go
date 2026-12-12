@@ -160,6 +160,9 @@ type ExecContextValue interface {
 	// TxComputeBudgetActive reports whether this call tree shares one
 	// instruction budget (consensus 0.19.0, row 4).
 	TxComputeBudgetActive() bool
+	// EphemCallPricedActive reports whether every ephem_db host call pays
+	// params.EPHEM_CALL_BASE_GAS (consensus 0.19.0).
+	EphemCallPricedActive() bool
 	// InstrLimit is the instruction cost this VM may still reach: the call
 	// tree's budget less what its nested calls already used.
 	InstrLimit() uint

@@ -213,9 +213,14 @@ import (
 //     (modules/wasm/guard) admits only what Magi contracts use and refuses the
 //     rest with a fixed reason. It changes which calls fail, so it is
 //     consensus. Inert until 0.19.0 is chain-active.
+//   - 0.20.0 (consensusversion.V0_20_0): the audit fixes after 0.19.0 (ephem_db
+//     base price, the hbd_savings intent parse, and the rules that follow them
+//     in feature_gates.go). A new line because 0.19.0 is already active on
+//     testnet; mainnet raises its floor from 0.18.0 straight to 0.20.0. Inert
+//     until 0.20.0 is chain-active.
 const (
 	currentMajor        uint64 = 0
-	currentConsensus    uint64 = 19
+	currentConsensus    uint64 = 20
 	currentNonConsensus uint64 = 0
 )
 

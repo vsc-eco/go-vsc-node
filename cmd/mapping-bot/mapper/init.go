@@ -15,6 +15,7 @@ import (
 	"time"
 	"vsc-node/cmd/mapping-bot/chain"
 	"vsc-node/cmd/mapping-bot/database"
+	"vsc-node/lib/btcvault"
 	"vsc-node/lib/dids"
 	systemconfig "vsc-node/modules/common/system-config"
 
@@ -115,6 +116,14 @@ type Bot struct {
 	// senderProbe: whether the deployed contract takes proveSender.
 	senderProbe senderProofProbe
 	sendHomeMu    sync.Mutex // one keeper pass at a time
+
+	// Recorded maps the bot maps again, and their purge alarms
+	// (failed_map_retry.go, BOT-DEADLETTER-PURGE-STUCK-1).
+	mapRetryMu  sync.Mutex
+	mapRetry    map[string]*mapRetryState
+	purgeAlarms []string
+	// vaultRegistryFn replaces FetchVaultRegistry in tests.
+	vaultRegistryFn func(context.Context) ([]btcvault.Vault, error)
 }
 
 // failedTxDB returns the FailedTxStore to use — the override if set, otherwise Db.FailedTxs.
@@ -333,6 +342,42 @@ func (b *Bot) callWithRetry(ctx context.Context, payload json.RawMessage, action
 			b.L.Info("VSC transaction confirmed", "action", action, "txId", txId, "status", status)
 			return txId, nil
 		case "FAILED":
+			// BOT-SLOT-BUDGET-1: from consensus 0.20 a call is refused while its
+			// slot's user calls already used 15,000 RC. Nothing is wrong with the
+			// call: send it again in a later slot instead of recording it for a
+			// manual /retry. If every attempt is refused the error is not
+			// ErrTxFailed, so a map keeps its block for the next cycle.
+			msg, msgErr := b.gql().FetchTransactionError(ctx, txId)
+			if msgErr == nil && strings.Contains(msg, errSlotBudget) {
+				b.L.Warn("BOT-SLOT-BUDGET-1: the slot was full; sending the call again in a later slot", "action", action, "txId", txId, "attempt", attempt)
+				lastErr = fmt.Errorf("slot budget refused %s (%s): %s", action, txId, msg)
+				if attempt < maxBroadcastAttempts {
+					select {
+					case <-time.After(slotBudgetRetryDelay):
+					case <-ctx.Done():
+						return "", ctx.Err()
+					}
+				}
+				continue
+			}
+			if action == "map" {
+				// BOT-DEADLETTER-PURGE-STUCK-1: a map refused for a condition of
+				// the moment is not recorded; its block is kept for the next cycle.
+				if why := passingMapFailure(msg, msgErr); why != "" {
+					b.L.Warn("map failed for a condition of the moment; not recorded, the block is kept", "txId", txId, "why", why)
+					return txId, fmt.Errorf("%w (%s): %s", errMapRetryLater, txId, why)
+				}
+				// One that ran out of its RC limit is sent once more with the limit
+				// doubled, then recorded.
+				if strings.Contains(msg, errCostLimitText) && !rcBoosted(ctx) {
+					b.L.Warn("map ran out of its RC limit; sending it once more with the limit doubled", "txId", txId)
+					id2, err2 := b.callWithRetry(withRcBoost(ctx), payload, action, 1)
+					if err2 == nil || errors.Is(err2, ErrTxFailed) {
+						return id2, err2
+					}
+					b.L.Warn("the doubled-limit map was not sent or has no final result; recording the first failure", "txId", txId, "err", err2)
+				}
+			}
 			b.L.Warn("VSC transaction failed on-chain", "action", action, "txId", txId)
 			b.recordFailedTx(ctx, txId, action, payload)
 			return txId, fmt.Errorf("%w: action=%s txId=%s", ErrTxFailed, action, txId)
@@ -344,6 +389,14 @@ func (b *Bot) callWithRetry(ctx context.Context, payload json.RawMessage, action
 	}
 	return "", lastErr
 }
+
+// errSlotBudget: the node's text for a call the 0.20 slot budget refused
+// (go-vsc-node slot_call_budget.go slotCallBudgetUsedResult).
+const errSlotBudget = "send the call again in a later slot"
+
+// slotBudgetRetryDelay: wait before re-sending a call the slot budget refused
+// (a slot is 10 Hive blocks, 30 s). A var so tests can shorten it.
+var slotBudgetRetryDelay = 30 * time.Second
 
 const (
 	// initialStatusDelay is how long to wait after broadcast before the first

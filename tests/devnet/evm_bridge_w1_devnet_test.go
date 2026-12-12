@@ -54,7 +54,7 @@ func TestEVMBridge_W1_DepositETH(t *testing.T) {
 		t.Fatalf("fund depositor: %v", err)
 	}
 	oneEth := big.NewInt(1e18)
-	txHash, blockM, err := anvil.SendETH(ctx, depKey, vaultAddr, oneEth)
+	txHash, blockM, err := anvil.SendETHTo(ctx, depKey, vaultAddr, oneEth, evmDID(depAddr))
 	if err != nil {
 		t.Fatalf("deposit tx: %v", err)
 	}

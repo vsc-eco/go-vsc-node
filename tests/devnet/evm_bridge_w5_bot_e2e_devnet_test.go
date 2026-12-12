@@ -94,7 +94,7 @@ func TestEVMBridge_W5_BotEndToEnd(t *testing.T) {
 	if err := anvil.SetBalance(ctx, depAddr, eth(7)); err != nil {
 		t.Fatal(err)
 	}
-	_, depBlock, err := anvil.SendETH(ctx, depKey, vault, eth(6))
+	_, depBlock, err := anvil.SendETHTo(ctx, depKey, vault, eth(6), evmDID(depAddr))
 	if err != nil {
 		t.Fatalf("deposit send: %v", err)
 	}
@@ -173,10 +173,16 @@ func TestEVMBridge_W5_BotEndToEnd(t *testing.T) {
 	if err := pollUntil(ctx, 6*time.Minute, func() bool { return e.stateStr("n") == "1" && e.stateStr("d-0") == "" }); err != nil {
 		t.Fatalf("the bot never settled the withdrawal: n=%q d-0 present=%v\nbot:\n%s", e.stateStr("n"), e.stateStr("d-0") != "", botLogs())
 	}
-	if got := e.stateStr(balKey); got != afterUnmap {
-		t.Fatalf("confirmSpend changed the user's balance %s -> %s", afterUnmap, got)
+	// EVM-FEE-1: a user's own withdrawal prepays its gas at the signed maximum
+	// and gets the unused part back on the Magi balance it came from at
+	// settlement; nothing else may move the balance (at most the prepaid gas).
+	got, _ := new(big.Int).SetString(e.stateStr(balKey), 10)
+	was, _ := new(big.Int).SetString(afterUnmap, 10)
+	maxGas := new(big.Int).Mul(new(big.Int).SetUint64(queued.Gas), queued.GasFeeCap)
+	if got == nil || was == nil || got.Cmp(was) < 0 || new(big.Int).Sub(got, was).Cmp(maxGas) > 0 {
+		t.Fatalf("confirmSpend moved the user's balance %s -> %s: want only the unused gas back (0..%s wei)", afterUnmap, e.stateStr(balKey), maxGas)
 	}
-	t.Logf("(2b) PASS: the bot's confirmSpend closed nonce 0 (n=1, d-0 cleared); user balance %s unchanged", afterUnmap)
+	t.Logf("(2b) PASS: the bot's confirmSpend closed nonce 0 (n=1, d-0 cleared); %s wei of unused gas back to the user (EVM-FEE-1, prepaid at most %s)", new(big.Int).Sub(got, was), maxGas)
 }
 
 func mustKey(t *testing.T) *ecdsa.PrivateKey {

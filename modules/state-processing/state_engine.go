@@ -150,6 +150,11 @@ type StateEngine struct {
 	//First Tx of batch
 	firstTxHeight uint64
 
+	// slotCallRc is the RC user contract calls have used in slot
+	// slotCallRcSlot (0.20.0 slot call budget, slot_call_budget.go).
+	slotCallRcSlot uint64
+	slotCallRc     int64
+
 	slotStatus *SlotStatus
 
 	BlockHeight int
@@ -2909,8 +2914,23 @@ func (se *StateEngine) ExecuteBatch() {
 				boundCall.meta = lastContractMeta
 				boundCall.stateCid = lastStateCid
 			}
+			// 0.20.0 (COMPUTE-PER-BLOCK-UNBOUNDED-1): a slot's user calls share
+			// params.MAX_SLOT_CALL_RC (slot_call_budget.go). A call that finds
+			// it used fails before it runs, charged the 100 RC minimum; it
+			// takes the failed-call path below, so its output carries the
+			// reason.
+			slotBudgeted := vscTx.Type() == "call" && slotCallBudgetCounts(payer) &&
+				consensusversion.SlotCallBudgetActive(versionAt(vscTx.TxSelf().BlockHeight))
 			execOpStart := time.Now()
-			result := executeTxSafely(vscTx, se, ledgerSession, rcSession, callSession, payer)
+			var result TxResult
+			if slotBudgeted && slotCallBudgetFull(se.slotCallRcUsed(se.slotStatus.SlotHeight)) {
+				result = slotCallBudgetUsedResult()
+			} else {
+				result = executeTxSafely(vscTx, se, ledgerSession, rcSession, callSession, payer)
+				if slotBudgeted {
+					se.addSlotCallRc(se.slotStatus.SlotHeight, result.RcUsed)
+				}
+			}
 			se.profiler.Record(PhaseExecuteBatchOp(vscTx.Type()), time.Since(execOpStart))
 
 			log.Debug(
@@ -3988,6 +4008,25 @@ func (se *StateEngine) PendulumOracleEnv() map[string]interface{} {
 		m["pendulum.trusted_witness_group"] = append([]string(nil), s.TrustedWitnessGroup...)
 	}
 	return m
+}
+
+// PendulumEnvAt returns the pendulum oracle env a contract sees at the given
+// chain-active consensus version. From 0.20.0 (PendulumAprWithheldActive) the
+// HBD APR keys read 0 / false on every node: the tracker keeps a witness's APR
+// in memory from its last properties publish, so a restarted node and a
+// long-running node disagreed and a contract reading the key split the block.
+// The other keys are unchanged. The chain's call and the dry run both use it.
+func PendulumEnvAt(env map[string]interface{}, active consensusversion.Version) map[string]interface{} {
+	if env == nil || !consensusversion.PendulumAprWithheldActive(active) {
+		return env
+	}
+	out := make(map[string]interface{}, len(env))
+	for k, v := range env {
+		out[k] = v
+	}
+	out["pendulum.hbd_interest_rate_bps"] = 0
+	out["pendulum.hbd_interest_rate_ok"] = false
+	return out
 }
 
 // resolveRcHiveFreeAmount returns the network's free-RC allowance from SystemConfig,

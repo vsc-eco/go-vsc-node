@@ -128,4 +128,7 @@ const (
 	// From consensus 0.19.0: the contract module did not pass the wasm
 	// admission guard (modules/wasm/guard), so WasmEdge never loaded it.
 	WASM_GUARD_REFUSED ContractOutputError = "wasm_guard_refused"
+	// From consensus 0.20.0: the slot's user contract calls have used
+	// params.MAX_SLOT_CALL_RC, so the call did not run.
+	SLOT_CALL_BUDGET_USED ContractOutputError = "slot_call_budget_used"
 )

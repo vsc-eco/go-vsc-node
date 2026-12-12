@@ -12,7 +12,6 @@ import (
 
 	ledgerDb "vsc-node/modules/db/vsc/ledger"
 
-	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	ethCrypto "github.com/ethereum/go-ethereum/crypto"
 )
@@ -79,7 +78,8 @@ func TestRealWasm_PROOFFEE_WithdrawalsPayAlteraDepositsAreFree(t *testing.T) {
 	userKey, _ := ethCrypto.GenerateKey()
 	chain := &fakeChain{}
 	six := new(big.Int).Mul(big.NewInt(6), big.NewInt(1e18))
-	tx := chain.addTx(t, userKey, &types.DynamicFeeTx{GasTipCap: big.NewInt(1e9), GasFeeCap: big.NewInt(30e9), Gas: 21000, To: &c.vault, Value: six})
+	tx := chain.addTx(t, userKey, &types.DynamicFeeTx{GasTipCap: big.NewInt(1e9), GasFeeCap: big.NewInt(30e9), Gas: 60000, To: &c.vault, Value: six,
+		Data: []byte("deposit_to=" + rwDID(ethCrypto.PubkeyToAddress(userKey.PublicKey)))}) // EXPLICIT-1
 	rwHeaderAt(c.ct, 103, chain, rwBlockTime)
 	dep := detectedDeposit{BlockHeight: 103, TxIndex: 0, LogIndex: -1, TxHash: tx.Hash().Hex(), DepositType: "eth"}
 	if r := rwCall(c.ct, "hive:anyone", "map", buildMapPayloadFromRPC(ctx, chain.rpc(t), dep, 103)); !r.Success {
@@ -91,12 +91,8 @@ func TestRealWasm_PROOFFEE_WithdrawalsPayAlteraDepositsAreFree(t *testing.T) {
 	}
 
 	// An ERC-20 deposit of 5 USDC.
-	chain2, dep2 := erc20DepositFixture(t, c.vault, big.NewInt(5_000_000))
-	rwHeaderAt(c.ct, 101, chain2, rwBlockTime)
-	if r := rwCall(c.ct, "hive:anyone", "map", buildMapPayloadFromRPC(ctx, chain2.rpc(t), dep2, dep2.BlockHeight)); !r.Success {
-		t.Fatalf("ERC-20 map: %s: %s", r.Err, r.ErrMsg)
-	}
-	tokenUser := rwDID(common.BytesToAddress(chain2.receipts[dep2.TxIndex].Logs[0].Topics[1].Bytes()))
+	// EXPLICIT-1: an explicit (MagiDeposit) token deposit is the one credited.
+	tokenUser := rwFundUSDCExplicit(t, c.ct, c.vault, big.NewInt(5_000_000), 106)
 	if got := c.ct.StateGet(rwBridge, "a-"+tokenUser+"-usdc"); got != "5000000" || altera("usdc") != "" {
 		t.Fatalf("USDC deposit: user %q, altera %q; want 5000000 and nothing", got, altera("usdc"))
 	}
@@ -138,7 +134,8 @@ func TestRealWasm_P2_FreeTierUserMakesTheFirstWithdrawal(t *testing.T) {
 	userKey, _ := ethCrypto.GenerateKey()
 	chain := &fakeChain{}
 	six := new(big.Int).Mul(big.NewInt(6), big.NewInt(1e18))
-	tx := chain.addTx(t, userKey, &types.DynamicFeeTx{GasTipCap: big.NewInt(1e9), GasFeeCap: big.NewInt(30e9), Gas: 21000, To: &c.vault, Value: six})
+	tx := chain.addTx(t, userKey, &types.DynamicFeeTx{GasTipCap: big.NewInt(1e9), GasFeeCap: big.NewInt(30e9), Gas: 60000, To: &c.vault, Value: six,
+		Data: []byte("deposit_to=" + rwDID(ethCrypto.PubkeyToAddress(userKey.PublicKey)))}) // EXPLICIT-1
 	rwHeaderAt(c.ct, 103, chain, rwBlockTime)
 	dep := detectedDeposit{BlockHeight: 103, TxIndex: 0, LogIndex: -1, TxHash: tx.Hash().Hex(), DepositType: "eth"}
 	if r := rwCall(c.ct, "hive:anyone", "map", buildMapPayloadFromRPC(ctx, chain.rpc(t), dep, 103)); !r.Success {
