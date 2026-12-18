@@ -18,6 +18,19 @@ import (
 // deployed.
 func TestI28_UndeployedMagiDepositIsAnAlarm(t *testing.T) {
 	active, pending := healthVault, "0x00000000000000000000000000000000000000bb"
+	// all: every deposit contract of both generations deployed, but for over.
+	all := func(over map[string]string) map[string]string {
+		m := map[string]string{}
+		for _, v := range []string{active, pending} {
+			for _, dc := range depositContracts(v) {
+				m[dc] = "0x6080"
+			}
+		}
+		for k, v := range over {
+			m[k] = v
+		}
+		return m
+	}
 	for _, c := range []struct {
 		name      string
 		code      map[string]string
@@ -25,9 +38,11 @@ func TestI28_UndeployedMagiDepositIsAnAlarm(t *testing.T) {
 		wantSub   string
 	}{
 		{"neither deployed", nil, true, depositContractAddress(active)},
-		{"the pending generation's not deployed", map[string]string{depositContractAddress(active): "0x6080"}, true, depositContractAddress(pending)},
-		{"both deployed", map[string]string{depositContractAddress(active): "0x6080", depositContractAddress(pending): "0x6080"}, false, ""},
-		{"code unreadable", map[string]string{depositContractAddress(active): "error", depositContractAddress(pending): "0x6080"}, true, "cannot read the MagiDeposit's code"},
+		{"the pending generation's not deployed", all(map[string]string{depositContractAddress(pending): ""}), true, depositContractAddress(pending)},
+		{"both deployed", all(nil), false, ""},
+		{"code unreadable", all(map[string]string{depositContractAddress(active): "error"}), true, "cannot read the MagiDeposit's code"},
+		// AFFILIATE-HBD-1: a generation's MagiDepositV2 is checked like its MagiDeposit.
+		{"a MagiDepositV2 not deployed", all(map[string]string{depositContractAddressV2(pending): ""}), true, "MagiDepositV2 " + depositContractAddressV2(pending)},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			l1, _, gql, rpc := healthWorld(t, 10)

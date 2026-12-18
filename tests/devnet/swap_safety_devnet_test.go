@@ -36,6 +36,9 @@ const (
 	ssHold   = "system:refund-hold"
 )
 
+// ssLastMapTx is the map transaction of the last ssDeposit.
+var ssLastMapTx string
+
 // ssDeposit sends sats on regtest to instruction's deposit address and maps it
 // (the harness plays the mapping bot). Returns the deposit's outpoint label.
 func ssDeposit(t *testing.T, x *dex3, instruction string, sats int64) string {
@@ -84,6 +87,7 @@ func ssDeposit(t *testing.T, x *dex3, instruction string, sats int64) string {
 	if !isOK(st) {
 		t.Fatalf("map of %s: %s", instruction, st)
 	}
+	ssLastMapTx = mapTx
 	t.Logf("SS map %s -> %s (%d sats, %s:%d): %s", instruction, addr, sats, txid, vout, vfCallResult(d, ctx, 1, mapTx))
 	return txid + ":" + strconv.Itoa(vout)
 }

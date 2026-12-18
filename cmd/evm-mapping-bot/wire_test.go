@@ -14,6 +14,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -118,15 +119,22 @@ func (c *fakeChain) rpc(t *testing.T) *ethRPC {
 		case "eth_getLogs":
 			// block-level log indexes across the block, filtered by address
 			var f struct {
-				Address string    `json:"address"`
-				Topics  []*string `json:"topics"`
+				Address json.RawMessage `json:"address"` // one address or a list
+				Topics  []*string       `json:"topics"`
 			}
 			if len(req.Params) > 0 {
 				_ = json.Unmarshal(req.Params[0], &f)
 			}
+			var addrs []string
+			if json.Unmarshal(f.Address, &addrs) != nil {
+				var a string
+				if json.Unmarshal(f.Address, &a) == nil && a != "" {
+					addrs = []string{a}
+				}
+			}
 			logs := []map[string]any{}
 			match := func(l *types.Log) bool {
-				if f.Address != "" && !strings.EqualFold(f.Address, l.Address.Hex()) {
+				if len(addrs) > 0 && !slices.ContainsFunc(addrs, func(a string) bool { return strings.EqualFold(a, l.Address.Hex()) }) {
 					return false
 				}
 				for i, want := range f.Topics {

@@ -46,17 +46,43 @@ const (
 	create2DeployerHex          = "4e59b44847b379578588920ca78fbf26c0b4956c"
 	depositEventSig             = "ef519b7eb82aaf6ac376a6df2d793843ebfd593de5f1a0601d3cc6ab49ebb395" // Deposit(address,address,uint256,string)
 	maxDepositPairDistance      = 4
+
+	// MagiDepositV2 (AFFILIATE-HBD-1): MagiDeposit with a 256-byte recipient,
+	// so a swap instruction with the interface fee fits; its own CREATE2
+	// address per vault, attested apart (account-mapping deposit_code.go,
+	// l1-deposit MagiDepositV2.sol). Same Deposit event.
+	magiDepositV2CreationCodeHash = "c727ea3c5ec544dc3ba14374e751036ed061ca7bb4122ba6417d4b4f0fc6e105"
 )
+
+const magiDepositV2CreationCode = "60a060405234801561000f575f5ffd5b506040516105b23803806105b283398101604081905261002e91610066565b6001600160a01b03811661005557604051636347e7c160e11b815260040160405180910390fd5b6001600160a01b0316608052610093565b5f60208284031215610076575f5ffd5b81516001600160a01b038116811461008c575f5ffd5b9392505050565b6080516104fa6100b85f395f8181607c0152818161011a01526102ad01526104fa5ff3fe608060405260043610610033575f3560e01c8063a10d096014610037578063a26e118614610058578063fbfa77cf1461006b575b5f5ffd5b348015610042575f5ffd5b506100566100513660046103f6565b6100ba565b005b610056610066366004610459565b610280565b348015610076575f5ffd5b5061009e7f000000000000000000000000000000000000000000000000000000000000000081565b6040516001600160a01b03909116815260200160405180910390f35b825f036100da57604051631f2a200560e01b815260040160405180910390fd5b6100e4828261037f565b836001600160a01b03163b5f0361010e5760405163022e258160e11b815260040160405180910390fd5b604080513360248201527f00000000000000000000000000000000000000000000000000000000000000006001600160a01b039081166044830152606480830187905283518084039091018152608490920183526020820180516001600160e01b03166323b872dd60e01b17905291515f928392908816916101909190610498565b5f604051808303815f865af19150503d805f81146101c9576040519150601f19603f3d011682016040523d82523d5f602084013e6101ce565b606091505b509150915081158061020b575080511580159061020b57508051602014158061020b57508080602001905181019061020691906104ae565b600114155b156102295760405163022e258160e11b815260040160405180910390fd5b856001600160a01b0316336001600160a01b03167fef519b7eb82aaf6ac376a6df2d793843ebfd593de5f1a0601d3cc6ab49ebb395878787604051610270939291906104c5565b60405180910390a3505050505050565b345f036102a057604051631f2a200560e01b815260040160405180910390fd5b6102aa828261037f565b5f7f00000000000000000000000000000000000000000000000000000000000000006001600160a01b0316346040515f6040518083038185875af1925050503d805f8114610313576040519150601f19603f3d011682016040523d82523d5f602084013e610318565b606091505b505090508061033a5760405163096dc0e160e01b815260040160405180910390fd5b6040515f9033907fef519b7eb82aaf6ac376a6df2d793843ebfd593de5f1a0601d3cc6ab49ebb39590610372903490889088906104c5565b60405180910390a3505050565b8080158061038e575061010081115b156103ac576040516333d1661360e11b815260040160405180910390fd5b505050565b5f5f83601f8401126103c1575f5ffd5b50813567ffffffffffffffff8111156103d8575f5ffd5b6020830191508360208285010111156103ef575f5ffd5b9250929050565b5f5f5f5f60608587031215610409575f5ffd5b84356001600160a01b038116811461041f575f5ffd5b935060208501359250604085013567ffffffffffffffff811115610441575f5ffd5b61044d878288016103b1565b95989497509550505050565b5f5f6020838503121561046a575f5ffd5b823567ffffffffffffffff811115610480575f5ffd5b61048c858286016103b1565b90969095509350505050565b5f82518060208501845e5f920191825250919050565b5f602082840312156104be575f5ffd5b5051919050565b83815260406020820152816040820152818360608301375f818301606090810191909152601f909201601f191601019291505056"
 
 // depositContractAddress is the vault's MagiDeposit address (lowercase 0x hex):
 // CREATE2 through the deterministic deployment proxy, salt 0, init code =
 // creation code ++ abi.encode(vault).
 func depositContractAddress(vault string) string {
+	return depositContractAddressFor(vault, magiDepositCreationCode)
+}
+
+// depositContractAddressV2 is the vault's MagiDepositV2 address.
+func depositContractAddressV2(vault string) string {
+	return depositContractAddressFor(vault, magiDepositV2CreationCode)
+}
+
+// depositContracts are the vault's deposit contracts, v1 first ("" when the
+// vault is not an address).
+func depositContracts(vault string) []string {
+	if depositContractAddress(vault) == "" {
+		return nil
+	}
+	return []string{depositContractAddress(vault), depositContractAddressV2(vault)}
+}
+
+func depositContractAddressFor(vault, creationCode string) string {
 	v, err := hex.DecodeString(strings.TrimPrefix(strings.ToLower(vault), "0x"))
 	if err != nil || len(v) != 20 {
 		return ""
 	}
-	code, _ := hex.DecodeString(magiDepositCreationCode)
+	code, _ := hex.DecodeString(creationCode)
 	init := append(code, append(make([]byte, 12), v...)...)
 	proxy, _ := hex.DecodeString(create2DeployerHex)
 	buf := append([]byte{0xff}, proxy...)
@@ -101,14 +127,19 @@ func pairedTransferIdx(logs []receiptLog, i int, sender, token, vault string, am
 // keys ("txhash#perReceiptIdx") of the token Transfers that paid them, which
 // are not plain ERC-20 deposits (the bridge refuses them on that path).
 func scanContractDeposits(rpc *ethRPC, height uint64, dc, vault string) ([]detectedDeposit, map[string]bool, error) {
-	return scanContractDepositsCached(rpc, receiptCache{}, height, dc, vault)
+	return scanContractDepositsCached(rpc, receiptCache{}, height, []string{dc}, vault)
 }
 
-// scanContractDepositsCached is scanContractDeposits reading receipts through
-// the block scan's cache (SCAN-AMPLIFY-1).
-func scanContractDepositsCached(rpc *ethRPC, rcache receiptCache, height uint64, dc, vault string) ([]detectedDeposit, map[string]bool, error) {
+// scanContractDepositsCached is scanContractDeposits for the vault's deposit
+// contracts dcs (MagiDeposit and MagiDepositV2) in one eth_getLogs, reading
+// receipts through the block scan's cache (SCAN-AMPLIFY-1).
+func scanContractDepositsCached(rpc *ethRPC, rcache receiptCache, height uint64, dcs []string, vault string) ([]detectedDeposit, map[string]bool, error) {
 	paid := map[string]bool{}
-	logsData, err := logsAtRetry(rpc, fmt.Sprintf(`{"fromBlock":"0x%x","toBlock":"0x%x","address":"%s","topics":["0x%s"]}`, height, height, dc, depositEventSig), height)
+	addr, _ := json.Marshal(dcs)
+	if len(dcs) == 1 {
+		addr, _ = json.Marshal(dcs[0])
+	}
+	logsData, err := logsAtRetry(rpc, fmt.Sprintf(`{"fromBlock":"0x%x","toBlock":"0x%x","address":%s,"topics":["0x%s"]}`, height, height, addr, depositEventSig), height)
 	if err != nil {
 		return nil, nil, fmt.Errorf("eth_getLogs MagiDeposit block %d: %w", height, err)
 	}

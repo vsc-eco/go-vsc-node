@@ -67,7 +67,19 @@ func (a *Anvil) SendETHTo(ctx context.Context, key *ecdsa.PrivateKey, to ethcomm
 // attests. A second call for the same vault is a no-op returning the address.
 func DeployMagiDeposit(t *testing.T, ctx context.Context, a *Anvil, payer *ecdsa.PrivateKey, vault ethcommon.Address) ethcommon.Address {
 	t.Helper()
-	creationHex, err := os.ReadFile(evmArtifact(t, "EVM_MAGI_DEPOSIT_HEX"))
+	return deployDepositContract(t, ctx, a, payer, vault, "EVM_MAGI_DEPOSIT_HEX")
+}
+
+// DeployMagiDepositV2 is DeployMagiDeposit for MagiDepositV2 (AFFILIATE-HBD-1:
+// a 256-byte recipient), whose creation code is EVM_MAGI_DEPOSIT_V2_HEX.
+func DeployMagiDepositV2(t *testing.T, ctx context.Context, a *Anvil, payer *ecdsa.PrivateKey, vault ethcommon.Address) ethcommon.Address {
+	t.Helper()
+	return deployDepositContract(t, ctx, a, payer, vault, "EVM_MAGI_DEPOSIT_V2_HEX")
+}
+
+func deployDepositContract(t *testing.T, ctx context.Context, a *Anvil, payer *ecdsa.PrivateKey, vault ethcommon.Address, codeEnv string) ethcommon.Address {
+	t.Helper()
+	creationHex, err := os.ReadFile(evmArtifact(t, codeEnv))
 	if err != nil {
 		t.Fatal(err)
 	}
