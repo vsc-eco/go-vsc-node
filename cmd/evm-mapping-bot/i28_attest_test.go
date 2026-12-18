@@ -68,21 +68,31 @@ func TestI28_BotAttestsADeployedMagiDeposit(t *testing.T) {
 	}
 	codeHash.Store("0x" + strings.Repeat("ab", 32))
 	pass()
+	// AFFILIATE-HBD-1: MagiDeposit, then MagiDepositV2 (version 2).
 	calls := submittedCalls(t, l2)
-	if len(calls) != 1 || calls[0].Action != "attestDepositContract" {
-		t.Fatalf("want one attestDepositContract, got %+v", calls)
+	if len(calls) != 2 || calls[0].Action != "attestDepositContract" || calls[1].Action != "attestDepositContract" {
+		t.Fatalf("want attestDepositContract for v1 and v2, got %+v", calls)
 	}
-	var p struct {
+	type payload struct {
 		Gen         uint32 `json:"gen"`
 		BlockHeight uint64 `json:"block_height"`
 		Proof       string `json:"account_proof"`
+		Version     uint32 `json:"version"`
 	}
-	if err := json.Unmarshal([]byte(calls[0].Payload), &p); err != nil || p.Gen != 1 || p.BlockHeight != 120 || p.Proof == "" {
-		t.Fatalf("payload %s (%v): want gen 1 at the stored height 120 with a proof", calls[0].Payload, err)
+	for i, want := range []uint32{0, 2} {
+		var p payload
+		if err := json.Unmarshal([]byte(calls[i].Payload), &p); err != nil || p.Gen != 1 || p.BlockHeight != 120 || p.Proof == "" || p.Version != want {
+			t.Fatalf("payload %s (%v): want gen 1 at the stored height 120 with a proof, version %d", calls[i].Payload, err, want)
+		}
 	}
 	l2.set("vsc1bridge", depositAttestedKey(1), "120")
 	pass()
-	if calls := submittedCalls(t, l2); len(calls) != 1 {
-		t.Fatalf("attested again after the bridge recorded it: %d calls", len(calls))
+	if calls = submittedCalls(t, l2); len(calls) != 3 || !strings.Contains(calls[2].Payload, `"version":2`) {
+		t.Fatalf("v1 recorded: want only v2 attested again, got %+v", calls)
+	}
+	l2.set("vsc1bridge", depositV2AttestedKey(1), "120")
+	pass()
+	if calls := submittedCalls(t, l2); len(calls) != 3 {
+		t.Fatalf("attested again after the bridge recorded both: %d calls", len(calls))
 	}
 }

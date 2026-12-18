@@ -38,6 +38,10 @@ const emptyCodeHashHex = "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfa
 
 func depositAttestedKey(gen uint32) string { return "dca-" + strconv.FormatUint(uint64(gen), 10) }
 
+// depositV2AttestedKey is MagiDepositV2's (AFFILIATE-HBD-1; account-mapping
+// DepositContractV2AttestedPrefix).
+func depositV2AttestedKey(gen uint32) string { return "dca2-" + strconv.FormatUint(uint64(gen), 10) }
+
 // depositAttestCandidates are the generations whose MagiDeposit depositAddress()
 // can name: the active one and a pending one with a key, at their key address.
 func depositAttestCandidates(ctx context.Context, gql *vscGraphQL, view vaultView) []vaultGen {
@@ -136,49 +140,60 @@ func attestDepositContracts(ctx context.Context, rpc *ethRPC, gql *vscGraphQL, s
 		cp.mu.Unlock()
 	}()
 	for _, g := range depositAttestCandidates(ctx, gql, view) {
-		st, err := gql.fetchContractState(ctx, cfg.ContractID, []string{depositAttestedKey(g.Gen)})
+		keys := []string{depositAttestedKey(g.Gen), depositV2AttestedKey(g.Gen)}
+		st, err := gql.fetchContractState(ctx, cfg.ContractID, keys)
 		if err != nil {
 			unread = true
 			continue
 		}
-		if st[depositAttestedKey(g.Gen)] != "" {
-			continue
-		}
-		dc := depositContractAddress(g.Address)
-		if dc == "" {
-			continue
-		}
-		tip, err := fetchContractLastHeight(ctx, gql, cfg.ContractID)
-		if err != nil || tip == 0 {
-			unread = true
-			continue
-		}
-		codeHash, proof, err := codeHashAt(ctx, rpc, dc, tip)
-		if err != nil {
-			slog.Warn("I-28: cannot read the MagiDeposit's account at the stored height", "gen", g.Gen, "magideposit", dc, "height", tip, "err", err)
-			unread = true
-			continue
-		}
-		if codeHash == "" || codeHash == emptyCodeHashHex || codeHash == "0x0000000000000000000000000000000000000000000000000000000000000000" {
-			// Not deployed at the stored height yet (the I-28 alarm says so while
-			// it is not deployed at all); deployed and final above it: want a proof.
-			f, err := finalizedCodeBlock(ctx, rpc, dc)
-			if err != nil {
+		for _, d := range []struct {
+			version uint32
+			key     string
+			dc      string
+			name    string
+		}{
+			{1, keys[0], depositContractAddress(g.Address), "MagiDeposit"},
+			{2, keys[1], depositContractAddressV2(g.Address), "MagiDepositV2"},
+		} {
+			if st[d.key] != "" || d.dc == "" {
+				continue
+			}
+			tip, err := fetchContractLastHeight(ctx, gql, cfg.ContractID)
+			if err != nil || tip == 0 {
 				unread = true
 				continue
 			}
-			if f > tip && f > want {
-				want = f
-				slog.Info("I-28: the MagiDeposit is deployed above the stored L1 height; a proof to it is wanted so it can be attested (EVM-ATTEST-NEED-1)", "gen", g.Gen, "magideposit", dc, "stored", tip, "finalized", f)
+			codeHash, proof, err := codeHashAt(ctx, rpc, d.dc, tip)
+			if err != nil {
+				slog.Warn("I-28: cannot read the "+d.name+"'s account at the stored height", "gen", g.Gen, "magideposit", d.dc, "height", tip, "err", err)
+				unread = true
+				continue
 			}
-			continue
+			if codeHash == "" || codeHash == emptyCodeHashHex || codeHash == "0x0000000000000000000000000000000000000000000000000000000000000000" {
+				// Not deployed at the stored height yet (the I-28 alarm says so while
+				// it is not deployed at all); deployed and final above it: want a proof.
+				f, err := finalizedCodeBlock(ctx, rpc, d.dc)
+				if err != nil {
+					unread = true
+					continue
+				}
+				if f > tip && f > want {
+					want = f
+					slog.Info("I-28: the "+d.name+" is deployed above the stored L1 height; a proof to it is wanted so it can be attested (EVM-ATTEST-NEED-1)", "gen", g.Gen, "magideposit", d.dc, "stored", tip, "finalized", f)
+				}
+				continue
+			}
+			args := map[string]any{"gen": g.Gen, "block_height": proof.BlockHeight, "account_proof": proof.Proof}
+			if d.version == 2 {
+				args["version"] = 2
+			}
+			payload, _ := json.Marshal(args)
+			ret, err := vaultOp(ctx, gql, sub, cfg.ContractID, "attestDepositContract", payload)
+			if err != nil {
+				slog.Warn("I-28: attestDepositContract", "gen", g.Gen, "magideposit", d.dc, "version", d.version, "err", err)
+				continue
+			}
+			slog.Info("I-28: "+d.name+" attested; the bridge names it now", "gen", g.Gen, "magideposit", d.dc, "height", tip, "dry_run", ret)
 		}
-		payload, _ := json.Marshal(map[string]any{"gen": g.Gen, "block_height": proof.BlockHeight, "account_proof": proof.Proof})
-		ret, err := vaultOp(ctx, gql, sub, cfg.ContractID, "attestDepositContract", payload)
-		if err != nil {
-			slog.Warn("I-28: attestDepositContract", "gen", g.Gen, "magideposit", dc, "err", err)
-			continue
-		}
-		slog.Info("I-28: MagiDeposit attested; depositAddress() names it now", "gen", g.Gen, "magideposit", dc, "height", tip, "dry_run", ret)
 	}
 }
