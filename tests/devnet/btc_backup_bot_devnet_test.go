@@ -118,6 +118,10 @@ type bbEnv struct {
 	bin   string
 	n     int
 	posts sync.Map // "<bot>/<txid>" -> posted
+
+	// hold: how long a round waits at depth 2 for the bots to finish before the
+	// next header (0: 75 s). settle: how long the last round took from there.
+	hold, settle time.Duration
 }
 
 type bbBot struct {
@@ -432,15 +436,27 @@ func (x *bbEnv) round(name string, bots []*bbBot, afterPost func(), want map[str
 		_ = pollUntil(x.ctx, 4*time.Minute, done)
 		devnetSleep(60 * time.Second)
 	} else {
+		x.settle = 0
+		hold := x.hold
+		if hold == 0 {
+			hold = 75 * time.Second
+		}
+		var due time.Time
 		x.step() // the block with both transactions: depth 0
 		for depth := 1; depth <= 5; depth++ {
 			x.step()
 			// Until this depth's bot has finished, or long enough to see that no bot
 			// acts here (a call lands within about 30 s).
 			wait := 45 * time.Second
+			if depth == 2 {
+				due = time.Now()
+			}
 			if depth >= 2 && !done() {
-				_ = pollUntil(x.ctx, 75*time.Second, done)
+				_ = pollUntil(x.ctx, hold, done)
 				wait = 20 * time.Second
+			}
+			if x.settle == 0 && !due.IsZero() && done() {
+				x.settle = time.Since(due)
 			}
 			devnetSleep(wait)
 			trace = append(trace, fmt.Sprintf("depth %d: %s", depth, x.delta(before, bots)))
@@ -458,7 +474,8 @@ func (x *bbEnv) round(name string, bots []*bbBot, afterPost func(), want map[str
 		rc = append(rc, fmt.Sprintf("%s %d->%d", b.name, rc0[b.name], x.rc(b.did)))
 	}
 	received, _ := x.d.bitcoinCli(x.ctx, "getreceivedbyaddress", dest, "1")
-	if !strings.HasPrefix(received, "0.00") || received == "0.00000000" {
+	// The fee comes on top (no deduct flag): the payout is the full amount.
+	if received != fmt.Sprintf("%d.%08d", out/1e8, out%int64(1e8)) {
 		ok = false
 	}
 	x.c.rec("BB-"+strings.Fields(name)[0], name, ok, fmt.Sprintf(
