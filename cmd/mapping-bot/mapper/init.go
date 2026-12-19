@@ -52,6 +52,7 @@ type BotConfiger interface {
 	OpsApiKey() string
 	FilePath() string
 	RcLimit() uint64
+	BackupWaitBlocks() uint64
 }
 
 type Bot struct {

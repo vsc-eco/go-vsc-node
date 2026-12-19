@@ -164,6 +164,7 @@ Defined in `mapper/config.go`. Created on first run with `-init`.
 | `SignApiKey`            | string   | `""`                                             | Bearer token for `/sign` only. Grants backup Bitcoin-signing permission — keep separate from `OpsApiKey`. If empty, `/sign` returns 403. |
 | `OpsApiKey`             | string   | `""`                                             | Bearer token for `/retry` and the authenticated view of `/health`. Safe to share with a frontend or monitoring system. If empty, `/retry` returns 403 and `/health` hides failed-tx details. |
 | `RcLimit`               | uint     | `10000`                                          | Resource-credit limit attached to every submitted L2 transaction. Set higher if contract calls regularly exceed it. |
+| `BackupWaitBlocks`      | uint     | `0`                                              | `0` for the main bot. A backup bot on the same contract sets `1`, see [Running a Backup Bot](#running-a-backup-bot). Maximum `144`. |
 | `BotEthPrivKey`         | string   | auto-generated on first run                       | secp256k1 key used to sign every VSC L2 transaction (`did:pkh:eip155` caller). Persisted to `config.json` — see note below. |
 
 > **Upgrade note**: Earlier versions used a singular `ConnectedGraphQLAddr` string. On upgrade, either rename the field to `ConnectedGraphQLAddrs` and wrap the value in a list, or delete the config file and re-init.
@@ -178,9 +179,11 @@ generates a fresh key, logs the derived DID at `slog.Warn` level, and
 persists the key to `config.json`.
 
 The derived DID needs a small HBD balance on VSC L2 to pay for RCs — DIDs
-have no free allotment. Transfer ~1 HBD on VSC L2 to the logged DID before
-the bot can submit `map`/`confirmSpend` transactions. Top up when the
-balance drops.
+have no free allotment. 1 HBD gives 1,000 RC, and the bot sends nothing while
+it holds less than `RcLimit` (10,000), so the DID needs **at least 10 HBD**;
+30 to 50 HBD leaves room for several calls in a row. Transfer it on VSC L2 to
+the logged DID before the bot can submit `map`/`confirmSpend` transactions. Spent
+RC comes back over 5 days. Top up when the balance drops.
 
 ### Other Config Files
 
@@ -190,6 +193,30 @@ The bot also loads this standard VSC config file from the data directory:
 
 (The mapping bot no longer requires `identityConfig.json` or `hiveConfig.json`
 — those were needed when contract calls were broadcast via Hive custom_json.)
+
+## Running a Backup Bot
+
+Two bots can run on the same contract without risk to funds: a deposit is
+credited once and a withdrawal is paid once. But with the same settings both send
+the same call at the same moment, and both pay RC for it.
+
+Set `BackupWaitBlocks` to `1` in the backup's `config.json`. It then acts one
+block after the main bot, finds the work done and sends nothing. If the main bot
+is down, the backup does the work, about one block (8 to 25 minutes) later.
+
+- Every bot gets its own number: the main bot `0`, the first backup `1`, a second
+  backup `2`, and so on. Two bots with the same number pay twice: two backups at
+  `1` both step in at the same moment when the main bot is down.
+- Each bot has its own `BotEthPrivKey` and its own MongoDB. Never copy another
+  bot's `config.json`: two bots on one key send clashing transactions.
+- If a bot drives the vault rotation (the contract owner's), it must be the one
+  at `0`. A backup never retires a vault.
+- A bot only watches deposit instructions registered with it (`POST /`). A
+  backup covers a user's deposits only if they are registered with it too.
+
+With a wait of 1, about 1 call in 8 is still sent twice, because two Bitcoin
+blocks sometimes reach the contract close together. A wait of 2 brings that to
+about 1 in 70, and the backup then takes over later (about 18 minutes).
 
 ## Running All Chains
 

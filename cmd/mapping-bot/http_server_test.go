@@ -39,6 +39,8 @@ func (c *testBotConfig) OpsApiKey() string  { return "test-ops-key" }
 func (c *testBotConfig) FilePath() string   { return "test-config.json" }
 func (c *testBotConfig) RcLimit() uint64    { return 10000 }
 
+func (c *testBotConfig) BackupWaitBlocks() uint64 { return 0 }
+
 // noopChainClient prevents any real blockchain calls from being made.
 type noopChainClient struct {
 	posted []string

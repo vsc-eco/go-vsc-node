@@ -55,10 +55,11 @@ func (b *Bot) HandleMap(
 		return false
 	}
 
-	if lastContractHeight < b.contractHeightNeededFor(blockHeight) {
+	if lastContractHeight < b.actHeightFor(blockHeight) {
 		b.L.Info("delaying processing, block not yet deep enough in the contract",
 			"blockHeight", blockHeight, "contractHeight", lastContractHeight,
-			"confirmationsRequired", b.Chain.ConfirmationsRequired)
+			"confirmationsRequired", b.Chain.ConfirmationsRequired,
+			"backupWaitBlocks", b.BotConfig.BackupWaitBlocks())
 		return false
 	}
 
@@ -312,4 +313,18 @@ func (b *Bot) contractHeightNeededFor(h uint64) uint64 {
 		return h
 	}
 	return h + b.Chain.ConfirmationsRequired
+}
+
+// actHeightFor is the contract header height at which THIS bot acts on a deposit
+// or spend mined in block h: the contract's own depth, plus the blocks a backup
+// bot leaves to the main one (BackupWaitBlocks, BOT-TWO-RC-1). Two bots with the
+// same wait both send before either call has landed, and both pay. A backup acts
+// later: ParseBlock then finds the deposit observed and HandleConfirmations finds
+// the spend settled, so it sends nothing, unless the main bot is down.
+//
+// retireWait keeps contractHeightNeededFor: it asks whether the contract could
+// already map a block this bot has not mapped, which a backup's wait does not
+// change. Adding the wait there could retire a vault before its last deposit.
+func (b *Bot) actHeightFor(h uint64) uint64 {
+	return b.contractHeightNeededFor(h) + b.BotConfig.BackupWaitBlocks()
 }

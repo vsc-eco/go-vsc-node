@@ -104,6 +104,15 @@ func main() {
 		os.Exit(1)
 	}
 
+	// BOT-TWO-RC-1: a backup bot acts some blocks after the main one.
+	if wait := mappingBotConfig.BackupWaitBlocks(); wait > mapper.MaxBackupWaitBlocks {
+		slog.Error("BackupWaitBlocks is too large", "value", wait, "max", mapper.MaxBackupWaitBlocks)
+		os.Exit(1)
+	} else if wait > 0 {
+		slog.Info("running as a BACKUP bot: deposits and withdrawal confirmations are left to the main bot first",
+			"backupWaitBlocks", wait)
+	}
+
 	// Resolve chain configuration from CLI flags
 	// review2 LOW #117: http.DefaultClient has no timeout, so every
 	// mempool.space call could hang forever on an unresponsive endpoint.

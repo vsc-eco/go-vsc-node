@@ -25,7 +25,7 @@ import (
 // ---------------------------------------------------------------------------
 
 // testBotConfig is a minimal BotConfiger for mapper-package tests.
-type testBotConfig struct{}
+type testBotConfig struct{ backupWait uint64 }
 
 func (c *testBotConfig) ContractId() string { return "test-contract" }
 func (c *testBotConfig) HttpPort() uint16   { return 0 }
@@ -33,6 +33,8 @@ func (c *testBotConfig) SignApiKey() string { return "" }
 func (c *testBotConfig) OpsApiKey() string  { return "" }
 func (c *testBotConfig) FilePath() string   { return "" }
 func (c *testBotConfig) RcLimit() uint64    { return 10000 }
+
+func (c *testBotConfig) BackupWaitBlocks() uint64 { return c.backupWait }
 
 // newTestBotWithMocks creates a Bot wired to all mock dependencies.
 // Returns the bot and all mocks so the caller can inspect/configure them.

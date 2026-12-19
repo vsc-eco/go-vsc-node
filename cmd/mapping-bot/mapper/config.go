@@ -31,6 +31,11 @@ type mappingBotConfig struct {
 	// the bot submits. The VSC node rejects the transaction if the caller's RC
 	// balance is below this value, so set it high enough for your contract calls.
 	RcLimit uint64
+	// BackupWaitBlocks makes this bot a backup for another one on the same
+	// contract: it acts on a deposit or a confirmed withdrawal this many blocks
+	// later than the contract allows, so it finds the main bot's call already
+	// landed and pays no RC for a second one. 0 (default) = the main bot.
+	BackupWaitBlocks uint64
 	// BotEthPrivKey is a hex-encoded secp256k1 private key used to sign
 	// VSC L2 transactions (did:pkh:eip155 caller). It is auto-generated on
 	// first run; the derived DID must be funded with HBD to pay for RCs.
@@ -77,6 +82,14 @@ func (c *mappingBotConfigStruct) RcLimit() uint64 {
 		return v
 	}
 	return 10000
+}
+
+// MaxBackupWaitBlocks is the largest BackupWaitBlocks the bot starts with (about
+// a day of Bitcoin blocks; the contract keeps 4,608 headers to prove against).
+const MaxBackupWaitBlocks = 144
+
+func (c *mappingBotConfigStruct) BackupWaitBlocks() uint64 {
+	return c.Get().BackupWaitBlocks
 }
 
 func (c *mappingBotConfigStruct) SetHttpPort(port uint16) {
