@@ -142,10 +142,20 @@ func (b *Bot) HandleConfirmations() {
 		return
 	}
 
+	// BOT-API-PACE-1: a sent tx's Bitcoin status only changes when a block
+	// arrives, so it is read once per tip, not on every pass (the testnet bot
+	// read 10 stuck payouts every 10 seconds and got rate-limited). One tip
+	// read replaces a read per tx.
+	tip, tipErr := b.Chain.Client.GetTipHeight()
+	if tipErr != nil {
+		b.L.Debug("cannot read the Bitcoin tip; reusing the last status of each sent tx", "error", tipErr)
+	}
+	b.forgetTxChecks(sentTxs)
+
 	for _, dbTx := range sentTxs {
 		txId := dbTx.TxID
 
-		details, err := b.Chain.Client.GetTxDetails(txId)
+		details, err := b.txDetailsAt(txId, tip, tipErr == nil)
 		if err != nil {
 			b.L.Debug("failed to check tx details", "txId", txId, "error", err)
 			continue
@@ -455,6 +465,58 @@ var (
 
 // warnUnprovableOnce reports whether this is the first time txId was skipped as
 // unprovable, so the operator gets one warning per tx rather than one per cycle.
+// txCheck is a sent tx's Bitcoin status and the tip height it was read at.
+type txCheck struct {
+	tip     uint64
+	details chain.TxConfirmationDetails
+}
+
+// txDetailsAt returns txId's Bitcoin status, read from the chain API at most
+// once per tip height (BOT-API-PACE-1). A tx can only confirm, or move, when a
+// block arrives, and confirmSpend waits for the contract's depth on top, so a
+// status read earlier at the same tip is as good as a new one. When the tip
+// could not be read, the last status read is reused, and a tx never read is
+// read now.
+func (b *Bot) txDetailsAt(txId string, tip uint64, tipKnown bool) (chain.TxConfirmationDetails, error) {
+	b.txCheckMu.Lock()
+	c, ok := b.txChecks[txId]
+	b.txCheckMu.Unlock()
+	if ok && (!tipKnown || c.tip == tip) {
+		return c.details, nil
+	}
+	details, err := b.Chain.Client.GetTxDetails(txId)
+	if err != nil {
+		return details, err
+	}
+	if tipKnown {
+		b.txCheckMu.Lock()
+		if b.txChecks == nil {
+			b.txChecks = make(map[string]txCheck)
+		}
+		b.txChecks[txId] = txCheck{tip: tip, details: details}
+		b.txCheckMu.Unlock()
+	}
+	return details, nil
+}
+
+// forgetTxChecks drops the remembered status of txs that are no longer sent.
+func (b *Bot) forgetTxChecks(sent []database.Transaction) {
+	b.txCheckMu.Lock()
+	defer b.txCheckMu.Unlock()
+	if len(b.txChecks) == 0 {
+		return
+	}
+	keep := make(map[string]bool, len(sent))
+	for _, tx := range sent {
+		keep[tx.TxID] = true
+	}
+	for id := range b.txChecks {
+		if !keep[id] {
+			delete(b.txChecks, id)
+		}
+	}
+}
+
 func warnUnprovableOnce(txId string) bool {
 	unprovableMu.Lock()
 	defer unprovableMu.Unlock()

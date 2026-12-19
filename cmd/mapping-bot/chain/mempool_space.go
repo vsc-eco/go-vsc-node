@@ -8,8 +8,11 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // MempoolSpaceClient implements BlockchainClient using the mempool.space REST API.
@@ -23,11 +26,38 @@ import (
 // not answer (network error, HTTP 5xx or 429) fails over to the next. Any
 // other answer, 404 included, stands, as the EVM bot fails over only when an
 // endpoint does not answer.
+//
+// BOT-API-PACE-1 (mempool.space rate-limited the bots again on 19.12): an
+// endpoint that answers 429 is not asked again until its pause ends. The pause
+// is the Retry-After the endpoint gives (at most maxRetryAfter), or else
+// minPause, doubling on each 429 in a row up to maxPause. A call made while
+// every endpoint is paused fails at once without a request. Before this, a
+// rate-limited bot kept asking at the same pace, which is how a rate limit
+// turns into a ban.
 type MempoolSpaceClient struct {
 	baseURLs []string
 	start    atomic.Int64
 	client   *http.Client
+
+	pauseMu sync.Mutex
+	pauses  []endpointPause  // one per base URL
+	now     func() time.Time // time.Now; tests replace it
 }
+
+type endpointPause struct {
+	until time.Time
+	last  time.Duration // the last pause without a Retry-After; 0 after an answer
+}
+
+const (
+	minPause      = time.Minute
+	maxPause      = 15 * time.Minute
+	maxRetryAfter = time.Hour
+)
+
+// ErrChainAPIPaused is returned, without a request, while every endpoint is in
+// its 429 pause.
+var ErrChainAPIPaused = errors.New("chain API paused after HTTP 429")
 
 func NewMempoolSpaceClient(httpClient *http.Client, baseURL string) *MempoolSpaceClient {
 	return &MempoolSpaceClient{baseURLs: []string{baseURL}, client: httpClient}
@@ -43,9 +73,98 @@ func (m *MempoolSpaceClient) SetBaseURLs(urls []string) {
 		}
 	}
 	if len(out) > 0 {
+		m.pauseMu.Lock()
 		m.baseURLs = out
+		m.pauses = nil
+		m.pauseMu.Unlock()
 		m.start.Store(0)
 	}
+}
+
+func (m *MempoolSpaceClient) clock() time.Time {
+	if m.now != nil {
+		return m.now()
+	}
+	return time.Now()
+}
+
+// pausedUntil reports when endpoint i may be asked again (zero: now).
+func (m *MempoolSpaceClient) pausedUntil(i int) time.Time {
+	m.pauseMu.Lock()
+	defer m.pauseMu.Unlock()
+	if i < len(m.pauses) {
+		return m.pauses[i].until
+	}
+	return time.Time{}
+}
+
+// pause starts endpoint i's pause after a 429 and returns its length.
+func (m *MempoolSpaceClient) pause(i int, resp *http.Response) time.Duration {
+	m.pauseMu.Lock()
+	defer m.pauseMu.Unlock()
+	for len(m.pauses) < len(m.baseURLs) {
+		m.pauses = append(m.pauses, endpointPause{})
+	}
+	p := &m.pauses[i]
+	d := retryAfter(resp, m.clock())
+	if d <= 0 {
+		d = minPause
+		if p.last > 0 {
+			d = min(2*p.last, maxPause)
+		}
+		p.last = d
+	}
+	p.until = m.clock().Add(d)
+	return d
+}
+
+// answered ends endpoint i's run of 429s.
+func (m *MempoolSpaceClient) answered(i int) {
+	m.pauseMu.Lock()
+	defer m.pauseMu.Unlock()
+	if i < len(m.pauses) {
+		m.pauses[i] = endpointPause{}
+	}
+}
+
+// RateLimitedUntil is when the first endpoint comes out of its 429 pause, or
+// zero when at least one endpoint may be asked now. The /health page shows it.
+func (m *MempoolSpaceClient) RateLimitedUntil() time.Time {
+	m.pauseMu.Lock()
+	defer m.pauseMu.Unlock()
+	now := m.clock()
+	var first time.Time
+	for i := range m.baseURLs {
+		if i >= len(m.pauses) || !m.pauses[i].until.After(now) {
+			return time.Time{}
+		}
+		if first.IsZero() || m.pauses[i].until.Before(first) {
+			first = m.pauses[i].until
+		}
+	}
+	return first
+}
+
+// retryAfter reads a Retry-After header (seconds or an HTTP date), capped at
+// maxRetryAfter; 0 when there is none.
+func retryAfter(resp *http.Response, now time.Time) time.Duration {
+	if resp == nil {
+		return 0
+	}
+	v := strings.TrimSpace(resp.Header.Get("Retry-After"))
+	if v == "" {
+		return 0
+	}
+	var d time.Duration
+	if secs, err := strconv.Atoi(v); err == nil {
+		d = time.Duration(secs) * time.Second
+	} else if t, err := http.ParseTime(v); err == nil {
+		d = t.Sub(now)
+	}
+	if d <= 0 {
+		return 0
+	}
+	return min(d, maxRetryAfter)
 }
 
 // BaseURLs returns the endpoints in use.
@@ -59,18 +178,28 @@ func (m *MempoolSpaceClient) do(build func(base string) (*http.Request, error)) 
 	n := len(m.baseURLs)
 	for k := 0; k < n; k++ {
 		i := (first + k) % n
+		if until := m.pausedUntil(i); until.After(m.clock()) {
+			lastErr = fmt.Errorf("%w (endpoint %d, until %s)", ErrChainAPIPaused, i, until.UTC().Format(time.RFC3339))
+			continue
+		}
 		req, err := build(m.baseURLs[i])
 		if err != nil {
 			return nil, err
 		}
 		resp, err := m.client.Do(req)
 		if err == nil && resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
+			m.answered(i)
 			if i != first {
 				m.start.Store(int64(i))
 			}
 			return resp, nil
 		}
 		if err == nil {
+			if resp.StatusCode == http.StatusTooManyRequests {
+				d := m.pause(i, resp)
+				slog.Warn("BOT-API-PACE-1: chain API answered 429; not asking this endpoint again until the pause ends",
+					"endpoint", i, "pause", d.String())
+			}
 			err = fmt.Errorf("API returned status %d", resp.StatusCode)
 			resp.Body.Close()
 		}

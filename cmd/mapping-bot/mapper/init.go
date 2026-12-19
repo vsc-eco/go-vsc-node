@@ -105,6 +105,11 @@ type Bot struct {
 	lastL2Nonce uint64
 	lastL2At    time.Time // zero: none yet
 
+	// BOT-API-PACE-1: each sent tx's Bitcoin status and the tip it was read at
+	// (unmapping.go txDetailsAt). Guarded by txCheckMu.
+	txCheckMu sync.Mutex
+	txChecks  map[string]txCheck
+
 	// L2 submission identity — secp256k1 key + derived did:pkh:eip155 DID.
 	botEthKey *ecdsa.PrivateKey
 	botEthDID dids.EthDID

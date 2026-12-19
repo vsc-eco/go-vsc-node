@@ -300,6 +300,36 @@ func TestHealthHandler(t *testing.T) {
 	assert.Equal(t, "starting", resp.Status)
 }
 
+// BOT-API-PACE-1: while the chain API is in its 429 pause, /health says so.
+func TestHealthHandler_ShowsTheChainAPIPause(t *testing.T) {
+	db := setupTestDatabase(t)
+	bot := newTestBot(t, db)
+	limited := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	t.Cleanup(limited.Close)
+	client := chain.NewMempoolSpaceClient(limited.Client(), limited.URL)
+	bot.Chain.Client = client
+
+	health := func() healthResponse {
+		req, err := http.NewRequest(http.MethodGet, "/health", nil)
+		require.NoError(t, err)
+		w := httptest.NewRecorder()
+		healthHandler(bot).ServeHTTP(w, req)
+		var resp healthResponse
+		require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+		return resp
+	}
+	assert.Empty(t, health().Issues, "no 429 yet")
+
+	_, err := client.GetTipHeight()
+	require.Error(t, err)
+	resp := health()
+	assert.Equal(t, "unhealthy", resp.Status)
+	require.Len(t, resp.Issues, 1)
+	assert.Contains(t, resp.Issues[0], "chain API rate-limited (HTTP 429), paused until ")
+}
+
 // --- helpers ---
 
 func jsonRequest(t *testing.T, method, path string, body any) *http.Request {

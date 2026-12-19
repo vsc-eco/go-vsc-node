@@ -68,6 +68,9 @@ Transaction details in `failedVscTxs` are gated by `OpsApiKey` (the same token `
 - Transactions broadcast but unconfirmed
 - Signature hashes waiting on TSS
 - One or more VSC transactions in the persisted failed store
+- The chain API answered HTTP 429 and the bot is pausing it (`"chain API rate-limited (HTTP 429), paused until ..."`)
+
+**Chain API pace.** When the chain API answers 429 the bot does not ask that endpoint again until the pause ends: the endpoint's `Retry-After` if it sends one (at most 1 hour), otherwise 1 minute, doubling on each 429 in a row up to 15 minutes. With a second endpoint in `-chain-api` it uses that one meanwhile. A broadcast Bitcoin transaction's status is read once per Bitcoin block, not on every loop.
 
 ---
 

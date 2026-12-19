@@ -653,6 +653,10 @@ type mockChainClient struct {
 	txDetails   map[string]chain.TxConfirmationDetails
 	addressTxs  map[string][]chain.TxHistoryEntry
 	postTxErr   error
+	// BOT-API-PACE-1: how often the tip and a tx's status were read.
+	tipCalls    int
+	detailCalls int
+	tipErr      error
 }
 
 func newMockChainClient() *mockChainClient {
@@ -701,7 +705,8 @@ func (m *mockChainClient) GetBlockHashAtHeight(height uint64) (string, int, erro
 func (m *mockChainClient) GetTipHeight() (uint64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.tipHeight, nil
+	m.tipCalls++
+	return m.tipHeight, m.tipErr
 }
 
 func (m *mockChainClient) GetTxStatus(txid string) (bool, error) {
@@ -713,5 +718,6 @@ func (m *mockChainClient) GetTxStatus(txid string) (bool, error) {
 func (m *mockChainClient) GetTxDetails(txid string) (chain.TxConfirmationDetails, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.detailCalls++
 	return m.txDetails[txid], nil
 }

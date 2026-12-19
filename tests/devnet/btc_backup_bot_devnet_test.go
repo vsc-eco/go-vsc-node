@@ -122,6 +122,11 @@ type bbEnv struct {
 	// hold: how long a round waits at depth 2 for the bots to finish before the
 	// next header (0: 75 s). settle: how long the last round took from there.
 	hold, settle time.Duration
+
+	// A counter and a 429 switch in front of each bot's Bitcoin API
+	// (btc_bot_api_pace_ab_devnet_test.go); open unless a test closes it.
+	gatesMu sync.Mutex
+	gates   map[string]*bbGate
 }
 
 type bbBot struct {
@@ -167,7 +172,7 @@ func (x *bbEnv) newBot(name string, wait uint64, node int) *bbBot {
 	b := &bbBot{x: x, name: name, wait: wait, node: node, dir: x.t.TempDir(), port: port,
 		key: hex.EncodeToString(ethCrypto.FromECDSA(priv)),
 		did: "did:pkh:eip155:1:" + ethCrypto.PubkeyToAddress(priv.PublicKey).Hex()}
-	b.api = httptest.NewServer(x.esplora(name))
+	b.api = httptest.NewServer(x.gate(name).wrap(x.esplora(name)))
 	x.t.Cleanup(func() { b.stop(); b.api.Close() })
 	b.writeConfig()
 	raw, _ := json.Marshal(map[string]any{"DbURI": x.d.MongoURI(), "DbName": "bb-" + name})

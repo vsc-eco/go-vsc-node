@@ -156,6 +156,16 @@ func healthHandler(bot *mapper.Bot) http.HandlerFunc {
 			issues = append(issues, fmt.Sprintf("%d VSC transaction(s) failed", len(failedTxs)))
 		}
 
+		// BOT-API-PACE-1: a chain API in its 429 pause shows here, so a rate limit
+		// can be seen from outside, without the bot's log.
+		if bot.Chain != nil {
+			if rl, ok := bot.Chain.Client.(interface{ RateLimitedUntil() time.Time }); ok {
+				if until := rl.RateLimitedUntil(); !until.IsZero() {
+					issues = append(issues, "chain API rate-limited (HTTP 429), paused until "+until.UTC().Format(time.RFC3339))
+				}
+			}
+		}
+
 		// B8: the vault keys' expiry (D7), from the bot's last hourly check.
 		issues = append(issues, bot.CachedKeyExpiryIssues()...)
 		// BOT-DEADLETTER-PURGE-STUCK-1: failed maps near or past their purge.
