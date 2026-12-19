@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"vsc-node/lib/dids"
 	"vsc-node/modules/db/vsc/contracts"
@@ -29,6 +30,32 @@ var errRcBoostAtCeiling = errors.New("the map already declared the most a map ma
 // no signing key is configured.
 var errBotEthKeyMissing = errors.New("L2 signing key not configured for this bot")
 
+// l2PendingGrace: how long the bot's last submission may stay out of a block
+// before the bot starts again from the account nonce: by then it is taken as
+// lost. A call normally lands within a minute, and HandleConfirmations sends a
+// lost one again after its two-minute pass, which must reuse the lost nonce and
+// not stack behind it.
+const l2PendingGrace = 90 * time.Second
+
+// nextL2Nonce is the nonce of the bot's next submission.
+//
+// BOT-NONCE-CLASH-1 (devnet 12-19): the account nonce counts only transactions a
+// block has included, so a deposit and a withdrawal confirmation that came due in
+// the same block both took it. The pool keeps one and drops the other; the bot
+// waited two minutes for the dropped one before it sent it again. While the last
+// submission is not included yet, the next one takes the nonce after it, as in
+// the EVM bot (B-R1).
+func (b *Bot) nextL2Nonce(ctx context.Context, did string) (uint64, error) {
+	confirmed, err := b.gql().FetchAccountNonce(ctx, did)
+	if err != nil {
+		return 0, err
+	}
+	if !b.lastL2At.IsZero() && confirmed <= b.lastL2Nonce && time.Since(b.lastL2At) < l2PendingGrace {
+		return b.lastL2Nonce + 1, nil
+	}
+	return confirmed, nil
+}
+
 // callContractL2 submits a vsc.call contract invocation through the VSC L2
 // transaction pool using the bot's did:pkh:eip155 identity.
 //
@@ -50,7 +77,7 @@ func (b *Bot) callContractL2(
 	b.l2SubmitMu.Lock()
 	defer b.l2SubmitMu.Unlock()
 
-	nonce, err := b.gql().FetchAccountNonce(ctx, did.String())
+	nonce, err := b.nextL2Nonce(ctx, did.String())
 	if err != nil {
 		return "", fmt.Errorf("fetch L2 nonce: %w", err)
 	}
@@ -150,6 +177,7 @@ func (b *Bot) callContractL2(
 	if err != nil {
 		return "", fmt.Errorf("broadcast L2 tx: %w", err)
 	}
+	b.lastL2Nonce, b.lastL2At = nonce, time.Now()
 
 	b.L.Info("L2 tx broadcast",
 		"id", txID,

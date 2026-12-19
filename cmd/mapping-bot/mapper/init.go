@@ -100,6 +100,11 @@ type Bot struct {
 	// node observes our submissions in monotonic nonce order.
 	l2SubmitMu sync.Mutex
 
+	// BOT-NONCE-CLASH-1: the bot's last accepted submission, see nextL2Nonce.
+	// Guarded by l2SubmitMu.
+	lastL2Nonce uint64
+	lastL2At    time.Time // zero: none yet
+
 	// L2 submission identity — secp256k1 key + derived did:pkh:eip155 DID.
 	botEthKey *ecdsa.PrivateKey
 	botEthDID dids.EthDID
