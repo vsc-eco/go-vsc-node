@@ -66,7 +66,7 @@ func NewLTCTestnet(httpClient *http.Client) *ChainConfig {
 		Parser:               &BTCBlockParser{Params: params},
 		AddressGen:           &BTCAddressGenerator{Params: params, BackupCSVBlocks: 2},
 		BlockInterval:        150 * time.Second,
-		SleepInterval:        10 * time.Second,
+		SleepInterval:        time.Minute,
 		DropHeightDiff:       17280,
 		HistoricalTxLookback: 4032,
 		ChainParams:          params,

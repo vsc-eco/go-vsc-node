@@ -64,7 +64,7 @@ func NewDOGETestnet(httpClient *http.Client) *ChainConfig {
 		Parser:               &BTCBlockParser{Params: params},
 		AddressGen:           &BTCAddressGenerator{Params: params, BackupCSVBlocks: 2},
 		BlockInterval:        time.Minute,
-		SleepInterval:        10 * time.Second,
+		SleepInterval:        time.Minute,
 		DropHeightDiff:       43200,
 		HistoricalTxLookback: 10080,
 		ChainParams:          params,

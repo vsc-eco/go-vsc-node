@@ -49,7 +49,7 @@ func NewBCHTestnet(httpClient *http.Client) *ChainConfig {
 		Parser:               &BTCBlockParser{Params: params},
 		AddressGen:           &BTCAddressGenerator{Params: params, BackupCSVBlocks: 2},
 		BlockInterval:        10 * time.Minute,
-		SleepInterval:        10 * time.Second,
+		SleepInterval:        time.Minute,
 		DropHeightDiff:       4320,
 		HistoricalTxLookback: 1080,
 		ChainParams:          params,
