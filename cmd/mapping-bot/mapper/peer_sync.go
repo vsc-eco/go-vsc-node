@@ -181,9 +181,19 @@ func (b *Bot) pullPeer(ctx context.Context, p PeerBot, since time.Time) (time.Ti
 	for _, instr := range parsed.Instructions {
 		// A peer is not trusted to have validated: the same check the public
 		// request endpoint applies, so a peer cannot make this instance derive
-		// addresses for junk.
-		if err := ValidateInstruction(instr, mainnet, chainParams); err != nil {
+		// addresses for junk. It must be the SAME check, contract and all:
+		// ValidateInstruction (senderRefunds false) demands a refund_to that the
+		// BTC mapping contract does not, because that contract proves the sending
+		// address itself (SENDER-REFUND-1). Validating a pull more strictly than
+		// POST / made a standby silently refuse the very swap instructions its own
+		// endpoint accepts - the deposits it exists to cover.
+		if err := ValidateInstructionFor(instr, mainnet, chainParams, b.ProvesSenders()); err != nil {
 			rejected++
+			// Named, not just counted: a rejection here is a deposit this
+			// instance will NOT be able to map, so an operator has to be able to
+			// see which one and why.
+			b.L.Warn("refused a peer's deposit instruction; this instance cannot map a deposit to it",
+				"peer", p.Url, "instruction", instr, "err", err)
 			continue
 		}
 		created, err := b.TouchInstruction(storeCtx, instr)

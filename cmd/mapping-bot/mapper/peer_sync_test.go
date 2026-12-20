@@ -197,3 +197,46 @@ func TestListInstructionsSince(t *testing.T) {
 	assert.Equal(t, []string{"deposit_to=hive:dave"}, resp.Instructions)
 	assert.False(t, resp.AsOf.IsZero())
 }
+
+// A pull must apply the SAME validity check as the bot's own POST /, contract and
+// all. The BTC mapping contract proves the sending address itself
+// (SENDER-REFUND-1), so refund_to is optional there — and a standby that
+// validated a pull with the stricter ValidateInstruction silently refused every
+// such swap instruction, i.e. exactly the deposits it exists to cover. Caught
+// against milo's live testnet bot on 2026-12-20: 3 instructions served, 1 refused.
+func TestPullPeer_AppliesTheSameRuleAsThePublicEndpoint(t *testing.T) {
+	// The real instruction that exposed this, plus one that is junk either way.
+	swapWithoutRefund := "swap_to=hive%3Atibfox&swap_asset_out=hbd&min_amount_out=12381"
+	peer := newFakePeer(t, "peer-token", []string{
+		swapWithoutRefund,
+		"deposit_to=not a vsc address",
+	})
+
+	t.Run("a contract that proves senders needs no refund_to", func(t *testing.T) {
+		bot, instr := botWithPeers([]PeerBot{{Url: peer.srv.URL, ApiKey: "peer-token"}}, "")
+		bot.senderProbe.ok = true // as if proveSender answered
+		bot.senderProbe.checked = time.Now()
+		require.True(t, bot.ProvesSenders())
+
+		_, err := bot.pullPeer(context.Background(), PeerBot{Url: peer.srv.URL, ApiKey: "peer-token"}, time.Time{})
+		require.NoError(t, err)
+
+		watched, err := instr.ListSince(context.Background(), time.Time{})
+		require.NoError(t, err)
+		assert.Equal(t, []string{swapWithoutRefund}, watched,
+			"the swap POST / would have accepted is watched; the junk is still refused")
+	})
+
+	t.Run("a contract that does not still requires refund_to", func(t *testing.T) {
+		bot, instr := botWithPeers([]PeerBot{{Url: peer.srv.URL, ApiKey: "peer-token"}}, "")
+		bot.senderProbe.checked = time.Now() // probed, answered no
+		require.False(t, bot.ProvesSenders())
+
+		_, err := bot.pullPeer(context.Background(), PeerBot{Url: peer.srv.URL, ApiKey: "peer-token"}, time.Time{})
+		require.NoError(t, err)
+
+		watched, err := instr.ListSince(context.Background(), time.Time{})
+		require.NoError(t, err)
+		assert.Empty(t, watched, "without proveSender a swap really does need refund_to")
+	})
+}
