@@ -55,10 +55,11 @@ func (b *Bot) HandleMap(
 		return false
 	}
 
-	if lastContractHeight < b.contractHeightNeededFor(blockHeight) {
+	if lastContractHeight < b.contractHeightNeededToAct(blockHeight) {
 		b.L.Info("delaying processing, block not yet deep enough in the contract",
 			"blockHeight", blockHeight, "contractHeight", lastContractHeight,
-			"confirmationsRequired", b.Chain.ConfirmationsRequired)
+			"confirmationsRequired", b.Chain.ConfirmationsRequired,
+			"standbyDelayBlocks", b.standbyDelay())
 		return false
 	}
 
@@ -255,10 +256,11 @@ func (b *Bot) HandleExistingTxs(chainAddress string) {
 				"blockHash", blockHash, "blockHeight", blockHeight, "pruneFloor", pruneFloor)
 			continue
 		}
-		if depthKnown && contractHeight < b.contractHeightNeededFor(blockHeight) {
+		if depthKnown && contractHeight < b.contractHeightNeededToAct(blockHeight) {
 			b.L.Info("historical tx scan: block not yet deep enough in the contract; left to the main loop",
 				"blockHeight", blockHeight, "contractHeight", contractHeight,
-				"confirmationsRequired", b.Chain.ConfirmationsRequired)
+				"confirmationsRequired", b.Chain.ConfirmationsRequired,
+				"standbyDelayBlocks", b.standbyDelay())
 			continue
 		}
 		blockBytes, err := b.Chain.Client.GetRawBlock(blockHash)
@@ -355,4 +357,40 @@ func (b *Bot) contractHeightNeededFor(h uint64) uint64 {
 		return h
 	}
 	return h + b.Chain.ConfirmationsRequired
+}
+
+// standbyDelay is this instance's StandbyDelayBlocks, 0 when unconfigured.
+func (b *Bot) standbyDelay() uint64 {
+	if b.BotConfig == nil {
+		return 0
+	}
+	return b.BotConfig.StandbyDelayBlocks()
+}
+
+// contractHeightNeededToAct is contractHeightNeededFor plus this instance's
+// StandbyDelayBlocks: the contract height at which THIS bot acts on block h.
+//
+// BOT-STANDBY-2: the delay used to be counted from the CHAIN TIP, in main.go,
+// while every action waits on the CONTRACT height. The contract's headers come
+// from the chain, so its height can never exceed the tip: once
+// contractHeight >= h + ConfirmationsRequired the tip is already past
+// h + ConfirmationsRequired too, and any delay at or below ConfirmationsRequired
+// (4 on mainnet, 2 on testnet - and the README recommended 1) was satisfied
+// before the depth gate ever opened. The standby then acted in the same moment as
+// the primary and paid RC racing it. Measured on testnet 2026-12-20: a standby
+// configured with StandbyDelayBlocks 1 logged ZERO holds and 165 depth waits.
+//
+// Counting the delay in contract depth instead makes the order deterministic: the
+// primary acts at h + ConfirmationsRequired, a standby at 1 acts a full block
+// later, by which time it finds the deposit observed (ParseBlock) or the spend
+// settled and submits nothing at all. Two standbys want different numbers (1, 2).
+//
+// The vault-rotation driver keeps the plain depth: those ops are owner-only, so
+// at most one instance can run them and there is no race to lose.
+func (b *Bot) contractHeightNeededToAct(h uint64) uint64 {
+	needed := b.contractHeightNeededFor(h)
+	if b.BotConfig == nil {
+		return needed
+	}
+	return needed + b.BotConfig.StandbyDelayBlocks()
 }

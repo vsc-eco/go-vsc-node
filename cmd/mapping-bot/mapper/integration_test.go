@@ -799,3 +799,60 @@ func TestHandleExistingTxs_AnUnreadableHeightStillMaps(t *testing.T) {
 	bot.HandleExistingTxs("tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx")
 	assert.Len(t, caller.getCalls(), 1, "mapped anyway: losing it would be worse than one refused map")
 }
+
+// standbyBotConfig is testBotConfig with a StandbyDelayBlocks that is not zero.
+type standbyBotConfig struct {
+	testBotConfig
+	delay uint64
+}
+
+func (c *standbyBotConfig) StandbyDelayBlocks() uint64 { return c.delay }
+
+// BOT-STANDBY-2: the delay has to be counted in CONTRACT depth, because that is
+// what every action waits on. Counted from the chain tip it never fired at all:
+// the contract's headers come from the chain, so contractHeight >= h + C already
+// implies tip >= h + C, and any delay <= C (4 mainnet, 2 testnet, README said 1)
+// was spent before the depth gate opened. A standby then mapped in the same
+// moment as the primary and paid RC racing it.
+func TestStandbyDelayIsCountedInContractDepth(t *testing.T) {
+	primary, _, _, _, _, _ := newTestBotWithMocks()
+	primary.Chain.ConfirmationsRequired = 4 // as mainnet is
+
+	standby, _, _, _, _, _ := newTestBotWithMocks()
+	standby.Chain.ConfirmationsRequired = 4
+	standby.BotConfig = &standbyBotConfig{delay: 1}
+
+	assert.Equal(t, uint64(104), primary.contractHeightNeededToAct(100),
+		"the primary acts at the plain confirmation depth")
+	assert.Equal(t, uint64(105), standby.contractHeightNeededToAct(100),
+		"a standby at 1 acts a full contract block later")
+	assert.Equal(t, uint64(104), standby.contractHeightNeededFor(100),
+		"the plain depth is unchanged, for the owner-only rotation driver")
+
+	two := &standbyBotConfig{delay: 2}
+	standby.BotConfig = two
+	assert.Equal(t, uint64(106), standby.contractHeightNeededToAct(100),
+		"a second standby is ordered behind the first")
+}
+
+// The regression itself: at the height the primary acts on, a standby must not.
+func TestHandleMap_AStandbyWaitsOneBlockPastThePrimary(t *testing.T) {
+	bot, gql, caller, _, addr, _ := newTestBotWithMocks()
+	bot.Chain.ConfirmationsRequired = 2
+	bot.BotConfig = &standbyBotConfig{delay: 1}
+	gql.txStatuses = map[string]string{"mock-tx-id": "CONFIRMED"}
+
+	depositAddr := "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx"
+	addr.instructions[depositAddr] = "deposit_to=hive:testuser"
+	blockBytes := buildTestBlock(t, depositAddr, &chaincfg.TestNet4Params)
+
+	gql.lastHeight = "102" // exactly the primary's threshold for block 100
+	assert.False(t, bot.HandleMap(blockBytes, 100), "the block is kept, not mapped")
+	assert.Empty(t, caller.getCalls(), "the standby does not race the primary here")
+
+	gql.lastHeight = "103" // one deeper: the primary has had its turn
+	require.True(t, bot.HandleMap(blockBytes, 100))
+	calls := caller.getCalls()
+	require.Len(t, calls, 1)
+	assert.Equal(t, "map", calls[0].Action)
+}
