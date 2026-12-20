@@ -207,6 +207,16 @@ func main() {
 			if err != nil {
 				bot.L.Error("error deleting old sent transactions", "err", err)
 			}
+			// BOT-PENDING-STALE-1: the per-cycle reconcile (mapper.reconcilePending)
+			// drops a pending spend as soon as the contract stops listing it. This is
+			// the backstop for one whose txid the contract never listed again while
+			// the spend set was unreadable — otherwise it counts towards
+			// /health pendingUnsigned forever.
+			if n, err := db.State.DeleteOldPendingTransactions(ctx, 7*24*time.Hour); err != nil {
+				bot.L.Error("error deleting old pending transactions", "err", err)
+			} else if n > 0 {
+				bot.L.Info("deleted pending spends older than 7 days", "count", n)
+			}
 			lastClear = time.Now()
 		}
 
