@@ -735,3 +735,67 @@ func TestHandleConfirmations_MultipleTransactions(t *testing.T) {
 	assert.Equal(t, database.TxStateSent, state.txs["txB"].State)
 	state.mu.Unlock()
 }
+
+// historicalScanWorld is TestHandleExistingTxs_MapsHistoricalForNewAddress's setup:
+// one confirmed deposit in block 100 at a freshly known address.
+func historicalScanWorld(t *testing.T) (*Bot, *mockGraphQL, *mockContractCaller) {
+	t.Helper()
+	bot, gql, caller, _, addr, chainClient := newTestBotWithMocks()
+	gql.txStatuses = map[string]string{"mock-tx-id": "CONFIRMED"}
+	bot.Chain.ConfirmationsRequired = 2 // as testnet3/testnet4 are
+
+	depositAddr := "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx"
+	addr.instructions[depositAddr] = "deposit_to=hive:testuser"
+	blockBytes := buildTestBlock(t, depositAddr, &chaincfg.TestNet4Params)
+	var block wire.MsgBlock
+	require.NoError(t, block.Deserialize(bytes.NewReader(blockBytes)))
+	require.GreaterOrEqual(t, len(block.Transactions), 2)
+	historicalTxID := block.Transactions[1].TxID()
+
+	chainClient.rawBlocks["block-100"] = blockBytes
+	chainClient.addressTxs[depositAddr] = []chain.TxHistoryEntry{{TxID: historicalTxID, Confirmed: true}}
+	chainClient.txDetails[historicalTxID] = chain.TxConfirmationDetails{
+		Confirmed: true, BlockHeight: 100, BlockHash: "block-100", TxIndex: 1,
+	}
+	return bot, gql, caller
+}
+
+// BOT-MAP-DEPTH-1 in the historical scan. The contract refuses a map whose block
+// it does not hold deeply enough, and charges for it, so mapping the moment the
+// scan finds a deposit burns RC on anything recent. The main loop has waited for
+// the depth since Oct 2026; this path had not (testnet 2026-12-20: 2,930 RC on a
+// deposit mined in the chain tip itself, found via a peer-pulled instruction).
+func TestHandleExistingTxs_LeavesAShallowBlockToTheMainLoop(t *testing.T) {
+	bot, gql, caller := historicalScanWorld(t)
+
+	gql.lastHeight = "101" // block 100 needs 102: one short
+	bot.HandleExistingTxs("tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx")
+	assert.Empty(t, caller.getCalls(), "a shallow block is left to the main loop, not paid for here")
+
+	gql.lastHeight = "102" // deep enough now
+	bot.HandleExistingTxs("tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx")
+	calls := caller.getCalls()
+	require.Len(t, calls, 1, "and it is mapped once the depth is there")
+	assert.Equal(t, "map", calls[0].Action)
+}
+
+// Below the prune floor the header is gone for good, so the map could never
+// verify: skipping it saves a guaranteed, charged failure.
+func TestHandleExistingTxs_SkipsABlockBelowThePruneFloor(t *testing.T) {
+	bot, gql, caller := historicalScanWorld(t)
+	gql.lastHeight = "500" // plenty deep
+	gql.pruneFloor = "150" // but block 100 is under the floor
+
+	bot.HandleExistingTxs("tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx")
+	assert.Empty(t, caller.getCalls(), "no map for a block whose header the contract has dropped")
+}
+
+// An unreadable gate must not cost a deposit: a historical one behind the bot's
+// own height has no second path to being credited.
+func TestHandleExistingTxs_AnUnreadableHeightStillMaps(t *testing.T) {
+	bot, gql, caller := historicalScanWorld(t)
+	gql.readErr = map[string]error{"FetchLastHeight": assert.AnError}
+
+	bot.HandleExistingTxs("tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx")
+	assert.Len(t, caller.getCalls(), 1, "mapped anyway: losing it would be worse than one refused map")
+}
