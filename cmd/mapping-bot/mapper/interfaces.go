@@ -74,6 +74,10 @@ type StateStore interface {
 	GetFullySignedPendingTransactions(ctx context.Context) ([]*database.Transaction, error)
 	UpdateSignatures(ctx context.Context, signatures map[string]database.SignatureUpdate) ([]*database.Transaction, error)
 
+	// DeletePendingNotIn drops pending spends the contract no longer lists
+	// (BOT-PENDING-STALE-1).
+	DeletePendingNotIn(ctx context.Context, live []string) (int64, error)
+
 	IsTransactionProcessed(ctx context.Context, txID string) (bool, error)
 	MarkTransactionSent(ctx context.Context, txID string, blockHeight uint64) error
 	MarkTransactionConfirmed(ctx context.Context, txID string) error

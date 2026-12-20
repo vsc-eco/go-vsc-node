@@ -34,6 +34,11 @@ func (c *testBotConfig) OpsApiKey() string  { return "" }
 func (c *testBotConfig) FilePath() string   { return "" }
 func (c *testBotConfig) RcLimit() uint64    { return 10000 }
 
+func (testBotConfig) Peers() []PeerBot                { return nil }
+func (testBotConfig) PeerApiKey() string              { return "" }
+func (testBotConfig) PeerSyncInterval() time.Duration { return time.Minute }
+func (testBotConfig) StandbyDelayBlocks() uint64      { return 0 }
+
 // newTestBotWithMocks creates a Bot wired to all mock dependencies.
 // Returns the bot and all mocks so the caller can inspect/configure them.
 func newTestBotWithMocks() (

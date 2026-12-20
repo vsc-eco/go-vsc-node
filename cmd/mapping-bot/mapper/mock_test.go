@@ -427,6 +427,35 @@ func (m *mockStateStore) UpdateSignatures(ctx context.Context, signatures map[st
 	return fullySigned, nil
 }
 
+// DeletePendingNotIn mirrors database.StateStore: drop pending txs whose id is not
+// in live and are older than database.PendingReconcileGrace. The grace is honoured
+// here too, off the test clock, so a test cannot pass against a mock that deletes
+// records production would keep.
+func (m *mockStateStore) DeletePendingNotIn(ctx context.Context, live []string) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	keep := make(map[string]struct{}, len(live))
+	for _, id := range live {
+		keep[id] = struct{}{}
+	}
+	cutoff := postNow().UTC().Add(-database.PendingReconcileGrace)
+	var n int64
+	for id, tx := range m.txs {
+		if tx.State != database.TxStatePending {
+			continue
+		}
+		if _, ok := keep[id]; ok {
+			continue
+		}
+		if !tx.CreatedAt.Before(cutoff) {
+			continue // inside the grace, as in the real store
+		}
+		delete(m.txs, id)
+		n++
+	}
+	return n, nil
+}
+
 func (m *mockStateStore) IsTransactionProcessed(ctx context.Context, txID string) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

@@ -36,6 +36,43 @@ func releaseBlockLease(bot *mapper.Bot, blockHeight uint64, instanceID string) {
 	}
 }
 
+// standbyHolds reports whether a standby instance should leave this block to the
+// primary for now (BOT-STANDBY-1).
+//
+// A standby stays delay blocks behind the chain tip, so a healthy primary maps each
+// deposit first. The standby then finds the output already observed in contract
+// state (mapper.ParseBlock) and submits nothing at all - no duplicate call, no
+// wasted RC. It spends RC only on what the primary actually missed, which is the
+// point of a backup.
+//
+// delay 0 (an ordinary bot) never holds. An unreadable chain tip holds: a standby
+// that cannot see the tip cannot tell whether it is racing ahead of the primary,
+// and it can do nothing with the block either way.
+//
+// The caller must still run the withdrawal side while holding. HandleUnmap and
+// HandleConfirmations are driven by contract state rather than by block height,
+// both are safe to duplicate, and a caught-up standby holds on nearly every cycle
+// - so skipping them here would mean a standby never processed a withdrawal at all.
+func standbyHolds(bot *mapper.Bot, delay, blockHeight uint64, lastLog *time.Time) bool {
+	if delay == 0 {
+		return false
+	}
+	tipHeight, err := bot.Chain.Client.GetTipHeight()
+	if err != nil {
+		bot.L.Error("standby: could not read the chain tip; holding this block", "err", err)
+		return true
+	}
+	if blockHeight+delay <= tipHeight {
+		return false
+	}
+	if time.Since(*lastLog) > time.Minute {
+		bot.L.Info("standby: holding this block back until the primary has had its turn",
+			"blockHeight", blockHeight, "tipHeight", tipHeight, "delayBlocks", delay)
+		*lastLog = time.Now()
+	}
+	return true
+}
+
 // sleepOrStop waits d, or less if a shutdown signal arrives.
 func sleepOrStop(stop context.Context, d time.Duration) {
 	select {
@@ -167,6 +204,11 @@ func main() {
 	httpCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go mapBotHttpServer(httpCtx, db.Addresses, bot)
+	// BOT-PEER-SYNC-1: pull the sibling instances' deposit instructions, starting
+	// now. An instance that was down (or is new) cannot derive an address for an
+	// instruction it never saw, so until this first pass finishes a standby
+	// watches only what was requested through itself.
+	go bot.RunPeerSync(httpCtx)
 
 	// BOT-LEASE-1 (testnet 2026-10-06): a stop used to kill the bot mid-cycle with
 	// the block lease held, so the next start sat idle and silent for up to
@@ -175,6 +217,7 @@ func main() {
 	stop, stopCancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stopCancel()
 	var lastLeaseWaitLog time.Time
+	var lastStandbyLog time.Time
 	var blocks rawBlockCache // I-42
 
 	var wg sync.WaitGroup
@@ -206,6 +249,16 @@ func main() {
 			_, err = db.State.DeleteOldSentTransactions(ctx, 7*24*time.Hour)
 			if err != nil {
 				bot.L.Error("error deleting old sent transactions", "err", err)
+			}
+			// BOT-PENDING-STALE-1: the per-cycle reconcile (mapper.reconcilePending)
+			// drops a pending spend as soon as the contract stops listing it. This is
+			// the backstop for one whose txid the contract never listed again while
+			// the spend set was unreadable — otherwise it counts towards
+			// /health pendingUnsigned forever.
+			if n, err := db.State.DeleteOldPendingTransactions(ctx, 7*24*time.Hour); err != nil {
+				bot.L.Error("error deleting old pending transactions", "err", err)
+			} else if n > 0 {
+				bot.L.Info("deleted pending spends older than 7 days", "count", n)
 			}
 			lastClear = time.Now()
 		}
@@ -252,6 +305,22 @@ func main() {
 			}
 			cancel()
 			sleepOrStop(stop, 2*time.Second)
+			continue
+		}
+
+		// BOT-STANDBY-1 (see standbyHolds): leave this block to the primary for now,
+		// but run exactly what the at-head branch below runs first - a caught-up
+		// standby is in here nearly every cycle, and the withdrawal side must not
+		// stop with it.
+		if standbyHolds(bot, mappingBotConfig.StandbyDelayBlocks(), blockHeight, &lastStandbyLog) {
+			bot.HandleUnmap()
+			bot.HandleConfirmations()
+			bot.HandleVaultRotation()
+			bot.RetryFailedMaps()
+			bot.WarnKeyExpiry()
+			releaseBlockLease(bot, blockHeight, instanceID)
+			sleepOrStop(stop, chainCfg.SleepInterval)
+			cancel()
 			continue
 		}
 
