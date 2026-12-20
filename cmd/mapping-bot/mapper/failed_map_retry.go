@@ -31,7 +31,15 @@ import (
 //     (RetryFailedMaps);
 //   - a recorded map whose generation is within 7 days of its purge, or past it,
 //     is an ERROR and a /health issue (PurgeAlarms). Past the purge it is hand
-//     recovery: the key is kept and the coins stay at the address.
+//     recovery: the key is kept and the coins stay at the address;
+//   - a recorded map whose block is below the contract's prune floor is hand
+//     recovery too, whatever its generation still says. The contract verifies a
+//     map against the header it holds at that height (verifyTransaction reads
+//     "b-<height>"), pruning deletes it, and addBlocks only takes headers in
+//     sequence from the tip, so the proof can never be rebuilt. Retrying is a
+//     guaranteed on-chain refusal that is charged anyway, and the alarm used to
+//     send the operator to /retry for it (testnet, Dec 2026: two generation-25
+//     deposits ~17,000 blocks under the floor, told to retry for weeks).
 
 // The node's and the contract's texts for a map refused for a condition of the
 // moment (go-vsc-node state-processing; btc-mapping-contract main.go).
@@ -156,9 +164,23 @@ func (b *Bot) purgeAlertBlocks() uint64 {
 	return b.purgeGraceBlocks()
 }
 
+// depositUnprovable reports whether a deposit's block is below the contract's
+// prune floor, so its header is gone and no map for it can ever be verified.
+// An unreadable floor (set false) decides nothing, exactly as in the
+// confirmSpend pass: never call a deposit unrecoverable on a failed read.
+func depositUnprovable(block, pruneFloor uint64, set bool) bool {
+	return set && block < pruneFloor
+}
+
 // failedMapPurgeAlarm is the alarm for a recorded map whose deposit may be lost
 // to a purge, or "".
-func (b *Bot) failedMapPurgeAlarm(d failedDeposit, vaults []btcvault.Vault, height uint64) string {
+func (b *Bot) failedMapPurgeAlarm(d failedDeposit, vaults []btcvault.Vault, height uint64, pruneFloor uint64, pruneFloorSet bool) string {
+	// Terminal whatever the generation says, and checked first for that reason:
+	// a credited generation does not help once the header is pruned.
+	if depositUnprovable(d.block, pruneFloor, pruneFloorSet) {
+		return fmt.Sprintf("BOT-DEADLETTER-PURGE-STUCK-1: deposit %s (block %d) failed to map and its block is below the contract's prune floor (%d), so the header its proof needs is gone and no map can be verified: recover it by hand (the key is kept, the coins stay at the address)",
+			d.tx, d.block, pruneFloor)
+	}
 	if !d.creditable {
 		return fmt.Sprintf("BOT-DEADLETTER-PURGE-STUCK-1: deposit %s (block %d) failed to map and its address is no longer credited (its generation is purged): recover it by hand (the key is kept, the coins stay at the address)",
 			d.tx, d.block)
@@ -215,6 +237,13 @@ func (b *Bot) RetryFailedMaps() {
 	hs, herr := b.gql().FetchLastHeight(ctx)
 	height, perr := strconv.ParseUint(hs, 10, 64)
 	alarmsKnown := verr == nil && herr == nil && perr == nil
+	// Read on its own terms: an unreadable floor must not suppress the generation
+	// alarms, it must only stop this pass calling anything unprovable.
+	pruneFloor, pruneFloorSet, pferr := b.gql().FetchPruneFloor(ctx)
+	if pferr != nil {
+		pruneFloorSet = false
+		b.L.Warn("failed-map retry: contract prune floor unreadable; no deposit is judged unprovable this pass", "err", pferr)
+	}
 	var alarms []string
 	live := map[string]bool{}
 	gateChecked, hold, tried := false, false, 0
@@ -231,7 +260,7 @@ func (b *Bot) RetryFailedMaps() {
 		}
 		live[d.tx] = true
 		if alarmsKnown {
-			if a := b.failedMapPurgeAlarm(d, vaults, height); a != "" {
+			if a := b.failedMapPurgeAlarm(d, vaults, height, pruneFloor, pruneFloorSet); a != "" {
 				alarms = append(alarms, a)
 			}
 		}
@@ -240,6 +269,14 @@ func (b *Bot) RetryFailedMaps() {
 		}
 		st := b.mapRetryStateFor(d.tx, rec.FailedAt)
 		if st.stopped {
+			continue
+		}
+		// Before the generation check: the proof, not the credit, is what has run
+		// out here, and every further try is refused on chain and charged anyway.
+		if depositUnprovable(d.block, pruneFloor, pruneFloorSet) {
+			st.stopped = true
+			b.L.Error("BOT-DEADLETTER-PURGE-STUCK-1: a failed map's block is below the contract's prune floor, so its proof cannot be rebuilt; no more retries, recover it by hand",
+				"btcTxId", d.tx, "blockHeight", d.block, "pruneFloor", pruneFloor, "txId", rec.TxId)
 			continue
 		}
 		if !d.creditable {
