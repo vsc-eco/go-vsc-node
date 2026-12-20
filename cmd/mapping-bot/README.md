@@ -197,7 +197,7 @@ Defined in `mapper/config.go`. Created on first run with `-init`.
 | `Peers`                 | object[] | `[]`                                             | Sibling instances to sync deposit instructions with. Each entry is `{"Url": "https://...", "ApiKey": "<that peer's PeerApiKey>"}`. See **Standby instances**. |
 | `PeerApiKey`            | string   | `""`                                             | Bearer token **this** bot requires on its own `GET /instructions`. Separate from `OpsApiKey`: it discloses every depositor's account. If empty, `GET /instructions` returns 403. |
 | `PeerSyncIntervalSecs`  | uint     | `300`                                            | How often each peer's instructions are pulled. Pushes do not wait for it. |
-| `StandbyDelayBlocks`    | uint     | `0`                                              | Hold this instance that many chain blocks behind the tip, so a healthy primary maps each deposit first. `0` = not a standby. See **Standby instances**. |
+| `StandbyDelayBlocks`    | uint     | `0`                                              | Act this many contract blocks **after** the confirmation depth, so a healthy primary handles each deposit and payout first. `0` = not a standby. Counted in contract depth, not chain tip. See **Standby instances**. |
 
 > **Upgrade note**: Earlier versions used a singular `ConnectedGraphQLAddr` string. On upgrade, either rename the field to `ConnectedGraphQLAddrs` and wrap the value in a list, or delete the config file and re-init.
 
@@ -273,6 +273,28 @@ Two bots mapping the same block do not double-credit and do not fight:
 So the cost of a standby is RC on what it actually submits, and `StandbyDelayBlocks`
 is what keeps that near zero while the primary is healthy.
 
+### How the delay is counted
+
+Every action waits for its Bitcoin block to be a given depth into the contract's
+own header chain: `ConfirmationsRequired`, which is **4 on mainnet** and 2 on the
+testnets. `StandbyDelayBlocks` is added **on top of that depth**, so a primary
+(`0`) acts at `block + 4` and a standby at `1` acts at `block + 5` — a full block
+later, by which time it finds the deposit already observed, or the spend already
+settled, and submits nothing at all. Two standbys want different numbers (`1` and
+`2`), so they do not race each other either.
+
+The delay applies to deposits (`HandleMap` and the historical address scan) and to
+payouts (`confirmSpend`). It deliberately does **not** apply to the vault-rotation
+driver: those ops are owner-only, so at most one instance can run them and there
+is no race to lose.
+
+> Counting the delay against the **chain tip** instead does nothing, which is what
+> this did before BOT-STANDBY-2. The contract's headers come from the chain, so its
+> height can never exceed the tip: by the time `contractHeight >= block + 4` the tip
+> is past `block + 4` as well, and any delay of 4 or less had already elapsed. A
+> standby so configured logged zero holds and acted in the same moment as the
+> primary, paying RC to race it.
+
 ### Setting one up
 
 On the **primary**, add the standby as a peer and set a token for it to read:
@@ -340,18 +362,20 @@ Checklist per operator:
 
 ### `StandbyDelayBlocks`
 
-Holds the instance that many chain blocks behind the tip before it processes a
-block. A healthy primary maps the deposit first; the standby then finds the output
-already observed and submits nothing. It spends RC only on what the primary actually
-missed.
+Makes the instance wait this many contract blocks **past** `ConfirmationsRequired`
+before it acts on a block. A healthy primary handles the deposit first; the standby
+then finds the output already observed and submits nothing. It spends RC only on
+what the primary actually missed.
 
 `1` is the usual value: on BTC that is roughly one block time (~10 min) before the
 standby covers a block the primary skipped. Raise it to trade failover latency for
-RC; leave it `0` on the primary.
+RC; leave it `0` on the primary. Give a second standby `2`, so the two are ordered
+behind each other as well as behind the primary.
 
-A standby still runs the withdrawal side (`HandleUnmap`, `HandleConfirmations`)
-without delay, because those are driven by contract state rather than by block
-height, and both are safe to duplicate.
+The delay covers the withdrawal side too (`confirmSpend`), not just deposits. It
+has to: `HandleConfirmations` is gated on the same contract depth, so without the
+delay a standby paid for a payout the primary was already making. Only the
+vault-rotation driver is exempt, because its ops are owner-only and cannot race.
 
 ### Checking it works
 

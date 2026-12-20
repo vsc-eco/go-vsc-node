@@ -160,9 +160,10 @@ func (b *Bot) HandleConfirmations() {
 		// Wait until the confirmation block is as deep in the contract as the
 		// contract requires, the same way HandleMap waits before mapping. A call
 		// made earlier is refused and still costs RC (BOT-CONF-1).
-		if contractHeight < b.contractHeightNeededFor(details.BlockHeight) {
+		if contractHeight < b.contractHeightNeededToAct(details.BlockHeight) {
 			b.L.Info("delaying confirmSpend, block not yet deep enough in the contract",
-				"txId", txId, "blockHeight", details.BlockHeight, "contractHeight", contractHeight)
+				"txId", txId, "blockHeight", details.BlockHeight, "contractHeight", contractHeight,
+				"standbyDelayBlocks", b.standbyDelay())
 			continue
 		}
 
