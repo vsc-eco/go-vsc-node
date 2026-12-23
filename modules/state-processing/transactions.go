@@ -174,6 +174,7 @@ func (t TxVscCallContract) ExecuteTx(
 	ctxValue := contract_execution_context.New(contract_execution_context.Environment{
 		ContractId:           t.ContractId,
 		ContractOwner:        info.Owner,
+		ContractBuild:        contract_execution_context.BuildOf(info),
 		BlockHeight:          t.Self.BlockHeight,
 		TxId:                 t.Self.TxId,
 		BlockId:              t.Self.BlockId,

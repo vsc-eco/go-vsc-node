@@ -227,6 +227,43 @@ func (c *contracts) FindPendingUpdates(contractId *string, head uint64, offset i
 	return c.runContractPipeline(pipe)
 }
 
+// ContractHistory reads the versions submitted at or below height, oldest
+// first. A slot runs after the Hive blocks it covers were indexed, so rows newer
+// than the transaction are already stored; the creation_height filter keeps them
+// out and makes the answer the same live and on replay.
+func (c *contracts) ContractHistory(contractId string, height uint64, limit int) ([]ContractVersion, error) {
+	filter := bson.M{
+		"id":              contractId,
+		"creation_height": bson.M{"$lte": height},
+	}
+	opts := options.Find().
+		SetSort(bson.D{{Key: "creation_height", Value: 1}}).
+		SetLimit(int64(limit)).
+		SetProjection(bson.M{
+			"_id": 0, "code": 1, "runtime": 1, "creation_height": 1,
+			"activation_height": 1, "cancelled": 1, "cancelled_height": 1,
+		})
+	cursor, err := c.Find(context.TODO(), filter, opts)
+	if err != nil {
+		return nil, err
+	}
+	defer cursor.Close(context.TODO())
+	versions := make([]ContractVersion, 0)
+	for cursor.Next(context.TODO()) {
+		var v ContractVersion
+		if err := cursor.Decode(&v); err != nil {
+			return nil, fmt.Errorf("%w: %w", db.ErrDecode, err)
+		}
+		versions = append(versions, v)
+	}
+	// A cursor that breaks half way ends the loop like a finished one; without
+	// this check a node would answer with part of the history.
+	if err := cursor.Err(); err != nil {
+		return nil, err
+	}
+	return versions, nil
+}
+
 // CancelPendingUpdate tombstones still-pending (activation_height > head, not yet
 // cancelled) versions of a contract. When targetTx is non-nil only the version
 // queued by that tx is cancelled; otherwise every pending version is. Returns the

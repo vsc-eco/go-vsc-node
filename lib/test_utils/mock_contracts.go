@@ -1,6 +1,8 @@
 package test_utils
 
 import (
+	"slices"
+
 	"vsc-node/modules/aggregate"
 	"vsc-node/modules/db/vsc/contracts"
 
@@ -10,10 +12,36 @@ import (
 type MockContractDb struct {
 	aggregate.Plugin
 	Contracts map[string]contracts.Contract
+	// History keeps every registered version, oldest first, for ContractHistory
+	// (contracts.info). As in the real collection, a second version submitted in
+	// the same block replaces the first.
+	History map[string][]contracts.ContractVersion
 }
 
 func (m *MockContractDb) RegisterContract(contractId string, args contracts.Contract) {
 	m.Contracts[contractId] = args
+	if m.History == nil {
+		m.History = make(map[string][]contracts.ContractVersion)
+	}
+	v := contracts.ContractVersion{
+		Code: args.Code, Runtime: args.Runtime, CreationHeight: args.CreationHeight,
+		ActivationHeight: max(args.ActivationHeight, args.CreationHeight),
+	}
+	rows := slices.DeleteFunc(m.History[contractId], func(r contracts.ContractVersion) bool {
+		return r.CreationHeight == v.CreationHeight
+	})
+	m.History[contractId] = append(rows, v)
+}
+
+// ContractHistory returns the recorded versions submitted at or below height.
+func (m *MockContractDb) ContractHistory(contractId string, height uint64, limit int) ([]contracts.ContractVersion, error) {
+	out := make([]contracts.ContractVersion, 0)
+	for _, v := range m.History[contractId] {
+		if v.CreationHeight <= height && len(out) < limit {
+			out = append(out, v)
+		}
+	}
+	return out, nil
 }
 
 func (m *MockContractDb) ContractById(contractId string, height uint64) (contracts.Contract, error) {

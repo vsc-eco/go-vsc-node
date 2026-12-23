@@ -4177,6 +4177,16 @@ func New(sconf systemconfig.SystemConfig, da *DataLayer.DataLayer,
 			Amp: p.Amp, Asset0: p.Asset0, Decimals0: p.Decimals0, Asset1: p.Asset1, Decimals1: p.Decimals1,
 		}, true
 	}
+	// The approved pool builds (0.21.0): a pool running one may swap whatever its
+	// id. Only the swap gate reads them; the geometry below keeps to the
+	// collateral id list.
+	pendulumCfg.PoolBuildsAt = func(h uint64) []wasm_context.ContractBuild {
+		var out []wasm_context.ContractBuild
+		for _, b := range sconf.PendulumPoolBuildsAt(h) {
+			out = append(out, wasm_context.ContractBuild{Runtime: b.Runtime, Code: b.Code})
+		}
+		return out
+	}
 	se.pendulumApplier = pendulumwasm.New(
 		&liveGeometryReader{
 			computer: se.pendulumGeometry,

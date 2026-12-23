@@ -12,7 +12,9 @@ Pool contracts that do not opt in keep working unchanged — they just don't tak
 
 Before a contract integrates:
 
-- The contract's ID must appear in [`SystemConfig.PendulumPoolWhitelist()`](../../modules/common/system-config/system-config.go). Either whitelist or contract owner based.
+- The contract must pass the swap gate, one of:
+  - its ID is in [`SystemConfig.PendulumPoolWhitelistAt()`](../../modules/common/system-config/system-config.go);
+  - from consensus `0.21.0`: it runs an approved pool build, a `(runtime, code)` pair in `SystemConfig.PendulumPoolBuildsAt()`, whoever deployed it. The list is part of the node build on mainnet and testnet (`-sysconfig pendulumPoolBuilds` works on devnet only). An update to other code closes the gate from the block that code runs.
 - The pool must be HBD-paired — exactly one of `(asset_in, asset_out)` is `"hbd"`. Non-HBD-paired pools are rejected at the SDK call boundary with `INVALID_ARGUMENT` for the testnet rollout.
 - Whatever asset the contract holds in liquidity is keyed in its ledger account `contract:<contract_id>` (the `LedgerSystem` convention used by the existing `SendBalance` / `PullBalance` SDK methods). The geometry reader uses the contract's `hbd` balance directly as the pool's HBD-side reserve `P_hbd`, so the contract does **not** need to publish any per-pool reserve state key.
 
@@ -58,12 +60,33 @@ All SDK errors come back wrapped with the standard `contracts.SDK_ERROR` marker 
 | ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `INVALID_ARGUMENT_JSON`                    | Top-level JSON parse failed. Contract bug.                                                                                                                                                                                                           |
 | `INVALID_ARGUMENT`                         | A required string field couldn't parse to int64, an asset string was empty, both assets matched, or neither side was `"hbd"`.                                                                                                                        |
-| `contract not whitelisted`                 | Caller's contract ID isn't in `PendulumPoolWhitelist()`. The SDK takes the caller ID from `eCtx.ContractId()` — there is no `pool_id` argument; spoofing isn't possible.                                                                             |
+| `contract not whitelisted`                 | Caller's contract ID isn't in `PendulumPoolWhitelistAt()` and, from `0.21.0`, the build it runs isn't in `PendulumPoolBuildsAt()`. The SDK takes the caller ID from `eCtx.ContractId()` — there is no `pool_id` argument; spoofing isn't possible.                                                                             |
 | `pendulum snapshot unavailable`            | No oracle snapshot for the current block, or the snapshot's geometry block didn't compute (`GeometryOK=false` / `T==0` / `E==0`). Happens early in node lifetime before the first oracle tick + bond read; should be rare on a steady-state network. |
 | `insufficient reserves for pendulum split` | Defensive guard: the math drove a side negative or pushed an int64 past its range. Should not fire on sane inputs; treat as contract-side bug.                                                                                                       |
 | `pendulum accrual failed: <ledger msg>`    | The SDK couldn't credit `pendulum:nodes` (e.g., transient ledger session error). Surface to caller; the swap should not be applied.                                                                                                                  |
 
 **Errors auto-abort the contract.** Any `result.Err` from an SDK call — including this one, just like `hive.transfer`, `hive.withdraw`, `hive.draw`, and the RC system — is intercepted by the wasm runtime at the import boundary, pushed to the contract's result channel as the final output (with `error_code = "sdk_error"` and the inner message above), and translated to `wasmedge.Result_Fail`, which unwinds the executing wasm function. Control never returns to the contract code after the SDK call site, so reserves are not written and no payment to the user happens. The contract does **not** need (and cannot) handle this — there is no error result for the contract to inspect on the failure path.
+
+---
+
+## SDK method: `contracts.info` (consensus `0.21.0`)
+
+Takes a contract ID, returns who owns that contract and what it runs, as of the calling transaction's block height. A router uses it to decide whether to list a pool somebody else deployed: a contract's own state cannot be trusted for that, because its owner can deploy one build, let it write anything, and update to a trusted one.
+
+```json
+{"owner":"hive:someone","build":"go:bafk...","all_builds":["go:bafk..."],"queued":false,"fee_gate":true,"all_fee_ok":true}
+```
+
+| Field        | Meaning                                                                                                                                                                                                                                                   |
+| ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `owner`      | Owner of the version calls run now. Empty while no version is active.                                                                                                                                                                                     |
+| `build`      | Runtime and code CID calls run now. Empty while no version is active.                                                                                                                                                                                     |
+| `all_builds` | Every distinct build the contract ever ran or has queued, oldest first. A cancelled update is left out. `["too_many"]` for a contract with more than 8 builds or 64 versions, so "is every entry approved?" is answered no.                                |
+| `queued`     | An update is waiting for its activation height.                                                                                                                                                                                                           |
+| `fee_gate`   | The contract may call `system.pendulum_apply_swap_fees` now. A pool set up on the stable curve also has to be in `StablePools`; this field does not say so.                                                                                               |
+| `all_fee_ok` | Every entry of `all_builds` is an approved pool build. False for a pool that got in by ID with a build that is not on the list.                                                                                                                           |
+
+The answer is the empty string for an ID with no contract. The price is 20 RC, whatever the answer. A module that imports `contracts.info` does not instantiate before `0.21.0` is active, so deploy it after.
 
 ---
 
@@ -156,7 +179,7 @@ The SDK itself is consensus-deterministic: it reads the snapshot at `block_heigh
 
 ## Eligibility checklist before testnet enrollment
 
-- [ ] Contract ID added to `SystemConfig.PendulumPoolWhitelist()` in the network's defaults (testnet).
+- [ ] Contract ID added to the pool whitelist in the network's defaults, or (from `0.21.0`) the contract runs an approved pool build.
 - [ ] Pool is HBD-paired.
 - [ ] Swap handler calls `system.pendulum_apply_swap_fees` once per swap, before paying the user, and passes raw `(x, X, Y)` (no pre-deducted fees).
 - [ ] Final reserves come from the SDK return; no secondary in-contract swap.

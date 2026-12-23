@@ -1559,3 +1559,39 @@ func SlotCallBudgetActive(active Version) bool {
 func TxSelfCopyActive(active Version) bool {
 	return Version0_20_0Active(active)
 }
+
+// V0_21_0 is the 0.21.0 consensus line: self-listing. A contract can read who
+// owns another contract and which builds it ever ran (ContractInfoActive), and
+// a pool may charge the swap fee because of the build it runs, not only because
+// its id is listed (PoolBuildGateActive). A line of its own because 0.20.0 is
+// already active on mainnet.
+//
+// Binaries announce this line from this batch on (version.go currentConsensus);
+// every rule on it is inert until the chain floor reaches it.
+var V0_21_0 = Version{Major: 0, Consensus: 21, NonConsensus: 0}
+
+// Version0_21_0Active reports whether the 0.21.0 line is in force given the
+// chain-active consensus version.
+func Version0_21_0Active(active Version) bool {
+	return active.MeetsConsensusMin(V0_21_0)
+}
+
+// ContractInfoActive (0.21.0) reports whether contracts may call the host
+// function contracts.info. Below the line the function is not registered in the
+// VM at all, so a module that imports it fails to instantiate with the same
+// error text and gas as on a binary that has never heard of it; registering it
+// early would let upgraded nodes run a contract the others refuse. Resolve
+// `active` at the transaction's block height.
+func ContractInfoActive(active Version) bool {
+	return Version0_21_0Active(active)
+}
+
+// PoolBuildGateActive (0.21.0) reports whether a contract may call
+// system.pendulum_apply_swap_fees because the build it runs is on the network's
+// approved pool build list (system-config PendulumPoolBuildsAt). Below the line
+// only the pool id list opens that call. It changes which swaps succeed, so it
+// is consensus. The collateral list, whose reserves enter the pendulum
+// geometry, is not affected. Resolve `active` at the transaction's block height.
+func PoolBuildGateActive(active Version) bool {
+	return Version0_21_0Active(active)
+}

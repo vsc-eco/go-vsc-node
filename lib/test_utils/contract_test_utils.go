@@ -110,6 +110,22 @@ type ContractTest struct {
 	// TssKeyAllowlist as well, as the node does from consensus 0.16.0. False
 	// (the default) is the original: a nested call runs with no allowlist.
 	TssKeyAllowlistNested bool
+	// SelfListing gives contracts the host call contracts.info and lets a
+	// contract that runs one of PoolBuilds charge the pendulum swap fee, as the
+	// node does from consensus 0.21.0. False (the default): neither, as before.
+	SelfListing bool
+	// PoolBuilds are the approved pool builds SetPendulumGeometry's applier
+	// knows (Runtime "go", Code the module's CID: BuildOf).
+	PoolBuilds []wasm_context.ContractBuild
+}
+
+// BuildOf returns the build a registered contract runs, for PoolBuilds.
+func (ct *ContractTest) BuildOf(contractId string) wasm_context.ContractBuild {
+	info, err := ct.ContractDb.ContractById(contractId, ct.BlockHeight)
+	if err != nil {
+		panic(fmt.Errorf("contract %s: %w", contractId, err))
+	}
+	return contract_execution_context.BuildOf(info)
 }
 
 // stubGeometryReader is a deterministic pendulumwasm.GeometryReader for manual
@@ -363,6 +379,7 @@ func (ct *ContractTest) Call(tx stateEngine.TxVscCallContract) ContractTestCallR
 		contract_execution_context.Environment{
 			ContractId:           tx.ContractId,
 			ContractOwner:        info.Owner,
+			ContractBuild:        contract_execution_context.BuildOf(info),
 			BlockHeight:          ct.BlockHeight,
 			TxId:                 tx.Self.TxId,
 			BlockId:              tx.Self.BlockId,
@@ -386,6 +403,8 @@ func (ct *ContractTest) Call(tx stateEngine.TxVscCallContract) ContractTestCallR
 		contract_execution_context.WithIoWriteRcCost(ct.ioWriteRcCost()),
 		contract_execution_context.WithStateSizeBound(ct.StateSizeBound),
 		contract_execution_context.WithTssKeyAllowlistNested(ct.TssKeyAllowlistNested),
+		contract_execution_context.WithContractInfo(ct.SelfListing),
+		contract_execution_context.WithPoolBuildGate(ct.SelfListing),
 	)
 	ctx := context.WithValue(
 		context.WithValue(context.Background(), wasm_context.WasmExecCtxKey, ctxValue),
@@ -448,12 +467,16 @@ func (ct *ContractTest) Call(tx stateEngine.TxVscCallContract) ContractTestCallR
 // OK) is returned verbatim by the applier's GeometryReader, and only contracts
 // whose ID is in whitelist are allowed to apply fees — mirroring the on-chain
 // PendulumPoolWhitelist gate.
+//
+// PoolBuilds opens the gate as well once SelfListing is set.
 func (ct *ContractTest) SetPendulumGeometry(out pendulumoracle.GeometryOutputs, whitelist []string) {
+	cfg := pendulumwasm.DefaultConfig()
+	cfg.PoolBuildsAt = func(uint64) []wasm_context.ContractBuild { return ct.PoolBuilds }
 	ct.PendulumApplier = pendulumwasm.New(
 		stubGeometryReader{out: out},
 		func(uint64) []string { return whitelist },
 		nil, // no consensus-version reader → LP floor inert in contract tests
-		pendulumwasm.DefaultConfig(),
+		cfg,
 	)
 }
 

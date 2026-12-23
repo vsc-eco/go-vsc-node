@@ -15,6 +15,12 @@ type Contracts interface {
 	FindActiveContracts(contractId *string, code *string, head uint64, offset int, limit int) ([]Contract, error)
 	// FindPendingUpdates returns queued updates not yet active at head.
 	FindPendingUpdates(contractId *string, head uint64, offset int, limit int) ([]Contract, error)
+	// ContractHistory returns the versions of a contract submitted at or below
+	// height, oldest first, at most limit of them. It surfaces every read error,
+	// so a caller on the block path can fail-stop. Only the fields that say which
+	// build a version is and whether it was cancelled are filled
+	// (ContractVersion).
+	ContractHistory(contractId string, height uint64, limit int) ([]ContractVersion, error)
 	// CancelPendingUpdate tombstones still-pending versions of a contract; returns
 	// how many were cancelled.
 	CancelPendingUpdate(contractId string, head uint64, cancelledHeight uint64, cancelledTx string, targetTx *string) (int, error)

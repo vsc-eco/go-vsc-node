@@ -32,5 +32,10 @@ build:
 	@echo "Building $@ ..."
 	$(TINYGO_CMD) build $(BASEFLAGS) -o $(BIN_DIR)/$@.wasm $(TARGET)
 
+# The pool plus askInfo, for consensus 0.21.0 and later.
+build-info:
+	@echo "Building $@ ..."
+	$(TINYGO_CMD) build $(BASEFLAGS) -tags=contractinfo -o $(BIN_DIR)/$@.wasm ./contract
+
 clean:
 	rm -rf $(BIN_DIR)/*.wasm

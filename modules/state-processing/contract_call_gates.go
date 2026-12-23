@@ -52,6 +52,10 @@ import (
 //     so the dry run refuses the module the chain refuses.
 //   - 0.19.0: a call and its nested calls share one instruction budget
 //     (TxComputeBudgetActive, row 4), so the dry run stops where the chain does.
+//   - 0.21.0: the host call contracts.info exists (ContractInfoActive);
+//   - 0.21.0: an approved pool build may charge the swap fee without being
+//     listed by id (PoolBuildGateActive), so the dry run quotes a self-listed
+//     pool from the height the chain swaps through it.
 //
 // A nil sconf (a state engine without a system config) leaves the two
 // config-dependent gates off and the allowlist nil, as before.
@@ -84,6 +88,8 @@ func ContractCallGatesFor(haveConf bool, cp params.ConsensusParams, tssKeyAllowl
 		contract_execution_context.WithTxComputeBudget(consensusversion.TxComputeBudgetActive(activeVersion)),
 		contract_execution_context.WithEphemCallPriced(consensusversion.EphemCallPricedActive(activeVersion)),
 		contract_execution_context.WithStrictSavingsIntentLimits(consensusversion.SavingsIntentLimitsStrictActive(activeVersion)),
+		contract_execution_context.WithContractInfo(consensusversion.ContractInfoActive(activeVersion)),
+		contract_execution_context.WithPoolBuildGate(consensusversion.PoolBuildGateActive(activeVersion)),
 	}
 }
 

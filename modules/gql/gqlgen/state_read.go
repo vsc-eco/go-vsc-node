@@ -334,6 +334,7 @@ func (r *queryResolver) simulateContractCallsOn(ctx context.Context, input Simul
 			contract_execution_context.Environment{
 				ContractId:           call.ContractID,
 				ContractOwner:        info.Owner,
+				ContractBuild:        contract_execution_context.BuildOf(info),
 				BlockHeight:          blockHeight,
 				TxId:                 input.TxID,
 				BlockId:              blockId,
