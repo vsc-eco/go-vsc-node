@@ -39,11 +39,14 @@ import (
 	"github.com/ipfs/go-cid"
 	"github.com/multiformats/go-multihash"
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
-// slOutcome is what one node recorded for one contract call. Output is the CID of
-// the contract output, so two nodes with the same Output agree on every result in
-// it, error text included, and on the state after it.
+// slOutcome is what one node recorded for one contract call. Output holds the CIDs
+// of every contract output the call is in, one per contract it reached, so two
+// nodes with the same Output agree on every result, error text included, and on the
+// state of all those contracts after it. Ret and the error are the called
+// contract's: the others record none.
 type slOutcome struct {
 	Ok               bool
 	Ret, Err, ErrMsg string
@@ -71,7 +74,11 @@ func (d *Devnet) slOutcomeOn(ctx context.Context, node int, txId string) (slOutc
 		return slOutcome{}, false
 	}
 	defer client.Disconnect(ctx)
-	var out struct {
+	cur, err := client.Database(d.nodeDbName(node)).Collection("contract_state").Find(ctx, bson.M{"inputs": txId}, options.Find().SetSort(bson.M{"contract_id": 1}))
+	if err != nil {
+		return slOutcome{}, false
+	}
+	var outs []struct {
 		Id      string   `bson:"id"`
 		Inputs  []string `bson:"inputs"`
 		Results []struct {
@@ -81,16 +88,21 @@ func (d *Devnet) slOutcomeOn(ctx context.Context, node int, txId string) (slOutc
 			ErrMsg string  `bson:"errMsg"`
 		} `bson:"results"`
 	}
-	if err := client.Database(d.nodeDbName(node)).Collection("contract_state").FindOne(ctx, bson.M{"inputs": txId}).Decode(&out); err != nil {
+	if err := cur.All(ctx, &outs); err != nil || len(outs) == 0 {
 		return slOutcome{}, false
 	}
-	i := slices.Index(out.Inputs, txId)
-	if i < 0 || i >= len(out.Results) {
-		return slOutcome{}, false
-	}
-	o := slOutcome{Ok: out.Results[i].Ok, Ret: out.Results[i].Ret, ErrMsg: out.Results[i].ErrMsg, Output: out.Id}
-	if out.Results[i].Err != nil {
-		o.Err = *out.Results[i].Err
+	o := slOutcome{Ok: true}
+	for _, out := range outs {
+		i := slices.Index(out.Inputs, txId)
+		if i < 0 || i >= len(out.Results) {
+			return slOutcome{}, false
+		}
+		r := out.Results[i]
+		o.Ok, o.Ret, o.ErrMsg = o.Ok && r.Ok, o.Ret+r.Ret, o.ErrMsg+r.ErrMsg
+		if r.Err != nil {
+			o.Err += *r.Err
+		}
+		o.Output += " " + out.Id
 	}
 	o.Status, _ = d.FindTransactionStatus(ctx, node, txId)
 	return o, o.Status == "CONFIRMED" || o.Status == "FAILED"
@@ -117,6 +129,19 @@ func slSame(t *testing.T, d *Devnet, ctx context.Context, nodes []int, what, txI
 				t.Logf("magi-%d: head %d, status %q, so far %+v", n, nodeBlock(t, d, ctx, n), o.Status, o)
 			}
 			t.Fatalf("%s (%s): only %d of %d nodes recorded it: %+v", what, txId, len(got), len(nodes), got)
+		}
+	}
+	// A node stores the outputs of a block one by one, so one that is just at it may
+	// not show all of them yet: read again before calling it a difference.
+	differs := func() bool {
+		return slices.ContainsFunc(nodes, func(n int) bool { return got[n] != got[nodes[0]] })
+	}
+	for deadline := devnetNow().Add(time.Minute); differs() && devnetNow().Before(deadline); {
+		devnetSleep(3 * time.Second)
+		for _, n := range nodes {
+			if o, ok := d.slOutcomeOn(ctx, n, txId); ok {
+				got[n] = o
+			}
 		}
 	}
 	first := got[nodes[0]]
