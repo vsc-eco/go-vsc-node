@@ -3,8 +3,10 @@ package pendulumwasm
 import (
 	"math/big"
 	"math/rand"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"vsc-node/modules/common/consensusversion"
 	wasm_context "vsc-node/modules/wasm/context"
@@ -107,5 +109,45 @@ func TestBigAmounts_RatioOverflowRefused(t *testing.T) {
 	res := a.ApplySwapFees("vsc1Other", "tx", 100, args, (&recordingAccrual{}).fn)
 	if !res.IsErr() || !strings.Contains(res.UnwrapErr().Error(), errArithmeticOverflow.Error()) {
 		t.Fatalf("ratio overflow: %v, want %v", res, errArithmeticOverflow)
+	}
+}
+
+// The SDK hands the numbers over unparsed. For a whitelisted pool the answer is
+// the one parsed numbers give; any other contract is refused before parsing.
+func TestBigAmounts_ParsedOnlyForAWhitelistedPool(t *testing.T) {
+	a, _ := stableApplier(t, consensusversion.V0_13_0, true)
+	rng := rand.New(rand.NewSource(24))
+	for i := 0; i < 300; i++ {
+		args := cpmmOnly(stableArgs([]string{"hbd", "usdc"}[i%2], 1))
+		args.X = rng.Int63n(args.XReserve) - 5 // a few are zero or below: refused both ways
+		parsed := toBig(args)
+		sent := parsed
+		sent.XDec, sent.XReserveDec, sent.YReserveDec = parsed.XBig.String(), parsed.XReserveBig.String(), parsed.YReserveBig.String()
+		sent.XBig, sent.XReserveBig, sent.YReserveBig = nil, nil, nil
+		want := a.ApplySwapFees("vsc1Other", "tx", 100, parsed, (&recordingAccrual{}).fn)
+		got := a.ApplySwapFees("vsc1Other", "tx", 100, sent, (&recordingAccrual{}).fn)
+		if want.IsErr() != got.IsErr() {
+			t.Fatalf("case %d: parsed err=%v, sent err=%v", i, want.IsErr(), got.IsErr())
+		}
+		if want.IsErr() {
+			if want.UnwrapErr().Error() != got.UnwrapErr().Error() {
+				t.Fatalf("case %d: %v vs %v", i, want.UnwrapErr(), got.UnwrapErr())
+			}
+			continue
+		}
+		if w, g := want.Unwrap(), got.Unwrap(); !reflect.DeepEqual(w, g) {
+			t.Fatalf("case %d: %+v vs %+v", i, w, g)
+		}
+	}
+
+	huge := strings.Repeat("9", 3_000_000)
+	start := time.Now()
+	res := a.ApplySwapFees("vsc1Stranger", "tx", 100, wasm_context.PendulumSwapFeeArgs{AssetIn: "hbd", AssetOut: "hive",
+		XDec: huge, XReserveDec: huge, YReserveDec: huge}, (&recordingAccrual{}).fn)
+	if !res.IsErr() || !strings.Contains(res.UnwrapErr().Error(), errNotWhitelisted.Error()) {
+		t.Fatalf("a contract that is not whitelisted: %v, want %v", res, errNotWhitelisted)
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("the refusal took %v: the numbers were parsed first", d)
 	}
 }

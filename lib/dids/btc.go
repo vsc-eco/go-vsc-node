@@ -42,6 +42,11 @@ var _ DID = BtcDID("")
 
 type BtcDID string
 
+// maxBtcAddressLen is more than any address the two parsers below accept (a
+// bech32 string is at most 90 characters, a base58 address 35). A longer one is
+// refused before it is decoded.
+const maxBtcAddressLen = 90
+
 func ParseBtcDID(did string) (BtcDID, error) {
 	addr, hasPrefix := strings.CutPrefix(did, BtcDIDPrefix)
 	if !hasPrefix {
@@ -50,6 +55,10 @@ func ParseBtcDID(did string) (BtcDID, error) {
 
 	if strings.HasPrefix(addr, "bc1p") {
 		return "", fmt.Errorf("taproot (P2TR) addresses not supported, Phase 2")
+	}
+
+	if len(addr) > maxBtcAddressLen {
+		return "", fmt.Errorf("invalid Bitcoin address: too long")
 	}
 
 	decoded, err := btcutil.DecodeAddress(addr, &chaincfg.MainNetParams)
@@ -75,6 +84,10 @@ func ParseBtcTestnetDID(did string) (BtcDID, error) {
 	addr, hasPrefix := strings.CutPrefix(did, BtcTestnetDIDPrefix)
 	if !hasPrefix {
 		return "", fmt.Errorf("does not have btc testnet prefix")
+	}
+
+	if len(addr) > maxBtcAddressLen {
+		return "", fmt.Errorf("invalid Bitcoin testnet address: too long")
 	}
 
 	decoded, err := btcutil.DecodeAddress(addr, &chaincfg.TestNet3Params)

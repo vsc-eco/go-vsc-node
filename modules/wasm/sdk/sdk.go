@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/big"
 	"regexp"
 	"strconv"
 	"strings"
@@ -325,13 +324,13 @@ var SdkNamespaces = map[string]map[string]sdkFunc{
 			if eCtx.BigSwapAmountsActive() {
 				// SP-0d (0.13.0): big amounts, so an 18-decimal pool (ETH in wei)
 				// is not refused past ~9.22 of the asset.
-				var ok1, ok2, ok3 bool
-				args.XBig, ok1 = parseBigInt(in.X)
-				args.XReserveBig, ok2 = parseBigInt(in.XReserve)
-				args.YReserveBig, ok3 = parseBigInt(in.YReserve)
-				if !ok1 || !ok2 || !ok3 {
+				//
+				// Only checked here; the applier parses them, once it knows the
+				// contract is whitelisted.
+				if !isDecimal(in.X) || !isDecimal(in.XReserve) || !isDecimal(in.YReserve) {
 					return ErrInvalidArgument
 				}
+				args.XDec, args.XReserveDec, args.YReserveDec = in.X, in.XReserve, in.YReserve
 			} else {
 				x, ok := parseInt64(in.X)
 				if !ok {
@@ -925,13 +924,21 @@ type pendulumSwapFeeOutput struct {
 	Curve string `json:"curve,omitempty"`
 }
 
-// parseBigInt reads a base-10 integer of any size (as parseInt64, but big).
-func parseBigInt(s string) (*big.Int, bool) {
-	if s == "" {
-		return nil, false
+// isDecimal reports whether s is a base-10 integer: exactly the strings
+// big.Int.SetString(s, 10) accepts, in time that grows with the length only.
+func isDecimal(s string) bool {
+	if s != "" && (s[0] == '+' || s[0] == '-') {
+		s = s[1:]
 	}
-	v, ok := new(big.Int).SetString(s, 10)
-	return v, ok
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func parseInt64(s string) (int64, bool) {
