@@ -62,6 +62,7 @@ func mapBotHttpServer(
 	mux.Handle("GET /health", healthHandler(bot))
 	mux.Handle("POST /sign", signHandler(ctx, bot))
 	mux.Handle("POST /retry", retryHandler(ctx, bot))
+	mux.Handle("GET /instructions", instructionsHandler(ctx, bot))
 	mux.Handle("/", requestHandler(ctx, bot))
 	srv := &http.Server{
 		Addr:              fmt.Sprintf(":%d", bot.BotConfig.HttpPort()),
@@ -327,6 +328,13 @@ func requestHandler(
 		} else {
 			writeResponse(w, http.StatusCreated, "address mapping created: "+btcAddr+" -> "+requestBody.Instruction)
 		}
+		// BOT-PEER-SYNC-1: tell the standby instances about it now, so they watch
+		// it without waiting for their next pull. Only when it is new HERE, which
+		// is what stops a push bouncing between instances forever.
+		if instrCreated {
+			bot.PushInstructionToPeers(requestBody.Instruction)
+		}
+
 		if addrExists && !instrCreated {
 			return // already watched: the main loop maps its deposits
 		}
@@ -348,6 +356,55 @@ type signatureEntry struct {
 type signRequest struct {
 	TxID       string           `json:"tx_id"      validate:"required"`
 	Signatures []signatureEntry `json:"signatures" validate:"required,min=1,dive"`
+}
+
+// instructionsHandler serves GET /instructions for sibling instances
+// (BOT-PEER-SYNC-1): the deposit instructions this bot watches, so a standby can
+// catch up on everything it missed while it was down.
+//
+// Authenticated with PeerApiKey, never public and never OpsApiKey: the list names
+// the VSC account behind every deposit address this bot has handed out. An empty
+// PeerApiKey disables the endpoint, like /sign and /retry.
+func instructionsHandler(
+	globalCtx context.Context,
+	bot *mapper.Bot,
+) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		apiKey := bot.BotConfig.PeerApiKey()
+		if apiKey == "" {
+			writeResponse(w, http.StatusForbidden, "instruction sync is disabled: set PeerApiKey in config.json")
+			return
+		}
+		if !authorizedBearer(r.Header.Get("Authorization"), apiKey) {
+			writeResponse(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+
+		var since time.Time
+		if raw := r.URL.Query().Get("since"); raw != "" {
+			parsed, err := time.Parse(time.RFC3339, raw)
+			if err != nil {
+				writeResponse(w, http.StatusBadRequest, "since must be an RFC3339 timestamp")
+				return
+			}
+			since = parsed.UTC()
+		}
+
+		ctx, cancel := context.WithTimeout(globalCtx, 60*time.Second)
+		defer cancel()
+		resp, err := bot.ListInstructionsSince(ctx, since)
+		if err != nil {
+			writeResponse(w, http.StatusInternalServerError, "could not read the deposit instructions")
+			writeError(err)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if err := json.NewEncoder(w).Encode(resp); err != nil {
+			writeError(err)
+		}
+	}
 }
 
 func signHandler(

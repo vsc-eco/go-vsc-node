@@ -103,7 +103,8 @@ func TestEVMAttestNeed1_ProofWantedUntilTheStoredHeightReachesTheDeploy(t *testi
 		{Gen: 2, Status: btcvault.VaultStatusPending, KeyID: "k2", Address: "0x6813eb9362372eef6200f3b1dbc3f819671cba69"},
 	}}
 	view.Active = &view.Gens[0]
-	l2.set("vsc1bridge", depositAttestedKey(1), "100") // the active one is attested
+	l2.set("vsc1bridge", depositAttestedKey(1), "100")   // the active one is attested
+	l2.set("vsc1bridge", depositV2AttestedKey(1), "100") // and its MagiDepositV2 (AFFILIATE-HBD-1)
 	old := depositAttestEvery
 	depositAttestEvery = 0
 	t.Cleanup(func() { depositAttestEvery = old })
@@ -167,10 +168,16 @@ func TestEVMAttestNeed1_ProofWantedUntilTheStoredHeightReachesTheDeploy(t *testi
 	}
 	l2.set("vsc1bridge", depositAttestedKey(2), "150")
 	pass(view)
+	if cp.DepositAttestWantTip != 150 {
+		t.Fatalf("gen 2's MagiDepositV2 is not attested yet: want tip %d, want 150", cp.DepositAttestWantTip)
+	}
+	l2.set("vsc1bridge", depositV2AttestedKey(2), "150")
+	pass(view)
 	if cp.DepositAttestWantTip != 0 {
 		t.Fatalf("a generation attested elsewhere is still wanted (%d)", cp.DepositAttestWantTip)
 	}
 	l2.set("vsc1bridge", depositAttestedKey(2), "")
+	l2.set("vsc1bridge", depositV2AttestedKey(2), "")
 	// no longer a candidate (superseded / cancelled): dropped
 	pass(view)
 	only := vaultView{Registry: true, Gens: view.Gens[:1]}
@@ -192,7 +199,8 @@ func TestEVMAttestNeed1_ProofWantedUntilTheStoredHeightReachesTheDeploy(t *testi
 	attestOK = true
 	pass(view)
 	calls := submittedCalls(t, l2)
-	if len(calls) != 1 || calls[0].Action != "attestDepositContract" || !strings.Contains(calls[0].Payload, `"gen":2`) {
-		t.Fatalf("want one attestDepositContract for gen 2, got %+v", calls)
+	if len(calls) != 2 || calls[0].Action != "attestDepositContract" || !strings.Contains(calls[0].Payload, `"gen":2`) ||
+		strings.Contains(calls[0].Payload, `"version"`) || !strings.Contains(calls[1].Payload, `"gen":2`) || !strings.Contains(calls[1].Payload, `"version":2`) {
+		t.Fatalf("want attestDepositContract for gen 2's MagiDeposit and MagiDepositV2, got %+v", calls)
 	}
 }

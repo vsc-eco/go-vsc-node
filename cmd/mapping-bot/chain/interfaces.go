@@ -91,6 +91,14 @@ type ChainConfig struct {
 	BlockInterval time.Duration
 	// SleepInterval is how long to sleep when at the chain tip before checking for a new block.
 	// Shorter than BlockInterval since some chains have variable block times.
+	//
+	// Keep this at a minute for any network served by a PUBLIC Esplora API, which
+	// is every mainnet and testnet here (only regtest talks to a local node). The
+	// testnets used to poll at 10s - six times the mainnet rate, for no gain, since
+	// their BlockInterval is identical to their mainnet twin's. mempool.space
+	// rate-limited and then IP-blocked an operator's host over it (Dec 2026), which
+	// looks exactly like a chain stall: the bot stops seeing new blocks while every
+	// other host still reads the same API fine.
 	SleepInterval time.Duration
 	// DropHeightDiff is how many blocks old an address must be before cleanup.
 	DropHeightDiff uint64

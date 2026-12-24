@@ -55,10 +55,11 @@ func (b *Bot) HandleMap(
 		return false
 	}
 
-	if lastContractHeight < b.contractHeightNeededFor(blockHeight) {
+	if lastContractHeight < b.contractHeightNeededToAct(blockHeight) {
 		b.L.Info("delaying processing, block not yet deep enough in the contract",
 			"blockHeight", blockHeight, "contractHeight", lastContractHeight,
-			"confirmationsRequired", b.Chain.ConfirmationsRequired)
+			"confirmationsRequired", b.Chain.ConfirmationsRequired,
+			"standbyDelayBlocks", b.standbyDelay())
 		return false
 	}
 
@@ -189,6 +190,38 @@ func (b *Bot) HandleExistingTxs(chainAddress string) {
 		return
 	}
 
+	// BOT-MAP-DEPTH-1, in the one map path that never had it. HandleMap waits for
+	// the contract to hold a deposit's block deeply enough and the confirmSpend
+	// pass does the same, but this scan mapped the moment it found a deposit. The
+	// contract measures depth as tip - minedHeight and refuses anything shallower,
+	// and a refused map is charged, so a standby that pulls instructions from a
+	// peer could burn RC on every deposit only a block or two old (testnet
+	// 2026-12-20: 2,930 RC on a deposit mined in the chain tip itself).
+	//
+	// Skipping a shallow block is safe: it is at or above the bot's own height,
+	// because the main loop only advances past a block it mapped and that required
+	// this same depth, so the main loop still reaches it. Below the prune floor
+	// the header is gone for good and no map can ever verify it (the alarm in
+	// failed_map_retry.go says so), and there the skip saves a guaranteed failure.
+	//
+	// A read that fails gates nothing, as everywhere else here: a historical
+	// deposit behind the bot's height has no second path to being credited, and
+	// losing it would be worse than paying for one refused map.
+	var contractHeight uint64
+	depthKnown := false
+	if hs, herr := b.gql().FetchLastHeight(ctx); herr != nil {
+		b.L.Warn("historical tx scan: contract height unreadable; mapping without the depth gate", "err", herr)
+	} else if h, perr := strconv.ParseUint(hs, 10, 64); perr != nil {
+		b.L.Warn("historical tx scan: contract height is not a number; mapping without the depth gate", "value", hs)
+	} else {
+		contractHeight, depthKnown = h, true
+	}
+	pruneFloor, pruneFloorSet, pferr := b.gql().FetchPruneFloor(ctx)
+	if pferr != nil {
+		pruneFloorSet = false
+		b.L.Warn("historical tx scan: contract prune floor unreadable; no block is judged unprovable", "err", pferr)
+	}
+
 	blockTxIDs := make(map[string]map[string]uint64)
 	for _, entry := range entries {
 		if !entry.Confirmed {
@@ -217,6 +250,18 @@ func (b *Bot) HandleExistingTxs(chainAddress string) {
 		for _, h := range wantedTxIDs {
 			blockHeight = h
 			break
+		}
+		if depositUnprovable(blockHeight, pruneFloor, pruneFloorSet) {
+			b.L.Warn("historical tx scan: block is below the contract's prune floor, so no map for it can be verified; skipped",
+				"blockHash", blockHash, "blockHeight", blockHeight, "pruneFloor", pruneFloor)
+			continue
+		}
+		if depthKnown && contractHeight < b.contractHeightNeededToAct(blockHeight) {
+			b.L.Info("historical tx scan: block not yet deep enough in the contract; left to the main loop",
+				"blockHeight", blockHeight, "contractHeight", contractHeight,
+				"confirmationsRequired", b.Chain.ConfirmationsRequired,
+				"standbyDelayBlocks", b.standbyDelay())
+			continue
 		}
 		blockBytes, err := b.Chain.Client.GetRawBlock(blockHash)
 		if err != nil {
@@ -312,4 +357,40 @@ func (b *Bot) contractHeightNeededFor(h uint64) uint64 {
 		return h
 	}
 	return h + b.Chain.ConfirmationsRequired
+}
+
+// standbyDelay is this instance's StandbyDelayBlocks, 0 when unconfigured.
+func (b *Bot) standbyDelay() uint64 {
+	if b.BotConfig == nil {
+		return 0
+	}
+	return b.BotConfig.StandbyDelayBlocks()
+}
+
+// contractHeightNeededToAct is contractHeightNeededFor plus this instance's
+// StandbyDelayBlocks: the contract height at which THIS bot acts on block h.
+//
+// BOT-STANDBY-2: the delay used to be counted from the CHAIN TIP, in main.go,
+// while every action waits on the CONTRACT height. The contract's headers come
+// from the chain, so its height can never exceed the tip: once
+// contractHeight >= h + ConfirmationsRequired the tip is already past
+// h + ConfirmationsRequired too, and any delay at or below ConfirmationsRequired
+// (4 on mainnet, 2 on testnet - and the README recommended 1) was satisfied
+// before the depth gate ever opened. The standby then acted in the same moment as
+// the primary and paid RC racing it. Measured on testnet 2026-12-20: a standby
+// configured with StandbyDelayBlocks 1 logged ZERO holds and 165 depth waits.
+//
+// Counting the delay in contract depth instead makes the order deterministic: the
+// primary acts at h + ConfirmationsRequired, a standby at 1 acts a full block
+// later, by which time it finds the deposit observed (ParseBlock) or the spend
+// settled and submits nothing at all. Two standbys want different numbers (1, 2).
+//
+// The vault-rotation driver keeps the plain depth: those ops are owner-only, so
+// at most one instance can run them and there is no race to lose.
+func (b *Bot) contractHeightNeededToAct(h uint64) uint64 {
+	needed := b.contractHeightNeededFor(h)
+	if b.BotConfig == nil {
+		return needed
+	}
+	return needed + b.BotConfig.StandbyDelayBlocks()
 }

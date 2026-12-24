@@ -223,12 +223,12 @@ func TestS5BTC_PurgeAlarmWindow(t *testing.T) {
 	vaults := []btcvault.Vault{{Generation: 0, Status: btcvault.VaultStatusInactive, InactiveHeight: 1000}, {Generation: 1, Status: btcvault.VaultStatusActive}}
 	d := failedDeposit{tx: "ab", block: 990, found: true, creditable: true, gens: []uint32{0}}
 	bot.ChainParams = &chaincfg.MainNetParams
-	assert.Empty(t, bot.failedMapPurgeAlarm(d, vaults, 1000+4320-1008-1), "8 days out")
-	a := bot.failedMapPurgeAlarm(d, vaults, 1000+4320-1008)
+	assert.Empty(t, bot.failedMapPurgeAlarm(d, vaults, 1000+4320-1008-1, 0, false), "8 days out")
+	a := bot.failedMapPurgeAlarm(d, vaults, 1000+4320-1008, 0, false)
 	assert.True(t, strings.Contains(a, "generation 0") && strings.Contains(a, "5320"), a)
-	assert.Empty(t, bot.failedMapPurgeAlarm(failedDeposit{tx: "cd", found: true, creditable: true, gens: []uint32{1}}, vaults, 5000), "to the Active generation")
+	assert.Empty(t, bot.failedMapPurgeAlarm(failedDeposit{tx: "cd", found: true, creditable: true, gens: []uint32{1}}, vaults, 5000, 0, false), "to the Active generation")
 	bot.ChainParams = &chaincfg.TestNet4Params
-	assert.NotEmpty(t, bot.failedMapPurgeAlarm(d, vaults, 1000), "testnet: from the Inactive height")
+	assert.NotEmpty(t, bot.failedMapPurgeAlarm(d, vaults, 1000, 0, false), "testnet: from the Inactive height")
 }
 
 // The doubled limit never goes above callAboveCapCeiling (row 96d's bound on a
@@ -295,4 +295,48 @@ func TestS5BTC_RetriesWaitWhilePaused(t *testing.T) {
 	gql.readErr = nil
 	bot.RetryFailedMaps()
 	assert.Equal(t, calls+1, len(caller.getCalls()), "unpaused: mapped again")
+}
+
+// A deposit whose block is below the contract's prune floor can never be mapped
+// again: verifyTransaction reads the header out of contract state at that height
+// and pruning deleted it, so the proof cannot be rebuilt whatever the generation
+// still says. Stop retrying (each try is refused on chain and charged anyway) and
+// send the operator to hand recovery instead of /retry.
+func TestS5BTC_APrunedBlockStopsTheRetriesAndAlarms(t *testing.T) {
+	bot, gql, caller, _, _ := s5Record(t)
+	calls := len(caller.getCalls())
+	// The deposit is in block 100; the contract has pruned everything under 150.
+	gql.pruneFloor = "150"
+	bot.vaultRegistryFn = func(context.Context) ([]btcvault.Vault, error) {
+		// Its generation is still Inactive and still credited - the old alarm
+		// looked only at this and told the operator to retry.
+		return []btcvault.Vault{{Generation: 0, Status: btcvault.VaultStatusInactive, InactiveHeight: 90}}, nil
+	}
+
+	bot.RetryFailedMaps()
+	s5DueNow(bot)
+	bot.RetryFailedMaps()
+	assert.Equal(t, calls, len(caller.getCalls()), "no retry for a deposit whose header is pruned")
+
+	alarms := bot.PurgeAlarms()
+	require.Len(t, alarms, 1)
+	assert.Contains(t, alarms[0], "prune floor", alarms[0])
+	assert.Contains(t, alarms[0], "recover it by hand", alarms[0])
+	assert.NotContains(t, alarms[0], "/retry",
+		"the whole point: it must stop telling the operator to retry something unprovable")
+}
+
+// The floor only decides when it was actually read, and only for blocks under it.
+func TestS5BTC_PurgeAlarmPruneFloor(t *testing.T) {
+	bot, _, _, _, _, _, _ := s5World(t, "")
+	vaults := []btcvault.Vault{{Generation: 0, Status: btcvault.VaultStatusActive}}
+	d := failedDeposit{tx: "ab", block: 990, found: true, creditable: true, gens: []uint32{0}}
+
+	a := bot.failedMapPurgeAlarm(d, vaults, 5000, 1000, true)
+	assert.Contains(t, a, "prune floor", "below the floor: unprovable")
+
+	assert.Empty(t, bot.failedMapPurgeAlarm(d, vaults, 5000, 990, true),
+		"at the floor its header is still kept")
+	assert.Empty(t, bot.failedMapPurgeAlarm(d, vaults, 5000, 0, false),
+		"an unreadable floor judges nothing, as in the confirmSpend pass")
 }

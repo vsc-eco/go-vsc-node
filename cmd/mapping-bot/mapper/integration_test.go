@@ -34,6 +34,11 @@ func (c *testBotConfig) OpsApiKey() string  { return "" }
 func (c *testBotConfig) FilePath() string   { return "" }
 func (c *testBotConfig) RcLimit() uint64    { return 10000 }
 
+func (testBotConfig) Peers() []PeerBot                { return nil }
+func (testBotConfig) PeerApiKey() string              { return "" }
+func (testBotConfig) PeerSyncInterval() time.Duration { return time.Minute }
+func (testBotConfig) StandbyDelayBlocks() uint64      { return 0 }
+
 // newTestBotWithMocks creates a Bot wired to all mock dependencies.
 // Returns the bot and all mocks so the caller can inspect/configure them.
 func newTestBotWithMocks() (
@@ -729,4 +734,125 @@ func TestHandleConfirmations_MultipleTransactions(t *testing.T) {
 	assert.Equal(t, database.TxStateConfirmed, state.txs["txA"].State)
 	assert.Equal(t, database.TxStateSent, state.txs["txB"].State)
 	state.mu.Unlock()
+}
+
+// historicalScanWorld is TestHandleExistingTxs_MapsHistoricalForNewAddress's setup:
+// one confirmed deposit in block 100 at a freshly known address.
+func historicalScanWorld(t *testing.T) (*Bot, *mockGraphQL, *mockContractCaller) {
+	t.Helper()
+	bot, gql, caller, _, addr, chainClient := newTestBotWithMocks()
+	gql.txStatuses = map[string]string{"mock-tx-id": "CONFIRMED"}
+	bot.Chain.ConfirmationsRequired = 2 // as testnet3/testnet4 are
+
+	depositAddr := "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx"
+	addr.instructions[depositAddr] = "deposit_to=hive:testuser"
+	blockBytes := buildTestBlock(t, depositAddr, &chaincfg.TestNet4Params)
+	var block wire.MsgBlock
+	require.NoError(t, block.Deserialize(bytes.NewReader(blockBytes)))
+	require.GreaterOrEqual(t, len(block.Transactions), 2)
+	historicalTxID := block.Transactions[1].TxID()
+
+	chainClient.rawBlocks["block-100"] = blockBytes
+	chainClient.addressTxs[depositAddr] = []chain.TxHistoryEntry{{TxID: historicalTxID, Confirmed: true}}
+	chainClient.txDetails[historicalTxID] = chain.TxConfirmationDetails{
+		Confirmed: true, BlockHeight: 100, BlockHash: "block-100", TxIndex: 1,
+	}
+	return bot, gql, caller
+}
+
+// BOT-MAP-DEPTH-1 in the historical scan. The contract refuses a map whose block
+// it does not hold deeply enough, and charges for it, so mapping the moment the
+// scan finds a deposit burns RC on anything recent. The main loop has waited for
+// the depth since Oct 2026; this path had not (testnet 2026-12-20: 2,930 RC on a
+// deposit mined in the chain tip itself, found via a peer-pulled instruction).
+func TestHandleExistingTxs_LeavesAShallowBlockToTheMainLoop(t *testing.T) {
+	bot, gql, caller := historicalScanWorld(t)
+
+	gql.lastHeight = "101" // block 100 needs 102: one short
+	bot.HandleExistingTxs("tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx")
+	assert.Empty(t, caller.getCalls(), "a shallow block is left to the main loop, not paid for here")
+
+	gql.lastHeight = "102" // deep enough now
+	bot.HandleExistingTxs("tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx")
+	calls := caller.getCalls()
+	require.Len(t, calls, 1, "and it is mapped once the depth is there")
+	assert.Equal(t, "map", calls[0].Action)
+}
+
+// Below the prune floor the header is gone for good, so the map could never
+// verify: skipping it saves a guaranteed, charged failure.
+func TestHandleExistingTxs_SkipsABlockBelowThePruneFloor(t *testing.T) {
+	bot, gql, caller := historicalScanWorld(t)
+	gql.lastHeight = "500" // plenty deep
+	gql.pruneFloor = "150" // but block 100 is under the floor
+
+	bot.HandleExistingTxs("tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx")
+	assert.Empty(t, caller.getCalls(), "no map for a block whose header the contract has dropped")
+}
+
+// An unreadable gate must not cost a deposit: a historical one behind the bot's
+// own height has no second path to being credited.
+func TestHandleExistingTxs_AnUnreadableHeightStillMaps(t *testing.T) {
+	bot, gql, caller := historicalScanWorld(t)
+	gql.readErr = map[string]error{"FetchLastHeight": assert.AnError}
+
+	bot.HandleExistingTxs("tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx")
+	assert.Len(t, caller.getCalls(), 1, "mapped anyway: losing it would be worse than one refused map")
+}
+
+// standbyBotConfig is testBotConfig with a StandbyDelayBlocks that is not zero.
+type standbyBotConfig struct {
+	testBotConfig
+	delay uint64
+}
+
+func (c *standbyBotConfig) StandbyDelayBlocks() uint64 { return c.delay }
+
+// BOT-STANDBY-2: the delay has to be counted in CONTRACT depth, because that is
+// what every action waits on. Counted from the chain tip it never fired at all:
+// the contract's headers come from the chain, so contractHeight >= h + C already
+// implies tip >= h + C, and any delay <= C (4 mainnet, 2 testnet, README said 1)
+// was spent before the depth gate opened. A standby then mapped in the same
+// moment as the primary and paid RC racing it.
+func TestStandbyDelayIsCountedInContractDepth(t *testing.T) {
+	primary, _, _, _, _, _ := newTestBotWithMocks()
+	primary.Chain.ConfirmationsRequired = 4 // as mainnet is
+
+	standby, _, _, _, _, _ := newTestBotWithMocks()
+	standby.Chain.ConfirmationsRequired = 4
+	standby.BotConfig = &standbyBotConfig{delay: 1}
+
+	assert.Equal(t, uint64(104), primary.contractHeightNeededToAct(100),
+		"the primary acts at the plain confirmation depth")
+	assert.Equal(t, uint64(105), standby.contractHeightNeededToAct(100),
+		"a standby at 1 acts a full contract block later")
+	assert.Equal(t, uint64(104), standby.contractHeightNeededFor(100),
+		"the plain depth is unchanged, for the owner-only rotation driver")
+
+	two := &standbyBotConfig{delay: 2}
+	standby.BotConfig = two
+	assert.Equal(t, uint64(106), standby.contractHeightNeededToAct(100),
+		"a second standby is ordered behind the first")
+}
+
+// The regression itself: at the height the primary acts on, a standby must not.
+func TestHandleMap_AStandbyWaitsOneBlockPastThePrimary(t *testing.T) {
+	bot, gql, caller, _, addr, _ := newTestBotWithMocks()
+	bot.Chain.ConfirmationsRequired = 2
+	bot.BotConfig = &standbyBotConfig{delay: 1}
+	gql.txStatuses = map[string]string{"mock-tx-id": "CONFIRMED"}
+
+	depositAddr := "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx"
+	addr.instructions[depositAddr] = "deposit_to=hive:testuser"
+	blockBytes := buildTestBlock(t, depositAddr, &chaincfg.TestNet4Params)
+
+	gql.lastHeight = "102" // exactly the primary's threshold for block 100
+	assert.False(t, bot.HandleMap(blockBytes, 100), "the block is kept, not mapped")
+	assert.Empty(t, caller.getCalls(), "the standby does not race the primary here")
+
+	gql.lastHeight = "103" // one deeper: the primary has had its turn
+	require.True(t, bot.HandleMap(blockBytes, 100))
+	calls := caller.getCalls()
+	require.Len(t, calls, 1)
+	assert.Equal(t, "map", calls[0].Action)
 }

@@ -525,17 +525,19 @@ func (e *ethRPC) getCode(addr string) (string, error) {
 // deploys it (the deterministic CREATE2 proxy, salt 0; permissionless).
 func checkDepositContracts(warn func(string, ...any), rpc *ethRPC, vaults []string) {
 	for _, v := range vaults {
-		dc := depositContractAddress(v)
-		if dc == "" {
-			continue
-		}
-		code, err := rpc.getCode(dc)
-		if err != nil {
-			warn("I-28: cannot read the MagiDeposit's code", "magideposit", dc, "vault", v, "err", err)
-			continue
-		}
-		if code == "" || code == "0x" {
-			warn(fmt.Sprintf("I-28: MagiDeposit %s of vault %s is not deployed: deposit(recipient) calls to it succeed on L1 and are never credited; deploy it (CREATE2 proxy, salt 0) before depositAddress() names it", dc, v))
+		for i, dc := range depositContracts(v) {
+			name := "MagiDeposit"
+			if i == 1 {
+				name = "MagiDepositV2" // AFFILIATE-HBD-1: depositAddressV2()
+			}
+			code, err := rpc.getCode(dc)
+			if err != nil {
+				warn("I-28: cannot read the "+name+"'s code", "magideposit", dc, "vault", v, "err", err)
+				continue
+			}
+			if code == "" || code == "0x" {
+				warn(fmt.Sprintf("I-28: %s %s of vault %s is not deployed: deposit(recipient) calls to it succeed on L1 and are never credited; deploy it (CREATE2 proxy, salt 0) before the bridge names it", name, dc, v))
+			}
 		}
 	}
 }

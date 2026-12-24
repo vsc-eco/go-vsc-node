@@ -96,7 +96,8 @@ func VerifyAddress(addr string, mainnet bool) string {
 
 	case strings.HasPrefix(addr, "hive:"):
 		username := strings.TrimPrefix(addr, "hive:")
-		if !hivePattern.MatchString(username) || len(username) < 3 || len(username) >= 17 {
+		// The length first: the pattern reads the whole string.
+		if len(username) < 3 || len(username) >= 17 || !hivePattern.MatchString(username) {
 			return "unknown"
 		}
 		return "user:hive"

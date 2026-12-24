@@ -170,6 +170,18 @@ func (a *Applier) ApplySwapFees(
 		return sdkErr[wasm_context.PendulumSwapFeeResult](errNotWhitelisted)
 	}
 
+	// Parsed only now, for a whitelisted pool, whose numbers are its own
+	// reserves and at most half of them.
+	if args.XDec != "" {
+		var ok1, ok2, ok3 bool
+		args.XBig, ok1 = new(big.Int).SetString(args.XDec, 10)
+		args.XReserveBig, ok2 = new(big.Int).SetString(args.XReserveDec, 10)
+		args.YReserveBig, ok3 = new(big.Int).SetString(args.YReserveDec, 10)
+		if !ok1 || !ok2 || !ok3 {
+			return sdkErr[wasm_context.PendulumSwapFeeResult](errInvalidArgument)
+		}
+	}
+
 	// Validate inputs. bigAmounts (0.13.0, SP-0d): the SDK handed big amounts.
 	bigAmounts := args.XBig != nil
 	var xBig, xReserveBig, yReserveBig *big.Int

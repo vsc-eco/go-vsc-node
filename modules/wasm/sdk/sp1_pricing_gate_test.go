@@ -67,7 +67,7 @@ func (c *bigSwapCtx) BigSwapAmountsActive() bool        { return c.big }
 func (c *bigSwapCtx) IOSession() wasm_context.IOSession { return c.sess }
 func (c *bigSwapCtx) PendulumApplySwapFees(a wasm_context.PendulumSwapFeeArgs) result.Result[wasm_context.PendulumSwapFeeResult] {
 	c.got = &a
-	if a.XBig == nil {
+	if a.XDec == "" {
 		return result.Ok(wasm_context.PendulumSwapFeeResult{UserOutput: 7})
 	}
 	one := big.NewInt(1)
@@ -91,7 +91,7 @@ func TestPendulumSwapFees_BigAmountsFollowTheGate(t *testing.T) {
 	if res.IsErr() {
 		t.Fatalf("0.13: %v", res.UnwrapErr())
 	}
-	if c.got == nil || c.got.YReserveBig == nil || c.got.YReserveBig.String() != "100000000000000000000" || c.got.YReserve != 0 {
+	if c.got == nil || c.got.YReserveDec != "100000000000000000000" || c.got.YReserve != 0 {
 		t.Fatalf("0.13: applier got %+v, want the big reserve", c.got)
 	}
 	if !strings.Contains(res.Unwrap().Result, `"user_output":"99000000000000000000"`) {
@@ -102,7 +102,7 @@ func TestPendulumSwapFees_BigAmountsFollowTheGate(t *testing.T) {
 	small := `{"asset_in":"hbd","asset_out":"eth","x":"1","x_reserve":"2","y_reserve":"3"}`
 	c2 := &bigSwapCtx{}
 	res = fn(context.WithValue(context.Background(), wasm_context.WasmExecCtxKey, wasm_context.ExecContextValue(c2)), small)
-	if res.IsErr() || c2.got == nil || c2.got.XBig != nil || c2.got.YReserve != 3 {
+	if res.IsErr() || c2.got == nil || c2.got.XDec != "" || c2.got.YReserve != 3 {
 		t.Fatalf("below 0.13 within int64: %v %+v", res, c2.got)
 	}
 }

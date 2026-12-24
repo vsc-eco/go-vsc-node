@@ -65,9 +65,9 @@ func TestRealWasm_OPTION2_RolledETHPayoutIsSentAgainThenGoesBack(t *testing.T) {
 	}
 	books("after the swap")
 	l1 := uint64(102)
-	// Every send pays its own gas out of the payout (60,000 x 3.5 gwei here):
+	// Every send pays its own gas out of the payout (60,000 x 2 gwei here):
 	// the reserve only lends it.
-	sendGas := new(big.Int).Mul(big.NewInt(60_000), big.NewInt(3_500_000_000))
+	sendGas := new(big.Int).Mul(big.NewInt(60_000), big.NewInt(2_000_000_000))
 	expect := new(big.Int).Set(first.Amount)
 	for n := uint64(0); n < 3; n++ {
 		ps := rwPending(t, c, n)

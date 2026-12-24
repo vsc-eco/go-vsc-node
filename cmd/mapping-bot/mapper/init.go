@@ -52,6 +52,12 @@ type BotConfiger interface {
 	OpsApiKey() string
 	FilePath() string
 	RcLimit() uint64
+	// Peers, PeerApiKey, PeerSyncInterval and StandbyDelayBlocks drive the
+	// standby instances (BOT-PEER-SYNC-1 / BOT-STANDBY-1).
+	Peers() []PeerBot
+	PeerApiKey() string
+	PeerSyncInterval() time.Duration
+	StandbyDelayBlocks() uint64
 }
 
 type Bot struct {
@@ -115,7 +121,7 @@ type Bot struct {
 	pendingSenders senderProofs
 	// senderProbe: whether the deployed contract takes proveSender.
 	senderProbe senderProofProbe
-	sendHomeMu    sync.Mutex // one keeper pass at a time
+	sendHomeMu  sync.Mutex // one keeper pass at a time
 
 	// Recorded maps the bot maps again, and their purge alarms
 	// (failed_map_retry.go, BOT-DEADLETTER-PURGE-STUCK-1).

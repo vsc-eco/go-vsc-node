@@ -502,3 +502,37 @@ func (s *StateStore) ClearAllTransactions(ctx context.Context) error {
 	_, err := s.txCollection.DeleteMany(ctx, bson.M{})
 	return err
 }
+
+// PendingReconcileGrace is how long a pending transaction is left alone before
+// DeletePendingNotIn will consider it stale. It guards against deleting a spend
+// that the contract created between the caller's read and this write, and
+// against a GraphQL node that briefly served state from behind the tip.
+const PendingReconcileGrace = 15 * time.Minute
+
+// DeletePendingNotIn removes pending transactions whose txid is not in live, the
+// contract's current set of pending spends. A spend the contract no longer lists
+// has settled (its confirmSpend landed, from this instance or another) or was
+// abandoned, so nothing will ever sign or post it again.
+//
+// BOT-PENDING-STALE-1: without this, such a record stays pending forever. It is
+// never posted (BOT-ABANDON-1 skips it) and never deleted (the 24h cleanup only
+// prunes *sent* txs), but GetAllPendingSigHashes still counts its sig hashes, so
+// /health reports pendingUnsigned and returns 503 permanently after 20 minutes.
+// A standby instance hits this for every spend the primary settles.
+//
+// Only call this with a live set that was read successfully — an empty live set
+// is taken to mean "the contract has no pending spends", not "the read failed".
+func (s *StateStore) DeletePendingNotIn(ctx context.Context, live []string) (int64, error) {
+	filter := bson.M{
+		"state":     TxStatePending,
+		"createdAt": bson.M{"$lt": time.Now().UTC().Add(-PendingReconcileGrace)},
+	}
+	if len(live) > 0 {
+		filter["_id"] = bson.M{"$nin": live}
+	}
+	result, err := s.txCollection.DeleteMany(ctx, filter)
+	if err != nil {
+		return 0, fmt.Errorf("failed to delete settled pending transactions: %w", err)
+	}
+	return result.DeletedCount, nil
+}

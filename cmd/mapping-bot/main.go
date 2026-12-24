@@ -36,6 +36,12 @@ func releaseBlockLease(bot *mapper.Bot, blockHeight uint64, instanceID string) {
 	}
 }
 
+// BOT-STANDBY-2: StandbyDelayBlocks used to be enforced here, against the chain
+// tip, while every action waits on the CONTRACT height - so any delay at or below
+// ConfirmationsRequired never fired at all (see contractHeightNeededToAct). The
+// delay is now part of the depth each action waits for, which is both the gate
+// that matters and the only one a standby can be ordered behind the primary by.
+
 // sleepOrStop waits d, or less if a shutdown signal arrives.
 func sleepOrStop(stop context.Context, d time.Duration) {
 	select {
@@ -167,6 +173,11 @@ func main() {
 	httpCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go mapBotHttpServer(httpCtx, db.Addresses, bot)
+	// BOT-PEER-SYNC-1: pull the sibling instances' deposit instructions, starting
+	// now. An instance that was down (or is new) cannot derive an address for an
+	// instruction it never saw, so until this first pass finishes a standby
+	// watches only what was requested through itself.
+	go bot.RunPeerSync(httpCtx)
 
 	// BOT-LEASE-1 (testnet 2026-10-06): a stop used to kill the bot mid-cycle with
 	// the block lease held, so the next start sat idle and silent for up to
@@ -206,6 +217,16 @@ func main() {
 			_, err = db.State.DeleteOldSentTransactions(ctx, 7*24*time.Hour)
 			if err != nil {
 				bot.L.Error("error deleting old sent transactions", "err", err)
+			}
+			// BOT-PENDING-STALE-1: the per-cycle reconcile (mapper.reconcilePending)
+			// drops a pending spend as soon as the contract stops listing it. This is
+			// the backstop for one whose txid the contract never listed again while
+			// the spend set was unreadable — otherwise it counts towards
+			// /health pendingUnsigned forever.
+			if n, err := db.State.DeleteOldPendingTransactions(ctx, 7*24*time.Hour); err != nil {
+				bot.L.Error("error deleting old pending transactions", "err", err)
+			} else if n > 0 {
+				bot.L.Info("deleted pending spends older than 7 days", "count", n)
 			}
 			lastClear = time.Now()
 		}

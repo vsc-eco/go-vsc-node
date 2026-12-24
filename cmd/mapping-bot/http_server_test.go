@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 	"time"
 	"vsc-node/cmd/mapping-bot/chain"
@@ -28,6 +29,9 @@ import (
 type testBotConfig struct {
 	primaryKey string
 	backupKey  string
+	peers      []mapper.PeerBot
+	peerApiKey string
+	standby    uint64
 }
 
 func (c *testBotConfig) ContractId() string { return "test-contract" }
@@ -38,6 +42,11 @@ func (c *testBotConfig) SignApiKey() string { return "test-sign-key" }
 func (c *testBotConfig) OpsApiKey() string  { return "test-ops-key" }
 func (c *testBotConfig) FilePath() string   { return "test-config.json" }
 func (c *testBotConfig) RcLimit() uint64    { return 10000 }
+
+func (c *testBotConfig) Peers() []mapper.PeerBot         { return c.peers }
+func (c *testBotConfig) PeerApiKey() string              { return c.peerApiKey }
+func (c *testBotConfig) PeerSyncInterval() time.Duration { return time.Minute }
+func (c *testBotConfig) StandbyDelayBlocks() uint64      { return c.standby }
 
 // noopChainClient prevents any real blockchain calls from being made.
 type noopChainClient struct {
@@ -402,4 +411,85 @@ func TestRequestHandlerRateLimited(t *testing.T) {
 	if code := send("198.51.100.7:1000", 999); code == http.StatusTooManyRequests {
 		t.Fatal("another client was refused")
 	}
+}
+
+// BOT-PEER-SYNC-1: GET /instructions lets a standby instance catch up on the
+// deposit instructions it never saw. The list names the VSC account behind every
+// deposit address handed out, so it is gated on PeerApiKey — not public, and not
+// the OpsApiKey a frontend or monitor may hold.
+func TestInstructionsHandler(t *testing.T) {
+	db := setupTestDatabase(t)
+	bot := newTestBot(t, db)
+	cfg := bot.BotConfig.(*testBotConfig)
+
+	instruction := "deposit_to=hive:standby-sync"
+	_, err := bot.TouchInstruction(t.Context(), instruction)
+	require.NoError(t, err)
+
+	t.Run("403 when PeerApiKey is unset", func(t *testing.T) {
+		cfg.peerApiKey = ""
+		req, err := http.NewRequest(http.MethodGet, "/instructions", nil)
+		require.NoError(t, err)
+		w := httptest.NewRecorder()
+		instructionsHandler(t.Context(), bot).ServeHTTP(w, req)
+		assert.Equal(t, http.StatusForbidden, w.Code, "the endpoint is off until a token is configured")
+	})
+
+	cfg.peerApiKey = "test-peer-key"
+	t.Cleanup(func() { cfg.peerApiKey = "" })
+
+	t.Run("401 without the token", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, "/instructions", nil)
+		require.NoError(t, err)
+		w := httptest.NewRecorder()
+		instructionsHandler(t.Context(), bot).ServeHTTP(w, req)
+		assert.Equal(t, http.StatusUnauthorized, w.Code)
+		assert.NotContains(t, w.Body.String(), instruction, "an unauthorized caller learns no instruction")
+	})
+
+	t.Run("401 with the ops token", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, "/instructions", nil)
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "Bearer "+cfg.OpsApiKey())
+		w := httptest.NewRecorder()
+		instructionsHandler(t.Context(), bot).ServeHTTP(w, req)
+		assert.Equal(t, http.StatusUnauthorized, w.Code, "ops access must not disclose depositor accounts")
+	})
+
+	t.Run("200 with the peer token", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, "/instructions", nil)
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "Bearer test-peer-key")
+		w := httptest.NewRecorder()
+		instructionsHandler(t.Context(), bot).ServeHTTP(w, req)
+		require.Equal(t, http.StatusOK, w.Code)
+
+		var resp mapper.InstructionsResponse
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		assert.Contains(t, resp.Instructions, instruction)
+		assert.False(t, resp.AsOf.IsZero(), "asOf is the caller's next cursor")
+	})
+
+	t.Run("400 on an unparseable since", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, "/instructions?since=yesterday", nil)
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "Bearer test-peer-key")
+		w := httptest.NewRecorder()
+		instructionsHandler(t.Context(), bot).ServeHTTP(w, req)
+		assert.Equal(t, http.StatusBadRequest, w.Code)
+	})
+
+	t.Run("a since after the request filters it out", func(t *testing.T) {
+		future := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
+		req, err := http.NewRequest(http.MethodGet, "/instructions?since="+url.QueryEscape(future), nil)
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "Bearer test-peer-key")
+		w := httptest.NewRecorder()
+		instructionsHandler(t.Context(), bot).ServeHTTP(w, req)
+		require.Equal(t, http.StatusOK, w.Code)
+
+		var resp mapper.InstructionsResponse
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		assert.NotContains(t, resp.Instructions, instruction)
+	})
 }

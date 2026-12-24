@@ -506,3 +506,70 @@ func TestBOTSTART1_StartupReadsAreRetried(t *testing.T) {
 		t.Fatalf("a readable verifier tip: err %v, start %d; want 140", err, cp.LastScannedBlock)
 	}
 }
+
+// AFFILIATE-HBD-1: the bot derives MagiDepositV2's address from the same
+// creation code the bridge pins (account-mapping DepositCreationCodeV2Hash),
+// apart from v1's, and scans, checks and attests both.
+func TestAffiliateHBD1_BotKnowsMagiDepositV2(t *testing.T) {
+	code, _ := hex.DecodeString(magiDepositV2CreationCode)
+	if hex.EncodeToString(keccak256(code)) != magiDepositV2CreationCodeHash {
+		t.Fatal("v2 creation code does not hash to the pinned hash")
+	}
+	vault := "0x88cbba6b5e5d2c20d9cfc55f3b2fc18d073ccf14"
+	dcs := depositContracts(vault)
+	if len(dcs) != 2 || dcs[0] != depositContractAddress(vault) || dcs[1] != depositContractAddressV2(vault) || dcs[0] == dcs[1] {
+		t.Fatalf("deposit contracts %v", dcs)
+	}
+	if depositContracts("nope") != nil {
+		t.Fatal("no deposit contracts for a vault that is not an address")
+	}
+	if depositV2AttestedKey(3) != "dca2-3" || depositAttestedKey(3) != "dca-3" {
+		t.Fatal("attest keys must match the bridge's dca-{gen} / dca2-{gen}")
+	}
+}
+
+// AFFILIATE-HBD-1: one eth_getLogs per block names both deposit contracts (no
+// extra RPC call per block, EVM-CATCHUP-1), and a MagiDepositV2 token deposit
+// with a long instruction is found with the Transfer that paid it.
+func TestAffiliateHBD1_ScanFindsAV2DepositInTheSameCall(t *testing.T) {
+	vault := "0x88cbba6b5e5d2c20d9cfc55f3b2fc18d073ccf14"
+	dcs := depositContracts(vault)
+	token := "0x1c7d4b196cb0c7b01d743fbc6116a902379c7238"
+	sender := "0x00000000000000000000000000000000000a11ce"
+	pad := func(a string) string { return "0x" + strings.Repeat("0", 24) + strings.TrimPrefix(a, "0x") }
+	word := func(v int64) string { return hex.EncodeToString(gcommon.LeftPadBytes(big.NewInt(v).Bytes(), 32)) }
+	instr := strings.Repeat("x", 168)
+	logs := []map[string]any{
+		{"address": token, "topics": []string{"0x" + TransferEventSig, pad(sender), pad(vault)}, "data": "0x" + word(7_000_000), "logIndex": "0x4"},
+		{"address": dcs[1], "topics": []string{"0x" + depositEventSig, pad(sender), pad(token)}, "data": "0x" + word(7_000_000) + word(64) + word(168) +
+			hex.EncodeToString([]byte(instr)) + strings.Repeat("0", 2*(192-168)), "logIndex": "0x5"},
+	}
+	var getLogs []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string            `json:"method"`
+			Params []json.RawMessage `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		var res any
+		switch req.Method {
+		case "eth_getLogs":
+			getLogs = append(getLogs, string(req.Params[0]))
+			res = []map[string]string{{"transactionIndex": "0x2", "transactionHash": "0xabc", "logIndex": "0x5"}}
+		case "eth_getTransactionReceipt":
+			res = map[string]any{"logs": logs}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": res})
+	}))
+	defer srv.Close()
+	deps, paid, err := scanContractDepositsCached(newEthRPC(srv.URL), receiptCache{}, 105, dcs, vault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(getLogs) != 1 || !strings.Contains(getLogs[0], `"address":["`+dcs[0]+`","`+dcs[1]+`"]`) {
+		t.Fatalf("want one eth_getLogs naming both deposit contracts, got %v", getLogs)
+	}
+	if len(deps) != 1 || deps[0].DepositType != "contract" || deps[0].LogIndex != 1 || deps[0].TokenAddress != token || !paid["0xabc#0"] {
+		t.Fatalf("deposits %+v paid %v: want the v2 token deposit and its paying Transfer", deps, paid)
+	}
+}

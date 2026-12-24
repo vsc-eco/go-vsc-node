@@ -2752,10 +2752,11 @@ func scanVaultLogs(rpc *ethRPC, rcache receiptCache, height uint64, vaultLower s
 		}
 	}
 
-	// RP-7: MagiDeposit deposits. The token Transfer that paid one is credited
-	// through its Deposit log; the bridge refuses it as a plain ERC-20 deposit.
-	if dc := depositContractAddress(vaultLower); dc != "" {
-		deps, paid, err := scanContractDepositsCached(rpc, rcache, height, dc, vaultLower)
+	// RP-7: MagiDeposit deposits (and MagiDepositV2's, AFFILIATE-HBD-1). The
+	// token Transfer that paid one is credited through its Deposit log; the
+	// bridge refuses it as a plain ERC-20 deposit.
+	if dcs := depositContracts(vaultLower); len(dcs) > 0 {
+		deps, paid, err := scanContractDepositsCached(rpc, rcache, height, dcs, vaultLower)
 		if err != nil {
 			return err
 		}
@@ -3952,7 +3953,7 @@ func RunLoop(ctx context.Context, cfg EVMBotConfig, ethKey *ecdsa.PrivateKey, di
 	if err := startBlock(ctx, gql, cp, cfg); err != nil {
 		return err
 	}
-	slog.Info("MagiDeposit address (RP-7)", "address", depositContractAddress(vault))
+	slog.Info("MagiDeposit address (RP-7)", "address", depositContractAddress(vault), "v2", depositContractAddressV2(vault))
 
 	health := newBotHealth(cfg.PollInterval)
 	deadLetterRetryQueue = newDeadLetterRetries(os.Getenv("OPS_API_KEY"))
@@ -3990,6 +3991,12 @@ func RunLoop(ctx context.Context, cfg EVMBotConfig, ethKey *ecdsa.PrivateKey, di
 				slog.Info("I-13: the bridge is unpaused")
 			}
 			pausedSeen = cfg.Paused
+		}
+
+		// TOKEN-RATE-1: before anything that issues a payout, so the first one
+		// after a new header pays its gas at that block's ETH price.
+		if !cfg.Paused {
+			ownBudget(ctx, tokenRateBudget, func(c context.Context) { driveTokenRatesSafe(c, rpc, gql, submitter, cfg) })
 		}
 
 		loopCtx, loopCancel := context.WithTimeout(ctx, 60*time.Second)

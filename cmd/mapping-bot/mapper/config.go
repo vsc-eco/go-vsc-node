@@ -4,6 +4,8 @@ import (
 	"crypto/ecdsa"
 	"encoding/hex"
 	"fmt"
+	"strings"
+	"time"
 	"vsc-node/lib/dids"
 	"vsc-node/modules/config"
 
@@ -35,6 +37,35 @@ type mappingBotConfig struct {
 	// VSC L2 transactions (did:pkh:eip155 caller). It is auto-generated on
 	// first run; the derived DID must be funded with HBD to pay for RCs.
 	BotEthPrivKey string
+	// Peers are sibling bot instances watching the same contract, for instruction
+	// sync (BOT-PEER-SYNC-1). A deposit address is derived from its instruction,
+	// and an instruction cannot be recovered from the chain (the script commits
+	// only to sha256 of it), so an instance that never saw the request can never
+	// map its deposit. Each entry is pulled from on an interval and pushed to as
+	// requests arrive.
+	Peers []PeerBot
+	// PeerApiKey is the bearer token THIS bot requires on its own
+	// GET /instructions. That response lists every deposit instruction, i.e. the
+	// VSC account behind every deposit address handed out, so it is never public.
+	// If empty, GET /instructions returns 403.
+	PeerApiKey string
+	// PeerSyncIntervalSecs is how often to pull each peer's instructions.
+	// 0 uses defaultPeerSyncInterval. Pushes do not wait for it.
+	PeerSyncIntervalSecs uint64
+	// StandbyDelayBlocks holds this instance that many chain blocks behind the
+	// tip, so a healthy primary maps a deposit first and this instance finds it
+	// already observed and submits nothing (BOT-STANDBY-1). 0 = not a standby.
+	StandbyDelayBlocks uint64
+}
+
+// PeerBot is a sibling instance to sync deposit instructions with.
+type PeerBot struct {
+	// Url is the peer's base URL, e.g. https://btc.example.com (no trailing path).
+	Url string
+	// ApiKey is the peer's PeerApiKey, presented to its GET /instructions.
+	// Without it only pushes work, and this instance cannot catch up on what it
+	// missed while it was down - which is the whole point of a standby.
+	ApiKey string
 }
 
 type mappingBotConfigStruct struct {
@@ -77,6 +108,36 @@ func (c *mappingBotConfigStruct) RcLimit() uint64 {
 		return v
 	}
 	return 10000
+}
+
+// Peers returns the configured sibling instances, skipping entries with no URL.
+func (c *mappingBotConfigStruct) Peers() []PeerBot {
+	var out []PeerBot
+	for _, p := range c.Get().Peers {
+		if strings.TrimSpace(p.Url) == "" {
+			continue
+		}
+		p.Url = strings.TrimRight(strings.TrimSpace(p.Url), "/")
+		out = append(out, p)
+	}
+	return out
+}
+
+func (c *mappingBotConfigStruct) PeerApiKey() string {
+	return c.Get().PeerApiKey
+}
+
+// PeerSyncInterval is how often each peer's instructions are pulled.
+func (c *mappingBotConfigStruct) PeerSyncInterval() time.Duration {
+	if v := c.Get().PeerSyncIntervalSecs; v > 0 {
+		return time.Duration(v) * time.Second
+	}
+	return defaultPeerSyncInterval
+}
+
+// StandbyDelayBlocks is how many blocks behind the chain tip this instance stays.
+func (c *mappingBotConfigStruct) StandbyDelayBlocks() uint64 {
+	return c.Get().StandbyDelayBlocks
 }
 
 func (c *mappingBotConfigStruct) SetHttpPort(port uint16) {

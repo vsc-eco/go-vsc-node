@@ -51,6 +51,9 @@ func (b *Bot) HandleUnmap() {
 	}
 
 	b.ProcessTxSpends(ctx, txSpends)
+	if spendsKnown {
+		b.reconcilePending(ctx, txSpends)
+	}
 	finishedTxs, err := b.CheckSignagures(ctx)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error fetching signatures from the database: %s", err.Error())
@@ -157,9 +160,10 @@ func (b *Bot) HandleConfirmations() {
 		// Wait until the confirmation block is as deep in the contract as the
 		// contract requires, the same way HandleMap waits before mapping. A call
 		// made earlier is refused and still costs RC (BOT-CONF-1).
-		if contractHeight < b.contractHeightNeededFor(details.BlockHeight) {
+		if contractHeight < b.contractHeightNeededToAct(details.BlockHeight) {
 			b.L.Info("delaying confirmSpend, block not yet deep enough in the contract",
-				"txId", txId, "blockHeight", details.BlockHeight, "contractHeight", contractHeight)
+				"txId", txId, "blockHeight", details.BlockHeight, "contractHeight", contractHeight,
+				"standbyDelayBlocks", b.standbyDelay())
 			continue
 		}
 
@@ -288,6 +292,37 @@ func confirmSpendOutputVouts(tx *wire.MsgTx) []uint32 {
 		vouts[i] = uint32(i)
 	}
 	return vouts
+}
+
+// reconcilePending drops local pending records for spends the contract no longer
+// lists. Such a spend has settled (its confirmSpend landed — possibly from another
+// instance) or was abandoned, so no signature or broadcast is coming for it.
+//
+// BOT-PENDING-STALE-1: ProcessTxSpends only ever adds. A record it added used to
+// stay pending for good once the spend left the contract: never posted
+// (BOT-ABANDON-1 skips it), never deleted (the 24h cleanup prunes only *sent*
+// txs), yet still counted by GetAllPendingSigHashes — so /health reported
+// pendingUnsigned and, after 20 minutes, served a 503 that never cleared. A
+// standby instance meets this for every spend the primary settles ahead of it.
+//
+// Only called with a spend set that was read successfully, so an empty set means
+// the contract has no pending spends rather than "the read failed".
+func (b *Bot) reconcilePending(
+	ctx context.Context,
+	liveSpends map[string]*contractinterface.SigningData,
+) {
+	live := make([]string, 0, len(liveSpends))
+	for txId := range liveSpends {
+		live = append(live, txId)
+	}
+	n, err := b.stateDB().DeletePendingNotIn(ctx, live)
+	if err != nil {
+		b.L.Warn("could not drop settled pending spends", "error", err)
+		return
+	}
+	if n > 0 {
+		b.L.Info("dropped pending spends the contract no longer lists", "count", n, "stillPending", len(live))
+	}
 }
 
 func (b *Bot) ProcessTxSpends(
