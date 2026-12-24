@@ -80,3 +80,4 @@ func TestComputeBudgetBoundsTheVM(t *testing.T) {
 }
 
 func (c *budgetCtx) EphemCallPricedActive() bool { return false }
+func (c *budgetCtx) ContractInfoActive() bool    { return false }

@@ -2,6 +2,7 @@ package sdk_types
 
 import (
 	"reflect"
+	"slices"
 	"vsc-node/lib/vsclog"
 	"vsc-node/modules/wasm/sdk"
 
@@ -11,6 +12,24 @@ import (
 var log = vsclog.Module("wasm-sdk")
 
 var SdkTypes = generateSdkTypes()
+
+// ContractInfoFunc is the one host function a contract does not always have.
+const ContractInfoFunc = "contracts.info"
+
+var sdkTypesBeforeContractInfo = slices.DeleteFunc(slices.Clone(SdkTypes), func(t SdkType) bool {
+	return t.Name == ContractInfoFunc
+})
+
+// Available lists the host functions to register for one execution. A function
+// added after launch must be absent below its consensus line, not present and
+// failing: a module that imports it then fails to instantiate exactly as it does
+// on a binary without it.
+func Available(contractInfo bool) []SdkType {
+	if contractInfo {
+		return SdkTypes
+	}
+	return sdkTypesBeforeContractInfo
+}
 
 type SdkType struct {
 	Name string

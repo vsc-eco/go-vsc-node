@@ -141,6 +141,13 @@ type contractExecutionContext struct {
 	// into contracts reached through contracts.call. Off, a nested context gets
 	// no allowlist, which is unrestricted, as before.
 	tssKeyAllowlistNested bool
+
+	// contractInfo: the contract may call contracts.info (0.21.0,
+	// consensusversion.ContractInfoActive). Off, the VM does not register it.
+	contractInfo bool
+	// poolBuildGate: an approved pool build may call the pendulum without being
+	// listed by id (0.21.0, consensusversion.PoolBuildGateActive).
+	poolBuildGate bool
 }
 
 type ContractExecutionContext = *contractExecutionContext
@@ -154,8 +161,11 @@ type StateStore interface {
 }
 
 type Environment struct {
-	ContractId           string
-	ContractOwner        string
+	ContractId    string
+	ContractOwner string
+	// ContractBuild is the runtime and code this execution runs, from the
+	// contract's active version. Host-side only: it is in no env key.
+	ContractBuild        wasm_context.ContractBuild
 	BlockHeight          uint64
 	TxId                 string
 	BlockId              string
@@ -399,6 +409,37 @@ func WithEphemCallPriced(active bool) Option {
 // EphemCallPricedActive reports whether ephem_db host calls pay the base price.
 func (ctx *contractExecutionContext) EphemCallPricedActive() bool {
 	return ctx.ephemCallPriced
+}
+
+// WithContractInfo gives the contract the host call contracts.info (consensus
+// 0.21.0, consensusversion.ContractInfoActive).
+func WithContractInfo(active bool) Option {
+	return func(ctx *contractExecutionContext) { ctx.contractInfo = active }
+}
+
+// ContractInfoActive reports whether this execution has contracts.info.
+func (ctx *contractExecutionContext) ContractInfoActive() bool {
+	return ctx.contractInfo
+}
+
+// WithPoolBuildGate lets a contract that runs an approved pool build call the
+// pendulum (consensus 0.21.0, consensusversion.PoolBuildGateActive).
+func WithPoolBuildGate(active bool) Option {
+	return func(ctx *contractExecutionContext) { ctx.poolBuildGate = active }
+}
+
+// PoolBuildGateActive reports whether the pendulum gate looks at the build.
+func (ctx *contractExecutionContext) PoolBuildGateActive() bool {
+	return ctx.poolBuildGate
+}
+
+// gateBuild is the build the pendulum gate sees: none before 0.21.0, so only
+// the pool id list opens the gate there.
+func (ctx *contractExecutionContext) gateBuild(b wasm_context.ContractBuild) wasm_context.ContractBuild {
+	if !ctx.poolBuildGate {
+		return wasm_context.ContractBuild{}
+	}
+	return b
 }
 
 // InstrLimit is the instruction cost this VM may still reach: the budget less
@@ -931,6 +972,7 @@ func (ctx *contractExecutionContext) PendulumApplySwapFees(
 		}
 		return nil
 	}
+	args.Running = ctx.gateBuild(ctx.env.ContractBuild)
 	return ctx.pendulumApplier.ApplySwapFees(ctx.env.ContractId, ctx.env.TxId, ctx.env.BlockHeight, args, accrue)
 }
 
@@ -962,6 +1004,109 @@ func (ctx *contractExecutionContext) ContractStateGet(contractId string, key str
 	resStr := string(res)
 	ctx.doIO(len(resStr))
 	return result.Ok(resStr)
+}
+
+// BuildOf is the build a contract version runs.
+func BuildOf(c contracts.Contract) wasm_context.ContractBuild {
+	return wasm_context.ContractBuild{Runtime: c.Runtime.String(), Code: c.Code}
+}
+
+// contractInfoTooMany stands in for the builds of a contract whose history is
+// over params.CONTRACT_INFO_MAX_ROWS or CONTRACT_INFO_MAX_BUILDS. It is an entry
+// of all_builds rather than a flag beside a cut or empty list, so a caller that
+// only asks "is every entry approved?" refuses such a contract.
+const contractInfoTooMany = "too_many"
+
+// contractInfoAnswer is the answer of contracts.info. The field order is the wire
+// order: the string enters contract execution on every node.
+type contractInfoAnswer struct {
+	// Owner and Build are those of the version calls run now; both are empty
+	// while no version is active.
+	Owner string `json:"owner"`
+	Build string `json:"build"`
+	// AllBuilds is every distinct build the contract ever had or has queued, in
+	// the order they were submitted. A build counts from the block it was queued
+	// in and stops counting only if it was cancelled, which is possible only
+	// before it ran.
+	AllBuilds []string `json:"all_builds"`
+	// Queued: an update is waiting for its activation height.
+	Queued bool `json:"queued"`
+	// FeeGate: this contract may charge the pendulum swap fee now.
+	FeeGate bool `json:"fee_gate"`
+	// AllFeeOk: every entry of AllBuilds is an approved pool build.
+	AllFeeOk bool `json:"all_fee_ok"`
+}
+
+// ContractInfo answers contracts.info (consensus 0.21.0): who owns a contract,
+// which build it runs and every build it ever had, as of this transaction's
+// block height. A contract cannot learn any of it from another's state, which
+// the other's own code wrote: an owner can deploy one build, let it write
+// whatever it likes, and update to a build people trust.
+//
+// "" means there is no such contract, like contracts.read on one.
+func (ctx *contractExecutionContext) ContractInfo(contractId string) result.Result[string] {
+	// Only a string shaped like a contract id reaches the database: the read
+	// below blocks until it succeeds, so an input the database could reject must
+	// not get there. Any other string can be of any length, so it pays per byte.
+	if !contractIdShaped(contractId) {
+		ctx.doIO(len(contractId))
+		return result.Ok("")
+	}
+	rec, err := ctx.callSession.GetContractRecord(contractId, ctx.env.BlockHeight, params.CONTRACT_INFO_MAX_ROWS+1)
+	if err != nil {
+		return result.Err[string](errors.Join(fmt.Errorf(contracts.IC_CONTRT_GET_ERR), err))
+	}
+	if rec.Active == nil && len(rec.Versions) == 0 {
+		return result.Ok("")
+	}
+
+	info := contractInfoAnswer{AllBuilds: []string{}}
+	gate, haveGate := ctx.pendulumApplier.(wasm_context.PendulumPoolGate)
+	if rec.Active != nil {
+		build := BuildOf(*rec.Active)
+		info.Owner, info.Build = rec.Active.Owner, build.String()
+		info.FeeGate = haveGate && gate.MayApplySwapFees(contractId, ctx.gateBuild(build), ctx.env.BlockHeight)
+	}
+	allApproved := haveGate
+	for _, v := range rec.Versions {
+		if v.CancelledAt(ctx.env.BlockHeight) {
+			continue
+		}
+		if v.ActivationHeight > ctx.env.BlockHeight {
+			info.Queued = true
+		}
+		build := wasm_context.ContractBuild{Runtime: v.Runtime.String(), Code: v.Code}
+		if slices.Contains(info.AllBuilds, build.String()) {
+			continue
+		}
+		info.AllBuilds = append(info.AllBuilds, build.String())
+		allApproved = allApproved && gate.PoolBuildApproved(ctx.gateBuild(build), ctx.env.BlockHeight)
+	}
+	if len(rec.Versions) > params.CONTRACT_INFO_MAX_ROWS || len(info.AllBuilds) > params.CONTRACT_INFO_MAX_BUILDS {
+		info.AllBuilds, allApproved = []string{contractInfoTooMany}, false
+	}
+	info.AllFeeOk = allApproved && len(info.AllBuilds) > 0
+
+	answer, err := json.Marshal(info)
+	if err != nil {
+		return result.Err[string](errors.Join(fmt.Errorf(contracts.SDK_ERROR), err))
+	}
+	return result.Ok(string(answer))
+}
+
+// contractIdShaped: 1 to 64 letters and digits. Contract ids are "vsc1" and 34
+// base58 characters; the harness and the test networks use shorter names.
+func contractIdShaped(id string) bool {
+	if len(id) == 0 || len(id) > 64 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z') {
+			return false
+		}
+	}
+	return true
 }
 
 // tryOutcome encodes the structured result a try/catch inter-contract call hands
@@ -1019,6 +1164,7 @@ func (ctx *contractExecutionContext) ContractCall(
 			ctxValue := New(Environment{
 				ContractId:           contractId,
 				ContractOwner:        ct.Info.Owner,
+				ContractBuild:        BuildOf(ct.Info),
 				BlockHeight:          ctx.env.BlockHeight,
 				TxId:                 ctx.env.TxId,
 				BlockId:              ctx.env.BlockId,
@@ -1077,6 +1223,9 @@ func (ctx *contractExecutionContext) ContractCall(
 				WithTxComputeBudget(ctx.computeBudget),
 				// The callee's ephem_db calls cost what the caller's do.
 				WithEphemCallPriced(ctx.ephemCallPriced),
+				// The router checks a pool, and the pool swaps, in nested contexts.
+				WithContractInfo(ctx.contractInfo),
+				WithPoolBuildGate(ctx.poolBuildGate),
 				withInstrBudget(ctx.childInstrBudget()))
 
 			callPayload := payload

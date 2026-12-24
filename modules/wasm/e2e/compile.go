@@ -4,12 +4,17 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strings"
 )
 
 // buildCmd is the tinygo command that builds the test contract into path.
-func buildCmd(wkdir string, path string) *exec.Cmd {
+func buildCmd(wkdir string, path string, tags ...string) *exec.Cmd {
+	tagFlag := ""
+	if len(tags) > 0 {
+		tagFlag = " -tags=" + strings.Join(tags, ",")
+	}
 	//-no-debug
-	cmd := exec.Command("bash", "-c", "tinygo build -no-debug -gc=custom -scheduler=none -panic=trap -target=wasm-unknown -o "+path+" .")
+	cmd := exec.Command("bash", "-c", "tinygo build"+tagFlag+" -no-debug -gc=custom -scheduler=none -panic=trap -target=wasm-unknown -o "+path+" .")
 	// The guest is its own Go module (modules/wasm/e2e/go_wasm/go.mod),
 	// so tinygo must resolve its imports from inside that directory.
 	cmd.Dir = wkdir + "/modules/wasm/e2e/go_wasm"

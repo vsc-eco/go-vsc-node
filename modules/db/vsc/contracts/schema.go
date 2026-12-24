@@ -35,6 +35,24 @@ type Contract struct {
 	CancelledTx     string `bson:"cancelled_tx,omitempty"`
 }
 
+// ContractVersion is one row of a contract's history, without the free-text
+// fields (ContractHistory).
+type ContractVersion struct {
+	Code             string               `bson:"code"`
+	Runtime          wasm_runtime.Runtime `bson:"runtime"`
+	CreationHeight   uint64               `bson:"creation_height"`
+	ActivationHeight uint64               `bson:"activation_height"`
+	Cancelled        bool                 `bson:"cancelled"`
+	CancelledHeight  uint64               `bson:"cancelled_height"`
+}
+
+// CancelledAt reports whether this version was already cancelled at height. A
+// cancel submitted later must not change what a transaction at height sees: the
+// slot that runs it can close after the cancel was indexed.
+func (v ContractVersion) CancelledAt(height uint64) bool {
+	return v.Cancelled && v.CancelledHeight <= height
+}
+
 type Intent struct {
 	Type string            `json:"type"`
 	Args map[string]string `json:"args"`

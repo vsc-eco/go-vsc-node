@@ -75,6 +75,12 @@ On each `vsc.call_contract` execution (and GraphQL contract simulation), the hos
 - Global pendulum \(V,P,s\) includes only pools owned by DAO account (`hive:vsc.dao`, normalized) when evaluating `NetworkSnapshot.Pools`.
 - This is a conservative trust boundary while the broader reserve-ingestion and settlement path is finalized.
 
+### Who may charge the swap fee (from consensus `0.21.0`)
+
+- A pool may call `system.pendulum_apply_swap_fees` if its ID is listed, or if the `(runtime, code)` it runs is an approved pool build (`SystemConfig.PendulumPoolBuildsAt`). Anyone can deploy such a pool.
+- This is the swap gate only. A pool let in by its build never enters the global \(V,P,s\): the geometry trusts a pool's self-reported reserve, so it keeps to the listed IDs above.
+- See [`pendulum/contract-api.md`](pendulum/contract-api.md) for the gate and for `contracts.info`, which lets a contract check another one.
+
 ### Planned upgrade (DAO-governed user-pool enablement)
 
 - Introduce a DAO-voted **code-hash allowlist** keyed by `(runtime, code_hash)`.

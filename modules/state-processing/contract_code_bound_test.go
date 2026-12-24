@@ -230,3 +230,55 @@ func TestContractCodeMustBeTheProvenCid(t *testing.T) {
 		t.Logf("0.%d: honest create ok; unbound create and update accepted = %v", tc.consensus, tc.unbound)
 	}
 }
+
+// One storage proof is good for any number of deploys of the same code while its
+// signers are in office, also when they are elected again. Services that hand out
+// proofs for approved code (the Hive Engine migration) rely on it. After an election
+// with other members it is refused.
+func TestStorageProofDeploysTheSameCodeAgain(t *testing.T) {
+	da := cbStartDA(t)
+	code := []byte("0.21: a build that many people deploy")
+	if _, err := da.PutRaw(code, common_types.PutRawOptions{Pin: true}); err != nil {
+		t.Fatal(err)
+	}
+	c := cbRawCid(t, code)
+	te := cbEnvWithDA(da)
+	elect := func(epoch uint64, ms []kgMember) {
+		height := te.Reader.LastBlock + 1
+		members := make([]elections.ElectionMember, len(ms))
+		for i, m := range ms {
+			members[i] = elections.ElectionMember{Account: "w" + string(rune('1'+i)), Key: m.did.String()}
+		}
+		el := elections.ElectionResult{
+			ElectionCommonInfo: elections.ElectionCommonInfo{Epoch: epoch, NetId: "vsc-mocknet"},
+			ElectionDataInfo:   elections.ElectionDataInfo{Members: members, Weights: []uint64{1, 1, 1, 1}, ProtocolVersion: 21},
+			BlockHeight:        height,
+			TotalWeight:        4,
+		}
+		te.ElectionDb.ElectionsByHeight[height] = el
+		te.ElectionDb.Elections[epoch] = &el
+		te.Reader.MineNullBlocks(2)
+	}
+	all := kgMembers(t, 5) // the keys are the same on every call
+	first, second := all[:4], all[1:]
+	elect(1, first)
+	proof := cbProof(t, first, c)
+	for i := 1; i <= 3; i++ {
+		if i == 3 {
+			elect(2, first)
+		}
+		cbDeploy(te, c.String(), proof, fmt.Sprintf("again-%d", i))
+		if n := len(te.ContractDb.Contracts); n != i {
+			t.Fatalf("deploy %d with the same proof: %d contracts", i, n)
+		}
+	}
+	elect(3, second)
+	cbDeploy(te, c.String(), proof, "old-proof")
+	if n := len(te.ContractDb.Contracts); n != 3 {
+		t.Fatalf("a proof of members who left office was accepted: %d contracts", n)
+	}
+	cbDeploy(te, c.String(), cbProof(t, second, c), "new-proof")
+	if n := len(te.ContractDb.Contracts); n != 4 {
+		t.Fatalf("the new members' proof was refused: %d contracts", n)
+	}
+}
