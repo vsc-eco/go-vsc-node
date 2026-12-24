@@ -134,7 +134,7 @@ func poHasLog(r test_utils.ContractTestCallResult, contract, prefix string) bool
 }
 
 // Paid out: issued in the same call at the expected gas fee (65,000 gas at
-// 1.5 x 1 gwei + 2 gwei = 0.4004 USDC at 1,760 USDC/ETH), with no token gas
+// 1.5 x 1 gwei + 0.5 gwei = 0.2288 USDC at 1,760 USDC/ETH), with no token gas
 // refund on record, the Hive account as refund_to and HBD as return_asset.
 func TestRealWasm_PAYOUT1_HivePaidUSDCPayoutIsIssuedAtTheExpectedFee(t *testing.T) {
 	for _, returnToHive := range []bool{false, true} {
@@ -156,8 +156,8 @@ func TestRealWasm_PAYOUT1_HivePaidUSDCPayoutIsIssuedAtTheExpectedFee(t *testing.
 		if c.ct.StateGet(rwBridge, "gt-0") != "" {
 			t.Fatal("a payout recorded a token gas refund share")
 		}
-		if !poHasLog(r, rwBridge, "tokengasfee|a=usdc|v=400400|") {
-			t.Fatalf("bridge logs %v, want the 0.4004 USDC payout gas fee", poLogs(r, rwBridge))
+		if !poHasLog(r, rwBridge, "tokengasfee|a=usdc|v=228800|") {
+			t.Fatalf("bridge logs %v, want the 0.2288 USDC payout gas fee", poLogs(r, rwBridge))
 		}
 		if got := c.ct.GetBalance(poTrader, ledgerDb.AssetHbd); got != poHeadroom {
 			t.Fatalf("trader HBD %d after the swap, want the headroom %d", got, poHeadroom)
@@ -219,7 +219,7 @@ func TestRealWasm_PAYOUT1_BusyBridgePayoutWaitsThenSends(t *testing.T) {
 				nonce = 8
 			}
 			ps := rwPending(t, c, nonce)
-			if !poHasLog(d, rwBridge, "tokengasfee|a=usdc|v=400400|") || ps.Asset != "usdc" {
+			if !poHasLog(d, rwBridge, "tokengasfee|a=usdc|v=228800|") || ps.Asset != "usdc" {
 				t.Fatalf("busy=%s: drained %s; logs %v", busy, c.ct.StateGet(rwBridge, "d-"+jsonNum(nonce)), poLogs(d, rwBridge))
 			}
 			t.Logf("busy=%s return=%v: queued (%d RC), sent by the drain (%d RC)", busy, returnToHive, r.RcUsed, d.RcUsed)
@@ -255,6 +255,12 @@ func TestRealWasm_PAYOUT1_RevertedPayoutSwapsBackWithAFloor(t *testing.T) {
 			t.Fatal(err)
 		}
 		attacker := lp
+		if sandwich {
+			// Enough USDC to push the pool past the floor (the round trip the
+			// router measured, less 5%): 15 on top of the 5 the LP kept.
+			held, _ := strconv.ParseInt(ct.StateGet(rwBridge, "a-"+attacker+"-usdc"), 10, 64)
+			ct.StateSet(rwBridge, "a-"+attacker+"-usdc", strconv.FormatInt(held+15_000_000, 10))
+		}
 		usdc0, _ := strconv.ParseInt(ct.StateGet(rwBridge, "a-"+attacker+"-usdc"), 10, 64)
 		hbd0 := ct.GetBalance(attacker, ledgerDb.AssetHbd)
 		if sandwich {
@@ -262,7 +268,7 @@ func TestRealWasm_PAYOUT1_RevertedPayoutSwapsBackWithAFloor(t *testing.T) {
 				t.Fatalf("approve: %s: %s", r.Err, r.ErrMsg)
 			}
 			poolUsdc, _ := strconv.ParseInt(ct.StateGet(rwBridge, "a-contract:"+poPool+"-usdc"), 10, 64)
-			sell := min(poolUsdc/2, usdc0)
+			sell := min(poolUsdc*2/5, usdc0) // the pool takes at most half its reserve
 			if fr := poCall(ct, attacker, poRouter, "execute", fmt.Sprintf(`{"type":"swap","version":"1.0.0","asset_in":"usdc","asset_out":"hbd","amount_in":"%d","min_amount_out":"1","recipient":"%s"}`, sell, attacker), 60_000, nil); !fr.Success {
 				t.Fatalf("front-run: %s: %s", fr.Err, fr.ErrMsg)
 			}
@@ -385,7 +391,7 @@ func TestRealWasm_PAYOUT1_RevertedPayoutSwapsBackWithAFloor(t *testing.T) {
 }
 
 // An ETH payout of a Hive-paid swap (HBD -> ETH, egl 60,000): it pays its gas
-// limit at the expected price (60,000 x 3.5 gwei), the reserve fronts the rest
+// limit at the expected price (60,000 x 2 gwei), the reserve fronts the rest
 // and the books balance (Active - User == reserve) after the payout and after
 // its confirmation; reverted, the ETH is swapped back to HBD on Hive above its
 // floor. Adapted from the 11-21 scrutiny (F13).
@@ -410,7 +416,7 @@ func TestRealWasm_PAYOUT1_ETHPayoutAndItsRevert(t *testing.T) {
 			t.Fatalf("swap: %s: %s", r.Err, r.ErrMsg)
 		}
 		ps := rwPending(t, c, 0)
-		fee := new(big.Int).Mul(big.NewInt(60_000), big.NewInt(3_500_000_000))
+		fee := new(big.Int).Mul(big.NewInt(60_000), big.NewInt(2_000_000_000))
 		var raw map[string]any
 		_ = json.Unmarshal([]byte(ct.StateGet(rwBridge, "d-0")), &raw)
 		found := false
@@ -420,7 +426,7 @@ func TestRealWasm_PAYOUT1_ETHPayoutAndItsRevert(t *testing.T) {
 			}
 		}
 		if !found {
-			t.Fatalf("unmap log does not show the 210,000 gwei payout fee: %v", poLogs(r, rwBridge))
+			t.Fatalf("unmap log does not show the 120,000 gwei payout fee: %v", poLogs(r, rwBridge))
 		}
 		books("after the payout")
 		status := uint64(types.ReceiptStatusSuccessful)
@@ -570,7 +576,7 @@ func TestRealWasm_PAYOUT1_EthereumDepositSwap(t *testing.T) {
 			t.Fatalf("sendHome owed=1: %s: %s %q", sh.Err, sh.ErrMsg, sh.Ret)
 		}
 		ps := rwPending(t, c, 0)
-		fee := new(big.Int).Mul(big.NewInt(60_000), big.NewInt(3_500_000_000))
+		fee := new(big.Int).Mul(big.NewInt(60_000), big.NewInt(2_000_000_000))
 		pf, _ := new(big.Int).SetString(ct.StateGet(rwBridge, "pf-eth"), 10)
 		if pf == nil {
 			pf = new(big.Int)
@@ -659,14 +665,14 @@ func TestRealWasm_PAYOUT1_OutOfRCIsTheResidual(t *testing.T) {
 	c := poWorld(t)
 	ct := c.ct
 	before := ct.GetBalance(poTrader, ledgerDb.AssetHbd)
-	r := poCall(ct, poTrader, poRouter, "execute", poSwap(true), 5_000, poAllow("hbd", "5.000"))
+	r := poCall(ct, poTrader, poRouter, "execute", poSwap(true), 3_000, poAllow("hbd", "5.000"))
 	if r.Success {
 		t.Fatal("expected the call to run out of RC")
 	}
 	if got := ct.GetBalance(poTrader, ledgerDb.AssetHbd); got != before {
 		t.Fatalf("trader HBD %d, want %d untouched", got, before)
 	}
-	t.Logf("out of RC at rc_limit 5,000: %s; the 5 HBD deposit stays on Magi (Altera refuses before signing)", r.Err)
+	t.Logf("out of RC at rc_limit 3,000: %s; the 5 HBD deposit stays on Magi (Altera refuses before signing)", r.Err)
 }
 
 // An ETH payout carries the gas limit the wallet sized for its recipient
@@ -693,7 +699,7 @@ func TestRealWasm_PAYOUT1_ETHPayoutCarriesItsGasLimit(t *testing.T) {
 		if g := rwTxGas(t, ps); g != limit {
 			t.Fatalf("signed gas limit %d, want %d", g, limit)
 		}
-		fee := new(big.Int).Mul(new(big.Int).SetUint64(limit), big.NewInt(3_500_000_000))
+		fee := new(big.Int).Mul(new(big.Int).SetUint64(limit), big.NewInt(2_000_000_000))
 		found := false
 		for _, l := range poLogs(r, rwBridge) {
 			if strings.HasPrefix(l, "unmap|n=0|") && strings.Contains(l, "|g="+fee.String()+"|gs=user") {
@@ -703,7 +709,7 @@ func TestRealWasm_PAYOUT1_ETHPayoutCarriesItsGasLimit(t *testing.T) {
 		if !found {
 			t.Fatalf("unmap log does not show %s wei for %d gas: %v", fee, limit, poLogs(r, rwBridge))
 		}
-		t.Logf("payout gas limit %d: fee %s wei (vs %s at egl 60,000)", limit, fee, new(big.Int).Mul(big.NewInt(60_000), big.NewInt(3_500_000_000)))
+		t.Logf("payout gas limit %d: fee %s wei (vs %s at egl 60,000)", limit, fee, new(big.Int).Mul(big.NewInt(60_000), big.NewInt(2_000_000_000)))
 	}
 }
 

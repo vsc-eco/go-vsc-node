@@ -3993,6 +3993,12 @@ func RunLoop(ctx context.Context, cfg EVMBotConfig, ethKey *ecdsa.PrivateKey, di
 			pausedSeen = cfg.Paused
 		}
 
+		// TOKEN-RATE-1: before anything that issues a payout, so the first one
+		// after a new header pays its gas at that block's ETH price.
+		if !cfg.Paused {
+			ownBudget(ctx, tokenRateBudget, func(c context.Context) { driveTokenRatesSafe(c, rpc, gql, submitter, cfg) })
+		}
+
 		loopCtx, loopCancel := context.WithTimeout(ctx, 60*time.Second)
 
 		// A01: follow the bridge's vault generations. The active generation's
