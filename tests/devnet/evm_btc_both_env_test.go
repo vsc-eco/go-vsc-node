@@ -344,6 +344,14 @@ func (b *bothEnv) startEVM(bctx context.Context) {
 	if err := b.botPoll(15*time.Minute, func() bool { return e.stateStr("a-"+b.user+"-eth") != "" }); err != nil {
 		t.Fatalf("the user's ETH deposit was never mapped\nbot:\n%s", b.botLogs())
 	}
+	// DEPOSIT-FREE-1: deposits are free, so the gas the rotation's sweeps need is
+	// a to_reserve top-up, as in the A01 rotation test.
+	if _, _, err := b.anvil.SendToReserve(ctx, b.userKey, vault0, new(big.Int).Div(bbEth(6), big.NewInt(100))); err != nil {
+		t.Fatalf("to_reserve top-up: %v", err)
+	}
+	if err := b.botPoll(15*time.Minute, func() bool { return e.stateStr("gr") == "60000000000000000" }); err != nil {
+		t.Fatalf("the to_reserve top-up was never mapped: gr %q\nbot:\n%s", e.stateStr("gr"), b.botLogs())
+	}
 	// EXPLICIT-1 (account-mapping 12-02): a plain ERC-20 transfer is owed home,
 	// never credited; a token deposit is credited only through MagiDeposit naming
 	// its recipient. So the user is funded the way Altera funds one: approve +
