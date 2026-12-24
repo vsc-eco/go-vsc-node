@@ -50,6 +50,12 @@ type PendulumSwapFeeArgs struct {
 	XBig        *big.Int
 	XReserveBig *big.Int
 	YReserveBig *big.Int
+	// XDec, XReserveDec, YReserveDec: the same amounts as the contract sent
+	// them, checked to be base-10 integers but not parsed. The applier parses
+	// them into the three above after its whitelist check.
+	XDec        string
+	XReserveDec string
+	YReserveDec string
 }
 
 // PendulumSwapFeeBig is a big-amount answer (0.13.0): the output-side
