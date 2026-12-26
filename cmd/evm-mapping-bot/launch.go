@@ -1037,6 +1037,9 @@ func writeNeedsFile(ctx context.Context, gql *vscGraphQL, cp *Checkpoint, cfg EV
 	if attestAt > tip {
 		reasons = append(reasons, fmt.Sprintf("a generation's MagiDeposit waits for the stored L1 height to reach %d to be attested (EVM-ATTEST-NEED-1)", attestAt))
 	}
+	if tip != 0 && vaultSpentAfter.Load() == tip {
+		reasons = append(reasons, fmt.Sprintf("a vault sent a transaction after the stored L1 height %d: only a newer one shows whether the bridge authorized it", tip))
+	}
 	if st, err := gql.fetchContractState(ctx, cfg.ContractID, []string{"wqh", "wqt", "n", "np"}); err == nil {
 		h, _ := strconv.ParseUint(st["wqh"], 10, 64)
 		t, _ := strconv.ParseUint(st["wqt"], 10, 64)

@@ -660,7 +660,7 @@ func driveVaultRotation(ctx context.Context, rpc *ethRPC, gql *vscGraphQL, sub *
 	if !superseded {
 		return
 	}
-	if len(sweeps) == 0 && vaultOpDue("migrate") {
+	if len(sweeps) == 0 && vaultOpDue("migrate") && !activeReported(ctx, gql, cfg, view.Active) {
 		migrateNext(ctx, rpc, gql, sub, cp, cfg, view)
 	}
 	if vaultOpDue("retire") {
@@ -675,6 +675,19 @@ func driveVaultRotation(ctx context.Context, rpc *ethRPC, gql *vscGraphQL, sub *
 			slog.Info("vault retire submitted", "dry_run", ret)
 		}
 	}
+}
+
+// activeReported reports whether a theft report names the vault in use, by its
+// nonce ("the-<gen>") or by a replaced transaction ("thsl", ids with the
+// address): nothing is swept into it. Unreadable: not now.
+func activeReported(ctx context.Context, gql *vscGraphQL, cfg EVMBotConfig, v *vaultGen) bool {
+	the := "the-" + strconv.FormatUint(uint64(v.Gen), 10)
+	st, err := gql.fetchContractState(ctx, cfg.ContractID, []string{the, "thsl"})
+	if err != nil || st[the] != "" || strings.Contains(st["thsl"], strings.ToLower(v.Address)) {
+		slog.Error("no sweep is built or sent: a theft report names the vault in use, or that cannot be read", "generation", v.Gen, "err", err)
+		return true
+	}
+	return false
 }
 
 // migrateNext builds the next sweep: a token, or with an account proof the ETH.
@@ -975,6 +988,12 @@ func driveSweep(ctx context.Context, rpc *ethRPC, gql *vscGraphQL, sub *l2Submit
 			ss.SentAt = time.Now().Unix()
 		}
 		save()
+	}
+
+	// Into a vault a report names, or one no longer in use, nothing is sent or re-driven: a
+	// sweep there is only confirmed.
+	if r.To != "" && !strings.EqualFold(r.To, view.Active.Address) || activeReported(ctx, gql, cfg, view.Active) {
+		versions, redrive = nil, false
 	}
 
 	// Broadcast each signed version not yet sent; while none has mined, re-post

@@ -1719,6 +1719,10 @@ const errContractPaused = "contract is paused"
 // registered (account-mapping proof.go ErrInvalidToken).
 const errTokenNotRegistered = "token not registered"
 
+// errReportedVault: the bridge's text for a deposit at a reported vault, mined after it was
+// replaced (account-mapping deposit_targets.go errReportedVault).
+const errReportedVault = "this vault was robbed and is replaced"
+
 // errTxNotFound: the node holds no transaction with that id. Right after a
 // submission that can be gossip; much later the transaction is gone (the pool
 // deletes one that loses its nonce to another).
@@ -5554,8 +5558,9 @@ func resolvePendingMaps(ctx context.Context, gql *vscGraphQL, cp *Checkpoint) {
 				continue // CG-A3: the failure's reason is not readable; read it again next tick
 			}
 			if strings.Contains(msg, errAlreadyProcessed) {
+				// The retry counters stay: a sibling deposit of the same transaction
+				// that still fails is on its backoff.
 				slog.Info("map not needed: the deposit was already credited", "block", pm.Block, "tx", pm.DepositTx, "mapTx", txID)
-				cp.mapDone(pm.DepositTx)
 				break
 			}
 			reason := "map failed on chain"
@@ -5589,9 +5594,10 @@ func resolvePendingMaps(ctx context.Context, gql *vscGraphQL, cp *Checkpoint) {
 				cp.mu.Unlock()
 				break
 			}
-			if strings.Contains(msg, errTokenNotRegistered) {
+			if strings.Contains(msg, errTokenNotRegistered) || strings.Contains(msg, errReportedVault) {
 				// BOT-DEADLETTER-PURGE-STUCK-1: no retry credits it until the
-				// token is registered; the operator's /retry maps it then.
+				// token is registered; the operator's /retry maps it then. Nor
+				// does one credit a deposit at a reported vault, ever.
 				cp.deadLetterFinal(pm.Block, pm.DepositTx, txID, pm.Vault, reason)
 				break
 			}
