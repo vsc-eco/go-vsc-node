@@ -454,7 +454,7 @@ func prefetchHistoryProofs(ctx context.Context, rpc *ethRPC, f uint64, needs []u
 	var slots []string
 	var xs []uint64
 	for _, x := range needs {
-		if x < f && f-x <= historyServeWindow {
+		if x < f && f-x <= historyServeWindow && len(xs) < 1000 { // geth answers no more than 1,024 at once
 			slots = append(slots, `"`+historySlotKey(x)+`"`)
 			xs = append(xs, x)
 		}

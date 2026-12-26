@@ -125,6 +125,14 @@ func sendHomeOwed(ctx context.Context, gql *vscGraphQL, submitter *l2Submitter, 
 		entries = append(entries, e)
 	}
 	sort.Strings(entries)
+	// The longest waiting first: some that fail each time must not stand before the rest.
+	due := func(e string) time.Time {
+		if s := sendHomeState[e]; s != nil {
+			return s.nextTry
+		}
+		return time.Time{}
+	}
+	sort.SliceStable(entries, func(i, j int) bool { return due(entries[i]).Before(due(entries[j])) })
 	calls := 0
 	now := time.Now()
 	for _, e := range entries {

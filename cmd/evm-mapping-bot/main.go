@@ -1003,9 +1003,9 @@ func (e *ethRPC) reached(ctx context.Context, i int, block uint64) bool {
 // EH-MED-5): a hostile or buggy upstream RPC/GQL endpoint could otherwise stream
 // an unbounded body into io.ReadAll and OOM-kill the bot, halting the bridge. A
 // legitimate eth_getBlockByNumber with full txs for a ~300-tx ETH block is well
-// under this; 16 MiB leaves generous headroom for L2 forks with denser blocks
-// while still bounding worst-case memory.
-const maxHTTPResponseBytes = 16 << 20 // 16 MiB
+// under this. 32 MiB holds the receipts and blocks of a gas limit of 168
+// million (60 on 26.12.2026).
+const maxHTTPResponseBytes = 32 << 20
 
 // gqlPerURLTimeout bounds how long any single GraphQL endpoint may take before
 // the bot abandons it and rotates to the next URL. MED-116 (m39 F-INJ-B4): the
@@ -4830,6 +4830,7 @@ func mapWaitingDeposits(ctx context.Context, rpc *ethRPC, gql *vscGraphQL, submi
 	if err != nil {
 		return
 	}
+	var mins map[string]*big.Int
 	for _, h := range blocks {
 		if !stored[h] {
 			noteHeaderNeed(cp, h)
@@ -4838,6 +4839,10 @@ func mapWaitingDeposits(ctx context.Context, rpc *ethRPC, gql *vscGraphQL, submi
 		cp.mu.Lock()
 		deps := cp.WaitingDeposits[h]
 		cp.mu.Unlock()
+		if mins == nil {
+			mins = tokenDepositMins(ctx, gql, cfg)
+		}
+		deps = creditable(deps, mins) // a retry brings its transaction's dust back
 		if mapDeposits(ctx, rpc, submitter, cp, cfg, h, deps) {
 			continue
 		}
@@ -4855,6 +4860,9 @@ func handleWithdrawals(
 	cfg EVMBotConfig,
 	tssKeyID string,
 ) {
+	if cfg.VaultsUnknown {
+		return // RESTART-VAULTS-1: whose numbers they are is unknown, and the cleanup below deletes the others'
+	}
 	state, err := gql.fetchContractState(ctx, cfg.ContractID, []string{"n", "np", "wnh"})
 	if err != nil {
 		slog.Debug("fetch nonce state failed", "err", err)
