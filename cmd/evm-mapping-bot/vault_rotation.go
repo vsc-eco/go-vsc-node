@@ -643,7 +643,9 @@ func driveVaultRotation(ctx context.Context, rpc *ethRPC, gql *vscGraphQL, sub *
 		return
 	}
 	open := make([]string, 0, len(sweeps))
+	settling := false // one to an older vault (activateKey strand_sweep) never settles and holds back no other
 	for _, r := range sweeps {
+		settling = settling || strings.EqualFold(r.To, view.Active.Address)
 		open = append(open, sweepKey(r))
 		noteSweepVersions(sweepKey(r), len(r.Versions))
 		driveSweep(ctx, rpc, gql, sub, cp, cfg, view, r, r.Nonce == lowestOpenNonce(sweeps, r.Gen))
@@ -660,16 +662,19 @@ func driveVaultRotation(ctx context.Context, rpc *ethRPC, gql *vscGraphQL, sub *
 	if !superseded {
 		return
 	}
-	if len(sweeps) == 0 && vaultOpDue("migrate") && !activeReported(ctx, gql, cfg, view.Active) {
+	if !settling && vaultOpDue("migrate") && !activeReported(ctx, gql, cfg, view.Active) {
 		migrateNext(ctx, rpc, gql, sub, cp, cfg, view)
 	}
 	if vaultOpDue("retire") {
+		payload := `{}`
 		if why := retireWait(ctx, gql, cp, cfg, view); why != "" {
-			slog.Info("I-26: retireVault waits", "reason", why)
-			return
+			// Only the purge waits. An emptied vault is still marked empty and a
+			// refunded one still drained.
+			slog.Info("I-26: the purge waits", "reason", why)
+			payload = `{"hold_purge":true}`
 		}
 		noteVaultOp("retire")
-		ret, err := vaultOp(ctx, gql, sub, cfg.ContractID, "retireVault", json.RawMessage(`{}`))
+		ret, err := vaultOp(ctx, gql, sub, cfg.ContractID, "retireVault", json.RawMessage(payload))
 		noteRefusal(err)
 		if err == nil && ret != "retire: no generation transitions" {
 			slog.Info("vault retire submitted", "dry_run", ret)
@@ -711,6 +716,11 @@ func migrateNext(ctx context.Context, rpc *ethRPC, gql *vscGraphQL, sub *l2Submi
 	// The ETH sweep is next: prove the retiring address's balance at a stored
 	// header where its nonce is the next sweep's.
 	target := ethSweepTarget(view)
+	for i := range view.Gens { // the bridge names the address it wants to sweep next
+		if a := strings.ToLower(view.Gens[i].Address); a != "" && strings.Contains(strings.ToLower(err.Error()), a) {
+			target = &view.Gens[i]
+		}
+	}
 	if target == nil {
 		return
 	}
@@ -1348,6 +1358,11 @@ func retireWait(ctx context.Context, gql *vscGraphQL, cp *Checkpoint, cfg EVMBot
 	}
 	// an entry from before the Vault field may be to an Inactive generation
 	toInactive := func(vault string) bool { return vault == "" || inactive[strings.ToLower(vault)] }
+	chain := readBridgeChainID(ctx, gql, cfg.ContractID)
+	if chain == 0 {
+		return "the bridge's chain id is unreadable"
+	}
+	alertBlocks := purgeAlertBlocks(chain)
 	cp.mu.Lock()
 	scanned := cp.LastScannedBlock
 	var why string
@@ -1373,6 +1388,14 @@ func retireWait(ctx context.Context, gql *vscGraphQL, cp *Checkpoint, cfg EVMBot
 	// ETH went to the next vault with the generation's ETH sweep (the whole
 	// proven balance); a token, swept only by what is booked, stays at the
 	// address, the key kept.
+	// One the bot is still mapping again by itself does hold it, for as long after
+	// the deposit as the alarm runs ahead (7 days), so that a late retry still
+	// credits it.
+	for _, d := range cp.DeadLetters {
+		if why == "" && d.AutoRetry && toInactive(d.Vault) && scanned < d.Block+alertBlocks {
+			why = fmt.Sprintf("deposit %s (block %d) to an Inactive generation is mapped again by itself", d.DepositTx, d.Block)
+		}
+	}
 	cp.mu.Unlock()
 	if why != "" {
 		return why

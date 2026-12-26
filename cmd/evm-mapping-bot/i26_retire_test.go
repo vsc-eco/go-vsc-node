@@ -51,13 +51,23 @@ func i26World(t *testing.T) (*fakeL2, *l2Submitter, vaultView, func() int) {
 	}}
 	view.Active = &view.Gens[1]
 	retires := func() int {
-		l2.mu.Lock()
-		defer l2.mu.Unlock()
-		n := len(l2.submitted)
 		reset() // each pass may retire again
-		return n
+		return purgeCalls(t, l2)
 	}
 	return l2, sub, view, retires
+}
+
+// purgeCalls counts the submitted calls that may purge a generation. While a
+// deposit waits the bot still calls retireVault, with hold_purge: that call does
+// everything but the purge.
+func purgeCalls(t *testing.T, l2 *fakeL2) int {
+	n := 0
+	for _, c := range submittedCalls(t, l2) {
+		if !strings.Contains(string(c.Payload), `"hold_purge":true`) {
+			n++
+		}
+	}
+	return n
 }
 
 func i26Drive(sub *l2Submitter, cp *Checkpoint, view vaultView) {
@@ -162,12 +172,10 @@ func TestI26_LiveOrderMapThenRetire(t *testing.T) {
 		t.Fatalf("pending maps %+v, want the deposit's map naming vault %s", cp.PendingMaps, gen0)
 	}
 	submitted := func() int {
-		l2.mu.Lock()
-		defer l2.mu.Unlock()
 		vaultOpMu.Lock()
 		notOperatorAt, lastVaultOpAt = time.Time{}, map[string]time.Time{}
 		vaultOpMu.Unlock()
-		return len(l2.submitted)
+		return purgeCalls(t, l2)
 	}
 	before := submitted()
 	driveVaultRotation(context.Background(), rpc, gql, sub, cp, cfg, view)
