@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // B14: ETH_RPC may list several endpoints; a call moves on only when an
@@ -166,7 +167,7 @@ func TestA19_ScanFailsRatherThanMissDeposits(t *testing.T) {
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		switch req.Method {
 		case "eth_getBlockByNumber":
-			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"number":"0x65","transactions":[]}}`))
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"number":"0x65","transactions":[],"transactionsRoot":"0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"}}`))
 		case "eth_blockNumber":
 			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"0xc8"}`))
 		case "eth_getLogs":
@@ -259,5 +260,44 @@ func TestP5_OneRefusedCallIsRetried(t *testing.T) {
 	}
 	if _, err := rpc.getReceipt("0xbb"); err != nil {
 		t.Fatalf("receipt read failed on one refused call: %v", err)
+	}
+}
+
+// SCAN-PROVE-1: the receipts come from any endpoint that serves them. The first
+// one often does not (a free provider), or answers for another block.
+func TestSCANPROVE1_ReceiptsFromAnyEndpoint(t *testing.T) {
+	serve := func(body string) string {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(body)) }))
+		t.Cleanup(srv.Close)
+		return srv.URL
+	}
+	const emptyRoot = "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421" // a block without transactions
+	good := serve(`{"jsonrpc":"2.0","id":1,"result":[]}`)
+	none := serve(`{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"the method eth_getBlockReceipts does not exist"}}`)
+	stop := make(chan struct{})
+	silent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-stop })) // takes the call, never answers
+	t.Cleanup(func() { close(stop); silent.Close() })
+	defer func(d time.Duration) { receiptsWait = d }(receiptsWait)
+	receiptsWait = 100 * time.Millisecond
+	other := serve(`{"jsonrpc":"2.0","id":1,"result":[{"status":"0x1","cumulativeGasUsed":"0x5208","logsBloom":"0x","type":"0x2","logs":[]}]}`)
+	for name, tc := range map[string]struct {
+		urls []string
+		want bool
+	}{
+		"the first does not serve them": {[]string{none, good}, true},
+		"the first has another block's": {[]string{other, none, good}, true},
+		"the only one serves them":      {[]string{good}, true},
+		"none serves them":              {[]string{none, none}, false},
+		"only another block's":          {[]string{other}, false},
+		"the first never answers":       {[]string{silent.URL, good}, true},
+		"silent, and none serves them":  {[]string{none, silent.URL}, false},
+	} {
+		start := time.Now()
+		if got := provenReceipts(newEthRPC(strings.Join(tc.urls, ",")), 101, emptyRoot) != nil; got != tc.want {
+			t.Errorf("%s: receipts found %v, want %v", name, got, tc.want)
+		}
+		if d := time.Since(start); d > 5*time.Second { // the client's own timeout is 30 s
+			t.Errorf("%s: took %s", name, d)
+		}
 	}
 }

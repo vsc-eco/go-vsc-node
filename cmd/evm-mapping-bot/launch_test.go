@@ -562,7 +562,7 @@ func TestAffiliateHBD1_ScanFindsAV2DepositInTheSameCall(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": res})
 	}))
 	defer srv.Close()
-	deps, paid, err := scanContractDepositsCached(newEthRPC(srv.URL), receiptCache{}, 105, dcs, vault)
+	deps, paid, err := scanContractDepositsCached(newEthRPC(srv.URL), receiptCache{}, nil, 105, dcs, vault)
 	if err != nil {
 		t.Fatal(err)
 	}

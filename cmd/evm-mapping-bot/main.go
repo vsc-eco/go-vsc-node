@@ -25,6 +25,7 @@ import (
 	neturl "net/url"
 	"os"
 	"os/signal"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -2613,6 +2614,8 @@ func scanBlock(rpc *ethRPC, height uint64, vaults []string, tokens map[string]st
 	}
 
 	var block struct {
+		TxRoot       string `json:"transactionsRoot"`
+		ReceiptsRoot string `json:"receiptsRoot"`
 		Transactions []struct {
 			Hash  string `json:"hash"`
 			From  string `json:"from"`
@@ -2623,6 +2626,17 @@ func scanBlock(rpc *ethRPC, height uint64, vaults []string, tokens map[string]st
 	}
 	if err := json.Unmarshal(blockData, &block); err != nil {
 		return nil, fmt.Errorf("parse block %d: %w", height, err)
+	}
+	// SCAN-PROVE-1: a scanned block is never read again, so an answer that leaves
+	// a transaction out must fail the block (it is scanned again, from the next
+	// endpoint if there is one). The receipts say how many there are; without
+	// them, only an empty list can be told from the header (go-ethereum's client,
+	// which THORChain scans with, checks that much).
+	receipts := provenReceipts(rpc, height, block.ReceiptsRoot)
+	if n := len(block.Transactions); n < len(receipts) ||
+		receipts == nil && n == 0 && !bytes.Equal(hexToBytes(block.TxRoot), emptyTrieRoot) {
+		rpc.start.Add(1)
+		return nil, fmt.Errorf("block %d: the answer has %d transactions, not what its header commits to", height, n)
 	}
 
 	result := &blockScanResult{BlockRaw: blockData}
@@ -2681,7 +2695,7 @@ func scanBlock(rpc *ethRPC, height uint64, vaults []string, tokens map[string]st
 		if vaultAddr == "" {
 			continue
 		}
-		if err := scanVaultLogs(rpc, rcache, height, strings.ToLower(vaultAddr), isVault, tokens, result); err != nil {
+		if err := scanVaultLogs(rpc, rcache, receipts, height, strings.ToLower(vaultAddr), isVault, tokens, result); err != nil {
 			return nil, err
 		}
 	}
@@ -2690,7 +2704,7 @@ func scanBlock(rpc *ethRPC, height uint64, vaults []string, tokens map[string]st
 
 // scanVaultLogs adds the ERC-20 and MagiDeposit deposits of one vault address
 // in block height to result.
-func scanVaultLogs(rpc *ethRPC, rcache receiptCache, height uint64, vaultLower string, isVault map[string]bool, tokens map[string]string, result *blockScanResult) error {
+func scanVaultLogs(rpc *ethRPC, rcache receiptCache, receipts []receiptForProof, height uint64, vaultLower string, isVault map[string]bool, tokens map[string]string, result *blockScanResult) error {
 	// Detect ERC-20 deposits: Transfer events to vault
 	for tokenAddr := range tokens {
 		vaultPadded := "0x000000000000000000000000" + strings.TrimPrefix(vaultLower, "0x")
@@ -2701,7 +2715,7 @@ func scanVaultLogs(rpc *ethRPC, rcache receiptCache, height uint64, vaultLower s
 		// B-R2: any error below fails the block, which is retried next tick
 		// (runOnce stops at the first failed block); skipping it lost the
 		// deposit while the block was marked scanned.
-		logsData, err := logsAtRetry(rpc, logsParams, height)
+		logsData, err := scanLogs(rpc, receipts, logsParams, height, []string{tokenAddr}, TransferEventSig, vaultPadded)
 		if err != nil {
 			return fmt.Errorf("eth_getLogs token %s block %d: %w", tokenAddr, height, err)
 		}
@@ -2756,7 +2770,7 @@ func scanVaultLogs(rpc *ethRPC, rcache receiptCache, height uint64, vaultLower s
 	// token Transfer that paid one is credited through its Deposit log; the
 	// bridge refuses it as a plain ERC-20 deposit.
 	if dcs := depositContracts(vaultLower); len(dcs) > 0 {
-		deps, paid, err := scanContractDepositsCached(rpc, rcache, height, dcs, vaultLower)
+		deps, paid, err := scanContractDepositsCached(rpc, rcache, receipts, height, dcs, vaultLower)
 		if err != nil {
 			return err
 		}
@@ -3252,6 +3266,10 @@ type receiptForProof struct {
 		Address string   `json:"address"`
 		Topics  []string `json:"topics"`
 		Data    string   `json:"data"`
+		// not in the encoding; eth_getLogs answers them too (SCAN-PROVE-1)
+		TransactionHash  string `json:"transactionHash"`
+		TransactionIndex string `json:"transactionIndex"`
+		LogIndex         string `json:"logIndex"`
 	} `json:"logs"`
 }
 
@@ -3411,6 +3429,58 @@ func logsAtRetry(rpc *ethRPC, params string, toBlock uint64) (json.RawMessage, e
 		}
 	}
 	return nil, err
+}
+
+var receiptsWait = 3 * time.Second // ten times what a public endpoint takes (26.12.: 0.31 s at most in 40 blocks)
+
+// provenReceipts is block height's receipts from the first endpoint whose
+// eth_getBlockReceipts answer rebuilds the header's receiptsRoot, or nil when
+// none does: the scan then goes on as it did before SCAN-PROVE-1. Each endpoint
+// is asked, because not every provider serves the method, and for receiptsWait at
+// most: a silent one would cost every block the client's whole timeout.
+func provenReceipts(rpc *ethRPC, height uint64, receiptsRoot string) []receiptForProof {
+	body := fmt.Sprintf(`{"jsonrpc":"2.0","method":"eth_getBlockReceipts","params":["0x%x"],"id":1}`, height)
+	var err error
+	for k, first := 0, int(rpc.start.Load()); k < len(rpc.urls); k++ {
+		rs := []receiptForProof{}
+		var data json.RawMessage
+		ctx, cancel := context.WithTimeout(shutdownCtx, receiptsWait)
+		if data, _, err = rpc.callOne(ctx, rpc.urls[(first+k)%len(rpc.urls)], "eth_getBlockReceipts", body); err == nil {
+			err = json.Unmarshal(data, &rs)
+		}
+		cancel()
+		enc := make([][]byte, len(rs))
+		for i := range rs {
+			enc[i] = encodeReceiptRLP(&rs[i])
+		}
+		if err == nil && bytes.Equal(listRoot(enc), hexToBytes(receiptsRoot)) {
+			return rs
+		}
+	}
+	slog.Warn("SCAN-PROVE-1: no receipts that fit the block's header; an empty eth_getLogs answer is believed for this block", "block", height, "err", err)
+	return nil
+}
+
+// scanLogs is what eth_getLogs answers for addrs, topic0 and topic2 ("" is any)
+// in one block, read from the block's proven receipts when there are any.
+// A19 believed an empty answer of any endpoint whose head had reached the block,
+// and always that of a single endpoint; behind a load balancer the head and the
+// log index are different servers. The receipts decide now.
+func scanLogs(rpc *ethRPC, receipts []receiptForProof, params string, height uint64, addrs []string, topic0, topic2 string) (json.RawMessage, error) {
+	if receipts == nil {
+		return logsAtRetry(rpc, params, height)
+	}
+	logs := []any{}
+	for _, r := range receipts {
+		for _, l := range r.Logs {
+			if len(l.Topics) > 0 && strings.EqualFold(l.Topics[0], "0x"+topic0) &&
+				(topic2 == "" || len(l.Topics) > 2 && strings.EqualFold(l.Topics[2], topic2)) &&
+				slices.ContainsFunc(addrs, func(a string) bool { return strings.EqualFold(a, l.Address) }) {
+				logs = append(logs, l)
+			}
+		}
+	}
+	return json.Marshal(logs)
 }
 
 // callRetryPauses: the pauses before callRetry's retries.
@@ -4009,9 +4079,9 @@ func RunLoop(ctx context.Context, cfg EVMBotConfig, ethKey *ecdsa.PrivateKey, di
 		if vErr != nil {
 			slog.Warn("A01: vault registry unreadable; rotation ops wait", "err", vErr)
 		}
-		if vaultSetKnown(v, vErr, cp) {
-			cfg.VaultsUnknown = false // RESTART-VAULTS-1
-		}
+		// RESTART-VAULTS-1. Unread in this round counts as unknown too: scanning on with
+		// the old set would leave out the vault that has just come into use.
+		cfg.VaultsUnknown = !vaultSetKnown(v, vErr, cp)
 		if vErr == nil && v.Registry && v.Active != nil && v.Active.Address != "" {
 			view = v
 			if !strings.EqualFold(cfg.VaultAddress, v.Active.Address) {
@@ -4417,7 +4487,7 @@ func runOnce(
 	// scanned past, never parked, and lost at that generation's purge. Scan
 	// nothing until the vault set is known; the blocks stay unscanned.
 	if cfg.VaultsUnknown {
-		slog.Warn("RESTART-VAULTS-1: the vault registry has not been read since the start; not scanning for deposits until it is", "next_block", scanFrom)
+		slog.Warn("RESTART-VAULTS-1: the vault registry could not be read; not scanning for deposits until it is", "next_block", scanFrom)
 		scanUpTo = cp.LastScannedBlock
 	}
 	// EVM-CATCHUP-1: blocks fetched on an earlier tick are kept (cp.scanned),
