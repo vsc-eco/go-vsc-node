@@ -1045,8 +1045,14 @@ func writeNeedsFile(ctx context.Context, gql *vscGraphQL, cp *Checkpoint, cfg EV
 		t, _ := strconv.ParseUint(st["wqt"], 10, 64)
 		n, _ := strconv.ParseUint(st["n"], 10, 64)
 		np, _ := strconv.ParseUint(st["np"], 10, 64)
-		if age := tipHeaderAge(ctx, gql, cfg, tip); age > pricingStaleAfter && (t > h || np > n) {
+		waiting := t > h || np > n
+		if age := tipHeaderAge(ctx, gql, cfg, tip); age > pricingStaleAfter && waiting {
 			reasons = append(reasons, fmt.Sprintf("withdrawals waiting (queued %d, in flight %d) on a %s-old tip header", t-h, np-n, age.Round(time.Minute)))
+		} else if age == 0 && waiting && tip != 0 {
+			// A new or restarted verifier has no header for the block it starts at.
+			if have, err := headersStored(ctx, gql, cfg.ContractID, []uint64{tip}); err == nil && !have[tip] {
+				reasons = append(reasons, fmt.Sprintf("withdrawals waiting (queued %d, in flight %d) and no header at the tip", t-h, np-n))
+			}
 		}
 	}
 	// EVM-HDRFEED-2: the rotation ops (migrateVault, redriveSweep, writeOffDust)
