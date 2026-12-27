@@ -142,6 +142,7 @@ func retryHeldReturns(ctx context.Context, gql *vscGraphQL, submitter *l2Submitt
 	now := time.Now()
 	for id := start; id < end; id++ {
 		if calls >= heldReturnsPerTick || ctx.Err() != nil {
+			heldReturnsCursor = id // the next round starts with this one
 			return
 		}
 		rec, ok := heldReturnRecordOf(recs["phr-"+strconv.FormatUint(id, 10)])

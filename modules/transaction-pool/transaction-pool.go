@@ -67,6 +67,71 @@ type IngestOptions struct {
 
 var MAX_TX_SIZE = 16384
 
+// maxCborCost is the memory, in bytes, that decoding a transaction, its signature or
+// one payload may take, and maxCborCostSum all of them together. The largest of
+// 6,509 wallet transactions on mainnet (November and December 2026) takes 112 KB,
+// a message filled with 68 contract calls 9.5 MB in all.
+const (
+	maxCborCost    = 4 << 20
+	maxCborCostSum = 3 * maxCborCost
+)
+
+// cborCost is about the memory the decoder would take for b, and over maxCborCostSum
+// if that is more than maxCborCost or b is cut off. It is an estimate by the number
+// of values, lists and maps and the length of their paths; only the item headers
+// are read here.
+func cborCost(b []byte) int {
+	cost := 0
+	var item func(path int) int // the length of a text, 0 for anything else, -1: refuse
+	item = func(path int) int {
+		if cost += 4096 + path; cost > maxCborCost || len(b) == 0 {
+			return -1
+		}
+		major, n := b[0]>>5, uint64(b[0]&31)
+		b = b[1:]
+		if n > 27 { // indefinite length: not DAG-CBOR
+			return -1
+		}
+		if n > 23 {
+			size := 1 << (n - 24)
+			if len(b) < size {
+				return -1
+			}
+			n = 0
+			for _, x := range b[:size] {
+				n = n<<8 | uint64(x)
+			}
+			b = b[size:]
+		}
+		switch major {
+		case 2, 3: // bytes, text
+			if n > uint64(len(b)) {
+				return -1
+			}
+			b = b[n:]
+			return int(n)
+		case 4, 5: // list, map
+			cost += 6144
+			for ; n > 0; n-- {
+				key := 0
+				if major == 5 {
+					key = item(path)
+				}
+				if key < 0 || item(path+key+2) < 0 {
+					return -1
+				}
+			}
+		case 6: // tag
+			return item(path)
+		}
+		return 0
+	}
+	if item(0) < 0 {
+		return maxCborCostSum + 1
+	}
+	return cost
+}
+
 // Ingests and verifies a transaction
 func (tp *TransactionPool) IngestTx(sTx SerializedVSCTransaction, options ...IngestOptions) (*cid.Cid, error) {
 	if tp.processingGate != nil && tp.processingGate.ProcessingSuspendedForPool() {
@@ -85,6 +150,11 @@ func (tp *TransactionPool) IngestTx(sTx SerializedVSCTransaction, options ...Ing
 
 	if len(sTx.Tx) > MAX_TX_SIZE {
 		return nil, fmt.Errorf("transaction size too big %d > %d", len(sTx.Tx), MAX_TX_SIZE)
+	}
+
+	cost := cborCost(sTx.Tx) + cborCost(sTx.Sig)
+	if len(sTx.Sig) > MAX_TX_SIZE || cost > maxCborCostSum {
+		return nil, errors.New("the transaction or its signature is too long or too costly to decode")
 	}
 
 	cidz, err := prefix.Sum(sTx.Tx)
@@ -115,6 +185,9 @@ func (tp *TransactionPool) IngestTx(sTx SerializedVSCTransaction, options ...Ing
 	ops := make([]VSCTransactionSignOp, 0, len(txShell.Tx))
 
 	for _, op := range txShell.Tx {
+		if cost += cborCost(op.Payload); cost > maxCborCostSum {
+			return nil, errors.New("a payload is too costly to decode")
+		}
 		payload := make(map[string]interface{})
 		if err := cbornode.DecodeInto(op.Payload, &payload); err != nil {
 			return nil, err
@@ -313,7 +386,8 @@ func (tp *TransactionPool) ReceiveTx(p2pMsg p2pMessage) {
 	decodedTx, _ := base64.StdEncoding.DecodeString(formattedData.Tx)
 	decodedSig, _ := base64.StdEncoding.DecodeString(formattedData.Sig)
 
-	if len(decodedTx) > MAX_TX_SIZE {
+	cost := cborCost(decodedTx) + cborCost(decodedSig)
+	if len(decodedTx) > MAX_TX_SIZE || len(decodedSig) > MAX_TX_SIZE || cost > maxCborCostSum {
 		return
 	}
 
@@ -339,6 +413,9 @@ func (tp *TransactionPool) ReceiveTx(p2pMsg p2pMessage) {
 	ops := make([]VSCTransactionSignOp, 0, len(txShell.Tx))
 
 	for _, op := range txShell.Tx {
+		if cost += cborCost(op.Payload); cost > maxCborCostSum {
+			return
+		}
 		payload := make(map[string]interface{})
 		if err := cbornode.DecodeInto(op.Payload, &payload); err != nil {
 			return

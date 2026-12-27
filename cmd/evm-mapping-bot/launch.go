@@ -127,19 +127,19 @@ func pairedTransferIdx(logs []receiptLog, i int, sender, token, vault string, am
 // keys ("txhash#perReceiptIdx") of the token Transfers that paid them, which
 // are not plain ERC-20 deposits (the bridge refuses them on that path).
 func scanContractDeposits(rpc *ethRPC, height uint64, dc, vault string) ([]detectedDeposit, map[string]bool, error) {
-	return scanContractDepositsCached(rpc, receiptCache{}, height, []string{dc}, vault)
+	return scanContractDepositsCached(rpc, receiptCache{}, nil, height, []string{dc}, vault)
 }
 
 // scanContractDepositsCached is scanContractDeposits for the vault's deposit
 // contracts dcs (MagiDeposit and MagiDepositV2) in one eth_getLogs, reading
 // receipts through the block scan's cache (SCAN-AMPLIFY-1).
-func scanContractDepositsCached(rpc *ethRPC, rcache receiptCache, height uint64, dcs []string, vault string) ([]detectedDeposit, map[string]bool, error) {
+func scanContractDepositsCached(rpc *ethRPC, rcache receiptCache, receipts []receiptForProof, height uint64, dcs []string, vault string) ([]detectedDeposit, map[string]bool, error) {
 	paid := map[string]bool{}
 	addr, _ := json.Marshal(dcs)
 	if len(dcs) == 1 {
 		addr, _ = json.Marshal(dcs[0])
 	}
-	logsData, err := logsAtRetry(rpc, fmt.Sprintf(`{"fromBlock":"0x%x","toBlock":"0x%x","address":%s,"topics":["0x%s"]}`, height, height, addr, depositEventSig), height)
+	logsData, err := scanLogs(rpc, receipts, fmt.Sprintf(`{"fromBlock":"0x%x","toBlock":"0x%x","address":%s,"topics":["0x%s"]}`, height, height, addr, depositEventSig), height, dcs, depositEventSig, "")
 	if err != nil {
 		return nil, nil, fmt.Errorf("eth_getLogs MagiDeposit block %d: %w", height, err)
 	}
@@ -454,7 +454,7 @@ func prefetchHistoryProofs(ctx context.Context, rpc *ethRPC, f uint64, needs []u
 	var slots []string
 	var xs []uint64
 	for _, x := range needs {
-		if x < f && f-x <= historyServeWindow {
+		if x < f && f-x <= historyServeWindow && len(xs) < 1000 { // geth answers no more than 1,024 at once
 			slots = append(slots, `"`+historySlotKey(x)+`"`)
 			xs = append(xs, x)
 		}
@@ -1036,6 +1036,9 @@ func writeNeedsFile(ctx context.Context, gql *vscGraphQL, cp *Checkpoint, cfg EV
 	cp.mu.Unlock()
 	if attestAt > tip {
 		reasons = append(reasons, fmt.Sprintf("a generation's MagiDeposit waits for the stored L1 height to reach %d to be attested (EVM-ATTEST-NEED-1)", attestAt))
+	}
+	if tip != 0 && vaultSpentAfter.Load() == tip {
+		reasons = append(reasons, fmt.Sprintf("a vault sent a transaction after the stored L1 height %d: only a newer one shows whether the bridge authorized it", tip))
 	}
 	if st, err := gql.fetchContractState(ctx, cfg.ContractID, []string{"wqh", "wqt", "n", "np"}); err == nil {
 		h, _ := strconv.ParseUint(st["wqh"], 10, 64)
