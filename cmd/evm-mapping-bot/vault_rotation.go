@@ -468,19 +468,20 @@ var sweepStaleHeader struct {
 	at map[string]time.Time // op (migrateVault, redrive-<sweep>, writeOffDust) -> last stale-header refusal
 }
 
-// noteSweepStaleHeader latches ONLY the contract's stale-pricing-header refusal
-// of op; ANY other outcome of that op clears its entry. Each op keeps its own
-// entry, so one op going through (a migrateVault noop "nothing to migrate",
-// which the contract returns before it reads the header) does not drop the
-// proof request of another op that is still blocked (writeOffDust). The driver
-// retries every op every vaultOpMinInterval, re-latching while it stays blocked.
+// noteSweepStaleHeader latches ONLY the contract's refusal of op for a stale
+// pricing header, or for none at all (a verifier that was just set up); ANY
+// other outcome of that op clears its entry. Each op keeps its own entry, so one
+// op going through (a migrateVault noop "nothing to migrate", which the contract
+// returns before it reads the header) does not drop the proof request of another
+// op that is still blocked (writeOffDust). The driver retries every op every
+// vaultOpMinInterval, re-latching while it stays blocked.
 func noteSweepStaleHeader(op string, err error) {
 	sweepStaleHeader.Lock()
 	defer sweepStaleHeader.Unlock()
 	if sweepStaleHeader.at == nil {
 		sweepStaleHeader.at = map[string]time.Time{}
 	}
-	if err != nil && strings.Contains(err.Error(), "header feed catches up") {
+	if err != nil && (strings.Contains(err.Error(), "header feed catches up") || strings.Contains(err.Error(), "no block headers available")) {
 		sweepStaleHeader.at[op] = vaultOpNow()
 		return
 	}
