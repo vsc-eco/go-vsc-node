@@ -59,8 +59,13 @@ func rwFundUSDCExplicit(t *testing.T, ct *test_utils.ContractTest, vault common.
 	if r := rwCall(ct, rwRelayer, "map", p); !r.Success {
 		t.Fatalf("explicit USDC deposit (MagiDeposit.depositToken to %s): %s: %s", did, r.Err, r.ErrMsg)
 	}
-	if got := ct.StateGet(rwBridge, "a-"+did+"-usdc"); got != amount.String() {
-		t.Fatalf("explicit USDC deposit: %s holds %q, want %s", did, got, amount)
+	// Credited less the proving fee, if one is set (DEPOSIT-PROOFFEE-1).
+	want := new(big.Int).Set(amount)
+	if pf, ok := new(big.Int).SetString(ct.StateGet(rwBridge, "pf-usdc"), 10); ok {
+		want.Sub(want, pf)
+	}
+	if got := ct.StateGet(rwBridge, "a-"+did+"-usdc"); got != want.String() {
+		t.Fatalf("explicit USDC deposit: %s holds %q, want %s", did, got, want)
 	}
 	return did
 }

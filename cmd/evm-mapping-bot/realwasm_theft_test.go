@@ -83,7 +83,7 @@ func TestRealWasm_P1_UnauthorizedSpendSetsTheTheftHalt(t *testing.T) {
 // C2 on the bridge wasm with the bot's account-proof payload: the custody
 // proof of the bridge's one vault at a header after its deposits; holding the
 // booked custody passes, 0.06 ETH short sets "si" (which the nodes read as a
-// keysign halt), a full custody again lifts it.
+// keysign halt), a full custody again does not lift it, only the owner does.
 func TestRealWasm_C2_CustodyProof(t *testing.T) {
 	c, _ := rwUSDCBridge(t)
 	fields := strings.Split(c.ct.StateGet(rwBridge, "s-eth"), "|")
@@ -112,8 +112,12 @@ func TestRealWasm_C2_CustodyProof(t *testing.T) {
 	if out, ok, _ := prove(111, short); !ok || !strings.Contains(out, "short") || c.ct.StateGet(rwBridge, "si") == "" {
 		t.Fatalf("0.06 ETH short: %q ok=%v si=%q", out, ok, c.ct.StateGet(rwBridge, "si"))
 	}
-	if out, ok, _ := prove(112, book); !ok || c.ct.StateGet(rwBridge, "si") != "" {
-		t.Fatalf("custody back: %q ok=%v si=%q", out, ok, c.ct.StateGet(rwBridge, "si"))
+	if out, ok, _ := prove(112, book); ok || !strings.Contains(out, "until the owner lifts it") || c.ct.StateGet(rwBridge, "si") == "" {
+		t.Fatalf("custody back lifted the halt by itself: %q ok=%v si=%q", out, ok, c.ct.StateGet(rwBridge, "si"))
+	}
+	rwLiftCustodyHalt(t, c)
+	if si := c.ct.StateGet(rwBridge, "si"); si != "" {
+		t.Fatalf("si=%q after the owner lifted it", si)
 	}
 	if out, ok, _ := prove(50, book); ok || !strings.Contains(out, "credited deposit") {
 		t.Fatalf("a header older than the bridge's deposits: %q ok=%v", out, ok)

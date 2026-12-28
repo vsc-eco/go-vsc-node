@@ -4,8 +4,6 @@ package main
 
 import (
 	"context"
-	"encoding/hex"
-	"encoding/json"
 	"math/big"
 	"strings"
 	"testing"
@@ -19,32 +17,25 @@ import (
 // rwSetProofFee proposes and executes setProofFee on the bridge wasm.
 func rwSetProofFee(t *testing.T, c rwChain, asset, amount string) (string, bool) {
 	t.Helper()
-	c.ct.Deposit("hive:owner", 1_000_000, ledgerDb.AssetHbd)
-	inner := `{"asset":"` + asset + `","amount":"` + amount + `"}`
-	r := rwCall(c.ct, "hive:owner", "propose", []byte(`{"action":"setProofFee","payload_hex":"`+hex.EncodeToString([]byte(inner))+`"}`))
-	if !r.Success {
-		t.Fatalf("propose setProofFee %s: %s: %s", inner, r.Err, r.ErrMsg)
+	return rwOwnerAction(t, c, "setProofFee", `{"asset":"`+asset+`","amount":"`+amount+`"}`)
+}
+
+// rwLiftCustodyHalt is the owner's way out of a custody halt: the check off and
+// on again (setCustodyCheck). A proof alone never lifts it.
+func rwLiftCustodyHalt(t *testing.T, c rwChain) {
+	t.Helper()
+	for _, on := range []string{"false", "true"} {
+		if msg, ok := rwOwnerAction(t, c, "setCustodyCheck", `{"on":`+on+`}`); !ok {
+			t.Fatalf("setCustodyCheck %s: %s", on, msg)
+		}
 	}
-	var resp struct {
-		ProposalId uint64 `json:"proposal_id"`
-		ExecHeight uint64 `json:"exec_height"`
-	}
-	if err := json.Unmarshal([]byte(r.Ret), &resp); err != nil || resp.ExecHeight == 0 {
-		t.Fatalf("propose response %q: %v", r.Ret, err)
-	}
-	if resp.ExecHeight > c.ct.BlockHeight {
-		c.ct.IncrementBlocks(resp.ExecHeight - c.ct.BlockHeight)
-	}
-	r = rwCall(c.ct, "hive:owner", "execute", []byte(`{"proposal_id":`+jsonNum(resp.ProposalId)+`}`))
-	return r.ErrMsg, r.Success
 }
 
 // The proving fee on the bridge wasm, with the bot's own payloads: set through
-// propose/execute, a plain ETH deposit and an ERC-20 deposit pay nothing and are
-// credited in full (DEPOSIT-FREE-1, as on the BTC bridge), an ETH and a USDC
-// withdrawal each pay it on top, to hive:altera.app; a fee above half the
-// minimum deposit is refused.
-func TestRealWasm_PROOFFEE_WithdrawalsPayAlteraDepositsAreFree(t *testing.T) {
+// propose/execute, an ETH deposit and an ERC-20 deposit pay it out of their
+// credit (DEPOSIT-PROOFFEE-1), an ETH and a USDC withdrawal each pay it on top,
+// all to hive:altera.app; a fee above half the minimum deposit is refused.
+func TestRealWasm_PROOFFEE_DepositsAndWithdrawalsPayAltera(t *testing.T) {
 	c, holder := rwUSDCBridge(t) // holder has 25 USDC, mapped before any fee
 	if msg, ok := rwSetProofFee(t, c, "eth", "100000000000000"); !ok {
 		t.Fatalf("setProofFee eth: %s", msg)
@@ -74,7 +65,7 @@ func TestRealWasm_PROOFFEE_WithdrawalsPayAlteraDepositsAreFree(t *testing.T) {
 	altera := func(asset string) string { return c.ct.StateGet(rwBridge, "a-hive:altera.app-"+asset) }
 	ctx := context.Background()
 
-	// A plain ETH deposit of 6 ETH: credited in full, no fee (DEPOSIT-FREE-1).
+	// A plain ETH deposit of 6 ETH: credited less the fee (DEPOSIT-PROOFFEE-1).
 	userKey, _ := ethCrypto.GenerateKey()
 	chain := &fakeChain{}
 	six := new(big.Int).Mul(big.NewInt(6), big.NewInt(1e18))
@@ -86,15 +77,15 @@ func TestRealWasm_PROOFFEE_WithdrawalsPayAlteraDepositsAreFree(t *testing.T) {
 		t.Fatalf("ETH map: %s: %s", r.Err, r.ErrMsg)
 	}
 	ethUser := rwDID(ethCrypto.PubkeyToAddress(userKey.PublicKey))
-	if got := c.ct.StateGet(rwBridge, "a-"+ethUser+"-eth"); got != "6000000000000000000" || altera("eth") != "" {
-		t.Fatalf("ETH deposit: user %q, altera %q; want 6 ETH and nothing", got, altera("eth"))
+	if got := c.ct.StateGet(rwBridge, "a-"+ethUser+"-eth"); got != "5999900000000000000" || altera("eth") != "100000000000000" {
+		t.Fatalf("ETH deposit: user %q, altera %q; want 6 ETH less 1e14, and 1e14", got, altera("eth"))
 	}
 
 	// An ERC-20 deposit of 5 USDC.
 	// EXPLICIT-1: an explicit (MagiDeposit) token deposit is the one credited.
 	tokenUser := rwFundUSDCExplicit(t, c.ct, c.vault, big.NewInt(5_000_000), 106)
-	if got := c.ct.StateGet(rwBridge, "a-"+tokenUser+"-usdc"); got != "5000000" || altera("usdc") != "" {
-		t.Fatalf("USDC deposit: user %q, altera %q; want 5000000 and nothing", got, altera("usdc"))
+	if got := c.ct.StateGet(rwBridge, "a-"+tokenUser+"-usdc"); got != "4960000" || altera("usdc") != "40000" {
+		t.Fatalf("USDC deposit: user %q, altera %q; want 4960000 and 40000", got, altera("usdc"))
 	}
 
 	// Withdrawals, priced from a fresh header.
@@ -107,15 +98,15 @@ func TestRealWasm_PROOFFEE_WithdrawalsPayAlteraDepositsAreFree(t *testing.T) {
 	}
 	t.Logf("unmapETH with the proving fee: %d RC", r.RcUsed)
 	after, _ := new(big.Int).SetString(c.ct.StateGet(rwBridge, "a-"+ethUser+"-eth"), 10)
-	if paid := new(big.Int).Sub(before, after); paid.Cmp(big.NewInt(1e18+1e14)) <= 0 || altera("eth") != "100000000000000" {
-		t.Fatalf("unmapETH: user paid %s (want 1 ETH + its L1 fee + 1e14), altera %q (want 1e14)", paid, altera("eth"))
+	if paid := new(big.Int).Sub(before, after); paid.Cmp(big.NewInt(1e18+1e14)) <= 0 || altera("eth") != "200000000000000" {
+		t.Fatalf("unmapETH: user paid %s (want 1 ETH + its L1 fee + 1e14), altera %q (want 2e14 with the deposit's)", paid, altera("eth"))
 	}
 	r = rwCallLimit(c.ct, holder, "unmapERC20", []byte(`{"to":"0x00000000000000000000000000000000000000e3","amount":"2000000","token_address":"`+rwUSDC+`"}`), 20_000)
 	if !r.Success {
 		t.Fatalf("unmapERC20: %s: %s", r.Err, r.ErrMsg)
 	}
-	if got := c.ct.StateGet(rwBridge, "a-"+holder+"-usdc"); got != "22960000" || altera("usdc") != "40000" {
-		t.Fatalf("unmapERC20: holder %q, altera %q; want 22960000 and 40000", got, altera("usdc"))
+	if got := c.ct.StateGet(rwBridge, "a-"+holder+"-usdc"); got != "22960000" || altera("usdc") != "80000" {
+		t.Fatalf("unmapERC20: holder %q, altera %q; want 22960000 and 80000 with the deposit's", got, altera("usdc"))
 	}
 	t.Logf("unmapERC20 with the proving fee: %d RC", r.RcUsed)
 }
