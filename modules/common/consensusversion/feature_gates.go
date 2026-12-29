@@ -1595,3 +1595,12 @@ func ContractInfoActive(active Version) bool {
 func PoolBuildGateActive(active Version) bool {
 	return Version0_21_0Active(active)
 }
+
+// ContractFeeToMagiDaoActive (0.21.0) reports whether the 10 HBD fee of a new
+// contract or of a code update is credited to magi.dao. Below the line it goes
+// to vsc.dao, which owned the DAO's contracts until 24.12.2026. It changes
+// ledger rows, so it is consensus. Resolve `active` at the block height of the
+// transaction.
+func ContractFeeToMagiDaoActive(active Version) bool {
+	return Version0_21_0Active(active)
+}

@@ -282,3 +282,78 @@ func TestStorageProofDeploysTheSameCodeAgain(t *testing.T) {
 		t.Fatalf("the new members' proof was refused: %d contracts", n)
 	}
 }
+
+// The DAO's contracts moved to magi.dao on 24.12.2026, but the fee of every
+// contract still went to vsc.dao. From 0.21.0 on it goes to magi.dao. A fee for
+// something that was refused goes back to who paid it, as before.
+func TestContractFeeGoesToMagiDaoFrom021(t *testing.T) {
+	da := cbStartDA(t)
+	first, second := []byte("fee: first build"), []byte("fee: second build")
+	for _, b := range [][]byte{first, second} {
+		if _, err := da.PutRaw(b, common_types.PutRawOptions{Pin: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, b := cbRawCid(t, first), cbRawCid(t, second)
+	te := cbEnvWithDA(da)
+	ms := kgMembers(t, 4)
+	got := func(who string) (sum int64) {
+		for _, r := range te.LedgerDb.LedgerRecords[who] {
+			if r.Asset == "hbd" {
+				sum += r.Amount
+			}
+		}
+		return sum
+	}
+	for i, step := range []struct {
+		consensus        uint64
+		vsc, magi, alice int64
+	}{{20, 20_000, 0, 10_000}, {21, 20_000, 20_000, 20_000}} {
+		epoch, height := uint64(i+1), te.Reader.LastBlock+1
+		members := make([]elections.ElectionMember, len(ms))
+		for i, m := range ms {
+			members[i] = elections.ElectionMember{Account: "w" + string(rune('1'+i)), Key: m.did.String()}
+		}
+		el := elections.ElectionResult{
+			ElectionCommonInfo: elections.ElectionCommonInfo{Epoch: epoch, NetId: "vsc-mocknet"},
+			ElectionDataInfo:   elections.ElectionDataInfo{Members: members, Weights: []uint64{1, 1, 1, 1}, ProtocolVersion: step.consensus},
+			BlockHeight:        height,
+			TotalWeight:        4,
+		}
+		te.ElectionDb.ElectionsByHeight[height] = el
+		te.ElectionDb.Elections[epoch] = &el
+		te.Reader.MineNullBlocks(2)
+
+		// A new contract, a code update of it, and a deploy with somebody else's proof.
+		before := len(te.ContractDb.Contracts)
+		cbDeploy(te, a.String(), cbProof(t, ms, a), fmt.Sprintf("fee-new-%d", step.consensus))
+		id := common.ContractId(fmt.Sprintf("fee-new-%d", step.consensus), 0)
+		if te.ContractDb.Contracts[id].Code != a.String() || len(te.ContractDb.Contracts) != before+1 {
+			t.Fatalf("0.%d: the contract is not there", step.consensus)
+		}
+		rt, sp := wasm_runtime.Go, cbProof(t, ms, b)
+		j, _ := json.Marshal(stateEngine.TxUpdateContract{NetId: "vsc-mocknet", Id: id, Code: b.String(), Runtime: &rt, StorageProof: &sp})
+		te.Creator.BroadcastOps([]hivego.Operation{
+			{Type: "custom_json", Value: map[string]interface{}{
+				"id": "vsc.update_contract", "json": string(j),
+				"required_auths": []string{"alice"}, "required_posting_auths": []string{},
+			}},
+			{Type: "transfer", Value: map[string]interface{}{
+				"from": "alice", "to": "vsc.gateway",
+				"amount": map[string]interface{}{"amount": "10000", "nai": "@@000000013", "precision": 3},
+				"memo":   "contract_deployment",
+			}},
+		}, fmt.Sprintf("fee-update-%d", step.consensus))
+		te.processAndWait()
+		if te.ContractDb.Contracts[id].Code != b.String() {
+			t.Fatalf("0.%d: the update did not count", step.consensus)
+		}
+		cbDeploy(te, b.String(), cbProof(t, ms, a), fmt.Sprintf("fee-refused-%d", step.consensus))
+		if len(te.ContractDb.Contracts) != before+1 {
+			t.Fatalf("0.%d: a deploy with the proof of other code was taken", step.consensus)
+		}
+		if v, m, back := got("hive:vsc.dao"), got("hive:magi.dao"), got("hive:alice"); v != step.vsc || m != step.magi || back != step.alice {
+			t.Fatalf("0.%d: vsc.dao %d, magi.dao %d, back to alice %d, want %d, %d, %d", step.consensus, v, m, back, step.vsc, step.magi, step.alice)
+		}
+	}
+}

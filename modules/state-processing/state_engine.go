@@ -465,6 +465,14 @@ func (se *StateEngine) lastClaimOrBlock(height uint64, what string) *ledgerDb.Cl
 	return out
 }
 
+// contractFeeMemo names who gets the fee of a new contract or of a code update.
+func (se *StateEngine) contractFeeMemo(blockHeight uint64) string {
+	if consensusversion.ContractFeeToMagiDaoActive(se.ActiveConsensusVersion(blockHeight)) {
+		return "to=magi.dao"
+	}
+	return "to=vsc.dao"
+}
+
 func (se *StateEngine) claimHBDInterest(blockHeight uint64, amount int64, txId string) {
 	lastClaim := se.lastClaimOrBlock(blockHeight-1, "interest claim")
 
@@ -1409,7 +1417,7 @@ func (se *StateEngine) ProcessBlock(block hive_blocks.HiveBlock) {
 								Amount:      feeAmt,
 								Account:     se.sconf.GatewayWallet(),
 								From:        "hive:" + feePayer,
-								Memo:        "to=vsc.dao",
+								Memo:        se.contractFeeMemo(blockInfo.BlockHeight),
 								BlockHeight: blockInfo.BlockHeight,
 								BIdx:        int64(tx.Index),
 								OpIdx:       int64(1),
@@ -1487,7 +1495,7 @@ func (se *StateEngine) ProcessBlock(block hive_blocks.HiveBlock) {
 									Amount:      feeAmt,
 									Account:     se.sconf.GatewayWallet(),
 									From:        "hive:" + feePayer,
-									Memo:        "to=vsc.dao",
+									Memo:        se.contractFeeMemo(blockInfo.BlockHeight),
 									BlockHeight: blockInfo.BlockHeight,
 									BIdx:        int64(tx.Index),
 									OpIdx:       int64(1),
