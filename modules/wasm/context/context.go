@@ -29,6 +29,12 @@ type IOSession interface {
 // (HBD-in raises s, HBD-out lowers s). Letting a contract pass it would
 // be a non-determinism vector.
 type PendulumSwapFeeArgs struct {
+	// Running is the build the calling contract runs, for the gate by approved
+	// pool build (0.21.0, PoolBuildGateActive). The execution context sets it
+	// from the contract's own record and nothing the contract sends reaches it.
+	// The zero value (below 0.21.0) matches no approved build.
+	Running ContractBuild
+
 	AssetIn  string
 	AssetOut string
 	X        int64 // user input, base units
@@ -56,6 +62,22 @@ type PendulumSwapFeeArgs struct {
 	XDec        string
 	XReserveDec string
 	YReserveDec string
+}
+
+// ContractBuild identifies what a contract executes: the module's CID and the
+// runtime it runs under. The deployer names both, and one module under another
+// runtime reads its strings differently, so either alone does not say what ran.
+type ContractBuild struct {
+	Runtime string
+	Code    string
+}
+
+// String is the form contracts.info answers with, "go:bafk...".
+func (b ContractBuild) String() string {
+	if b == (ContractBuild{}) {
+		return ""
+	}
+	return b.Runtime + ":" + b.Code
 }
 
 // PendulumSwapFeeBig is a big-amount answer (0.13.0): the output-side
@@ -131,9 +153,27 @@ type PendulumApplier interface {
 	) result.Result[PendulumSwapFeeResult]
 }
 
+// PendulumPoolGate says who may charge the swap fee, for contracts.info
+// (consensus 0.21.0). The node's applier implements it. It is not part of
+// PendulumApplier so that the appliers contract repos fake in their tests stay
+// valid; an applier without it approves nothing.
+type PendulumPoolGate interface {
+	// MayApplySwapFees reports whether ApplySwapFees lets a contract in: its id
+	// is on the pool list at blockHeight, or running is an approved pool build.
+	MayApplySwapFees(contractID string, running ContractBuild, blockHeight uint64) bool
+	// PoolBuildApproved reports whether build is an approved pool build at
+	// blockHeight.
+	PoolBuildApproved(build ContractBuild, blockHeight uint64) bool
+}
+
 type ExecContextValue interface {
 	ContractCall(contractId string, method string, payload string, options string) wasm_types.WasmResult
 	ContractStateGet(contractId string, key string) result.Result[string]
+	// ContractInfo answers contracts.info (consensus 0.21.0).
+	ContractInfo(contractId string) result.Result[string]
+	// ContractInfoActive reports whether this execution has contracts.info. When
+	// false the VM does not register the function (consensus 0.21.0).
+	ContractInfoActive() bool
 	DeleteEphemState(key string) result.Result[struct{}]
 	DeleteState(key string) result.Result[struct{}]
 	EnvVar(key string) result.Result[string]

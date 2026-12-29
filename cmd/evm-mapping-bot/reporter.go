@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"vsc-node/lib/btcvault"
@@ -64,6 +65,19 @@ func reporterDue() bool {
 	return true
 }
 
+// vaultSpentAfter is the stored L1 height at which a round last saw that a
+// vault has sent a transaction since; a proof is wanted while it is the tip.
+var vaultSpentAfter atomic.Uint64
+
+// vaultCount is an address's transaction count at the stored height h, or, when
+// no endpoint has that old state any more, the first one seen while h was the tip.
+type vaultCount struct{ h, n uint64 }
+
+var vaultCounts = map[string]vaultCount{} // the reporter loop's only
+
+// reporterFailed counts the rounds in a row that could not check every vault.
+var reporterFailed atomic.Int32
+
 type l2Call struct {
 	Action  string
 	Payload json.RawMessage
@@ -94,8 +108,9 @@ type tokenCustody struct {
 
 // reporterFlags: the theft halt and which assets the bridge holds short.
 type reporterFlags struct {
-	theft bool
-	short map[string]bool
+	theft  bool
+	active bool // a report names the vault in use
+	short  map[string]bool
 }
 
 // parseReporterFlags reads "th", "si" and each asset's "sis-{asset}". A bridge
@@ -186,27 +201,34 @@ func runReporter(d reporterDeps) (string, error) {
 		return "", fmt.Errorf("halt flags: %w", err)
 	}
 	calls := make([]l2Call, 0, len(gens))
+	var skipped error // a vault that cannot be checked does not hold up another's report
 	for _, g := range gens {
 		p, err := d.proof(g.Address, h)
 		if err != nil {
-			return "", fmt.Errorf("account proof of generation %d at %d: %w", g.Gen, h, err)
+			skipped = fmt.Errorf("account proof of generation %d at %d: %w", g.Gen, h, err)
+			continue
 		}
-		calls = append(calls, l2Call{Action: "proveCustody", Payload: genProofPayload(g.Gen, p)})
-	}
-	if !fl.theft {
-		for i, g := range gens {
-			c := l2Call{Action: "reportUnauthorizedSpend", Payload: calls[i].Payload}
-			sims, err := d.simulate([]l2Call{c})
-			if err != nil {
+		c := l2Call{Action: "proveCustody", Payload: genProofPayload(g.Gen, p)}
+		calls = append(calls, c)
+		// One report halts. The vault in use still needs its own, or sweeps go into it.
+		if fl.theft && (fl.active || g.Status != btcvault.VaultStatusActive) {
+			continue
+		}
+		c.Action = "reportUnauthorizedSpend"
+		sims, err := d.simulate([]l2Call{c})
+		if err != nil {
+			skipped = err
+			continue
+		}
+		if len(sims) == 1 && sims[0].Success {
+			if err := d.submit(c, sims[0].RcUsed); err != nil {
 				return "", err
 			}
-			if len(sims) == 1 && sims[0].Success {
-				if err := d.submit(c, sims[0].RcUsed); err != nil {
-					return "", err
-				}
-				return fmt.Sprintf("theft reported: generation %d at block %d", g.Gen, h), nil
-			}
+			return fmt.Sprintf("theft reported: generation %d at block %d", g.Gen, h), nil
 		}
+	}
+	if skipped != nil {
+		return "", skipped // the custody sum needs every vault
 	}
 	out, err := custodyRound(d, "", calls, fl.short["eth"])
 	if err != nil {
@@ -355,11 +377,37 @@ func driveReporterSafe(ctx context.Context, rpc *ethRPC, gql *vscGraphQL, sub *l
 	if sub == nil || !reporterDue() {
 		return
 	}
+	inUse, inUseGen := strings.ToLower(cfg.VaultAddress), uint64(0)
+	if view.Active != nil {
+		inUse, inUseGen = view.Active.Address, uint64(view.Active.Gen)
+	}
+	var fl reporterFlags
+	cleared := map[string]bool{} // replaced vaults whose report the owner has cleared
+	var spentAfter uint64
+	fin, _ := rpc.getFinalizedBlock() // unread: no newer block is asked for in this round
 	d := reporterDeps{
 		gens:   func() ([]vaultGen, error) { return fundHoldingGens(view, cfg), nil },
 		header: func() (uint64, error) { return fetchContractLastHeight(ctx, gql, cfg.ContractID) },
 		proof: func(address string, h uint64) (accountProof, error) {
-			p, _, _, err := fetchAccountProof(ctx, rpc, address, h)
+			p, nonce, _, err := fetchAccountProof(ctx, rpc, address, h)
+			// A transaction the vault sent after the stored block shows only at a
+			// newer one, and with no deposit or withdrawal nothing else asks for it.
+			// Not for a vault already reported: its next ones need no proof.
+			if fin > h && !cleared[address] && !(fl.theft && (fl.active || !strings.EqualFold(address, inUse))) {
+				if _, now, _, nerr := fetchAccountProof(ctx, rpc, address, fin); nerr == nil {
+					if err == nil {
+						vaultCounts[address] = vaultCount{h, nonce}
+					} else if c, seen := vaultCounts[address]; c.h != h {
+						vaultCounts[address] = vaultCount{h, now}
+						if !seen { // since the start: what was sent before is not known, one proof tells
+							spentAfter = h
+						}
+					}
+					if now > vaultCounts[address].n {
+						spentAfter = h
+					}
+				}
+			}
 			return p, err
 		},
 		tokens: func() ([]tokenCustody, error) {
@@ -383,11 +431,21 @@ func driveReporterSafe(ctx context.Context, rpc *ethRPC, gql *vscGraphQL, sub *l
 			return parseTokenCustody(st, syms), nil
 		},
 		flags: func(symbols []string) (reporterFlags, error) {
-			st, err := gql.fetchContractState(ctx, cfg.ContractID, flagKeys(symbols))
+			the := "the-" + strconv.FormatUint(inUseGen, 10)
+			keys := append(flagKeys(symbols), the)
+			for _, g := range view.Gens {
+				keys = append(keys, fmt.Sprintf("tha-%d", g.Gen))
+			}
+			st, err := gql.fetchContractState(ctx, cfg.ContractID, keys)
 			if err != nil {
 				return reporterFlags{}, err
 			}
-			return parseReporterFlags(st, symbols), nil
+			for _, g := range view.Gens {
+				cleared[g.Address] = uint64(g.Gen) != inUseGen && st[fmt.Sprintf("tha-%d", g.Gen)] != ""
+			}
+			fl = parseReporterFlags(st, symbols)
+			fl.active = st[the] != ""
+			return fl, nil
 		},
 		storage: func(token string, keys []string, h uint64) (accountProof, []string, error) {
 			return fetchStorageProofs(ctx, rpc, token, keys, h)
@@ -396,13 +454,22 @@ func driveReporterSafe(ctx context.Context, rpc *ethRPC, gql *vscGraphQL, sub *l
 			return gql.simulateContractCalls(ctx, sub.did.String(), cfg.ContractID, calls)
 		},
 		submit: func(c l2Call, rcUsed int64) error {
-			_, err := sub.callContractL2(ctx, cfg.ContractID, c.Action, c.Payload, rcFromDryRun(rcUsed, vaultOpRcLimit))
+			// Twice the dry run (~500 RC), without rcFromDryRun's floor of 20,000: a
+			// bot short of RC must still be able to report.
+			_, err := sub.callContractL2(ctx, cfg.ContractID, c.Action, c.Payload, 2*uint64(max(rcUsed, 1_000)))
 			return err
 		},
 	}
 	out, err := runReporter(d)
+	if spentAfter != 0 { // stands until a newer block is stored, whatever a later round can read
+		vaultSpentAfter.Store(spentAfter)
+	}
+	if err == nil {
+		reporterFailed.Store(0)
+	}
 	switch {
 	case err != nil:
+		reporterFailed.Add(1)
 		slog.Warn("B6 reporter round skipped", "err", err)
 	case strings.HasPrefix(out, "theft") || strings.Contains(out, "custody short reported"):
 		slog.Error("B6 reporter: "+out, "contract", cfg.ContractID)

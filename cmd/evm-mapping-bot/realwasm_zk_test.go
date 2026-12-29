@@ -259,10 +259,15 @@ func rwZkCallAs(ct *test_utils.ContractTest, caller, action string, payload []by
 // 14-day timelock. Only the owner may propose.
 func TestRealWasm_ZK_ProposalsAreLogged(t *testing.T) {
 	ct, _ := rwZkVerifier(t, 100)
+	ct.Deposit("hive:owner", 1_000_000, ledgerDb.AssetHbd) // the harness prices stored bytes as before 0.15, over the free 10k RC
 	for k, v := range map[string]string{"vk": "aa", "vr": "bb", "sp1vk": "cc"} {
 		ct.StateSet(rwZk, k, v)
 	}
-	prop := []byte(`{"action":"updateVkey","payload":"{\"groth16_vk\":\"a2\",\"vk_root\":\"b2\",\"sp1_vkey_hash\":\"c2\"}"}`)
+	// The verifier refuses a proposal whose key is incomplete or whose hashes are
+	// not 32 bytes: 288 bytes of points, no inputs, then the 8 closing bytes.
+	groth16 := strings.Repeat("a2", 288) + strings.Repeat("00", 12)
+	prop := []byte(`{"action":"updateVkey","payload":"{\"groth16_vk\":\"` + groth16 + `\",\"vk_root\":\"` + strings.Repeat("b2", 32) +
+		`\",\"sp1_vkey_hash\":\"` + strings.Repeat("c2", 32) + `\"}"}`)
 	if r := rwZkCallAs(ct, "hive:mallory", "propose", prop); r.Success {
 		t.Fatal("a non-owner proposed a vkey rotation")
 	}

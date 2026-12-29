@@ -218,9 +218,12 @@ import (
 //     in feature_gates.go). A new line because 0.19.0 is already active on
 //     testnet; mainnet raises its floor from 0.18.0 straight to 0.20.0. Inert
 //     until 0.20.0 is chain-active.
+//   - 0.21.0 (consensusversion.V0_21_0): self-listing. The host call
+//     contracts.info, and the swap-fee gate by approved pool build. A new line
+//     because mainnet runs 0.20.0. Inert until 0.21.0 is chain-active.
 const (
 	currentMajor        uint64 = 0
-	currentConsensus    uint64 = 20
+	currentConsensus    uint64 = 21
 	currentNonConsensus uint64 = 0
 )
 

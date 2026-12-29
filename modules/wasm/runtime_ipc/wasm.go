@@ -605,7 +605,9 @@ func (w *Wasm) Execute(
 
 	//Register imports
 	mods := make([]*wasmedge.Module, 0)
-	mods = append(mods, registerImportV2(ctx, runtime, vm, &gas, "sdk", sdkTypes.SdkTypes, retChan, importGm))
+	// 0.21.0: contracts.info is registered only where the chain has it.
+	contractInfo := budgetCtx != nil && budgetCtx.ContractInfoActive()
+	mods = append(mods, registerImportV2(ctx, runtime, vm, &gas, "sdk", sdkTypes.Available(contractInfo), retChan, importGm))
 	mods = append(mods, registerImportV2(ctx, runtime, vm, &gas, "env", []sdkTypes.SdkType{
 		{
 			Name: "abort",

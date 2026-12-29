@@ -75,3 +75,4 @@ func deref(s *string) string {
 }
 
 func (c guardCtx) EphemCallPricedActive() bool { return false }
+func (c guardCtx) ContractInfoActive() bool    { return false }

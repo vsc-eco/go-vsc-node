@@ -161,11 +161,21 @@ func BuildCallTssContract(ctx context.Context) (string, error) {
 // HBD to back the node-share drain, and forwards swaps to
 // system.pendulum_apply_swap_fees.
 func BuildAmmPoolContract(ctx context.Context) (string, error) {
-	contractDir := filepath.Join(findSourceRoot(), "tests", "devnet", "contracts", "amm-pool")
-	wasmPath := filepath.Join(contractDir, "bin", "build.wasm")
+	return buildAmmPool(ctx, "build")
+}
 
-	log.Printf("[devnet] building amm-pool contract...")
-	cmd := exec.CommandContext(ctx, "make", "-C", contractDir, "build")
+// BuildAmmPoolInfoContract builds the amm-pool with its askInfo action, which
+// calls contracts.info and so needs consensus 0.21.0.
+func BuildAmmPoolInfoContract(ctx context.Context) (string, error) {
+	return buildAmmPool(ctx, "build-info")
+}
+
+func buildAmmPool(ctx context.Context, target string) (string, error) {
+	contractDir := filepath.Join(findSourceRoot(), "tests", "devnet", "contracts", "amm-pool")
+	wasmPath := filepath.Join(contractDir, "bin", target+".wasm")
+
+	log.Printf("[devnet] building amm-pool contract (%s)...", target)
+	cmd := exec.CommandContext(ctx, "make", "-C", contractDir, target)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {

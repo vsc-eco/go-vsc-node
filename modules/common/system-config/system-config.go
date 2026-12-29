@@ -34,6 +34,9 @@ type SystemConfig interface {
 	TssParams() params.TssParams
 	PendulumPoolWhitelistAt(blockHeight uint64) []string
 	PendulumCollateralPoolsAt(blockHeight uint64) []string
+	// PendulumPoolBuildsAt returns the pool builds whose contracts may call the
+	// pendulum at a Hive L1 height without being listed by id (consensus 0.21.0).
+	PendulumPoolBuildsAt(blockHeight uint64) []PendulumPoolBuild
 	// TssKeyContractAllowlistAt returns the contracts permitted to create TSS
 	// keys at a Hive L1 height. EMPTY MEANS UNRESTRICTED -- see the accessor.
 	TssKeyContractAllowlistAt(blockHeight uint64) []string
@@ -164,7 +167,18 @@ type config struct {
 	// stablePoolsBaked: the list is this network's and an override is ignored
 	// (mainnet, testnet), as evmBridgesBaked.
 	stablePoolsBaked bool
+	// pendulumPoolBuilds: the approved pool builds (PendulumPoolBuild).
+	// Append-only, and a later build needs a FromHeight the chain has not reached.
+	pendulumPoolBuilds []PendulumPoolBuild
+	// pendulumPoolBuildsBaked: as stablePoolsBaked.
+	pendulumPoolBuildsBaked bool
 }
+
+// poolBuildA5F184F is the pool build of dex-contracts a5f184f (tinygo 0.39.0),
+// which ETH:HBD and HBD:USDC run on mainnet and the 3-pool campaign on testnet.
+// Its owner can claim the pool's own fee bucket and nothing else: init runs
+// once, migrate is spent by it, and no call moves the reserves or the LP book.
+var poolBuildA5F184F = PendulumPoolBuild{Runtime: "go", Code: "bafkreicbojeeyvadnmwpubrucxilf2drx77a3ra2u2ptxcsl3d2q2posw4"}
 
 func (c *config) OnMainnet() bool {
 	return c.network == "mainnet"
@@ -267,6 +281,37 @@ func (c *config) poolsAt(blockHeight uint64, collateralOnly bool) []string {
 	}
 	if len(out) == 0 {
 		return nil
+	}
+	return out
+}
+
+// PendulumPoolBuild is one reviewed pool build. Any contract that runs it may
+// call the pendulum, whoever deployed it (consensus 0.21.0,
+// consensusversion.PoolBuildGateActive), so a new pool of a reviewed build needs
+// no node release; a new build does.
+//
+// A build is the runtime AND the code: the deployer names the runtime, and the
+// same module run under another one reads its strings differently.
+//
+// It never makes a pool collateral. The pendulum geometry trusts a pool's
+// self-reported reserve, which a pool anyone can own must not feed
+// (PendulumCollateralPoolsAt reads only the id lists).
+type PendulumPoolBuild struct {
+	Runtime string `json:"runtime"`
+	Code    string `json:"code"`
+	// FromHeight is the Hive L1 block from which the build is approved. Zero
+	// means from the activation of consensus 0.21.0.
+	FromHeight uint64 `json:"fromHeight,omitempty"`
+}
+
+// PendulumPoolBuildsAt returns the approved pool builds in force at blockHeight.
+func (c *config) PendulumPoolBuildsAt(blockHeight uint64) []PendulumPoolBuild {
+	var out []PendulumPoolBuild
+	for _, b := range c.pendulumPoolBuilds {
+		if b.Runtime == "" || b.Code == "" || (b.FromHeight != 0 && blockHeight < b.FromHeight) {
+			continue
+		}
+		out = append(out, b)
 	}
 	return out
 }
@@ -390,6 +435,7 @@ type SysConfigOverrides struct {
 	PendulumPoolWhitelist   *[]string               `json:"pendulumPoolWhitelist,omitempty"`
 	TssKeyContractAllowlist *[]string               `json:"tssKeyContractAllowlist,omitempty"`
 	StablePools             *[]StablePool           `json:"stablePools,omitempty"`
+	PendulumPoolBuilds      *[]PendulumPoolBuild    `json:"pendulumPoolBuilds,omitempty"`
 }
 
 func (c *config) LoadOverrides(path string) error {
@@ -412,6 +458,8 @@ func (c *config) LoadOverrides(path string) error {
 		PendulumPoolWhitelist   *[]string       `json:"pendulumPoolWhitelist,omitempty"`
 		TssKeyContractAllowlist *[]string       `json:"tssKeyContractAllowlist,omitempty"`
 		StablePools             *[]StablePool   `json:"stablePools,omitempty"`
+
+		PendulumPoolBuilds *[]PendulumPoolBuild `json:"pendulumPoolBuilds,omitempty"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return fmt.Errorf("parsing sysconfig overrides: %w", err)
@@ -467,6 +515,13 @@ func (c *config) LoadOverrides(path string) error {
 			fmt.Fprintf(os.Stderr, "sysconfig: the stable pool list is part of the %s build; the override of stablePools is ignored\n", c.network)
 		} else {
 			c.stablePools = append([]StablePool(nil), (*raw.StablePools)...)
+		}
+	}
+	if raw.PendulumPoolBuilds != nil {
+		if c.pendulumPoolBuildsBaked {
+			fmt.Fprintf(os.Stderr, "sysconfig: the approved pool builds are part of the %s build; the override of pendulumPoolBuilds is ignored\n", c.network)
+		} else {
+			c.pendulumPoolBuilds = append([]PendulumPoolBuild(nil), (*raw.PendulumPoolBuilds)...)
 		}
 	}
 	return nil
@@ -638,6 +693,11 @@ func MainnetConfig() SystemConfig {
 			// reads each witness's own bitcoind, as the council asked.
 			BtcL1BaseURL: "https://mempool.space/api",
 		},
+		// Any pool of this build may trade from consensus 0.21.0: swap gate only,
+		// never collateral. Append-only.
+		pendulumPoolBuilds:      []PendulumPoolBuild{poolBuildA5F184F},
+		pendulumPoolBuildsBaked: true,
+
 		tssParams: params.DefaultTssParams,
 		// Seeded with the deployed pool contract IDs; operators can override via
 		// -sysconfig pendulumPoolWhitelist. Listed pools bypass the DAO-owner
@@ -876,6 +936,11 @@ func TestnetConfig() SystemConfig {
 			// BTC keysign solvency SIGNAL: testnet esplora endpoint.
 			BtcL1BaseURL: "https://mempool.space/testnet/api",
 		},
+		// Any pool of this build may trade from consensus 0.21.0: swap gate only,
+		// never collateral. Append-only.
+		pendulumPoolBuilds:      []PendulumPoolBuild{poolBuildA5F184F},
+		pendulumPoolBuildsBaked: true,
+
 		tssParams: params.DefaultTssParams,
 		// Populate with deployed pool contract IDs once they exist; operators
 		// can override via -sysconfig pendulumPoolWhitelist. Listed pools bypass

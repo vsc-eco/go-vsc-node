@@ -524,6 +524,23 @@ var SdkNamespaces = map[string]map[string]sdkFunc{
 			}
 			return eCtx.ContractCall(contractId, method, payload, options)
 		},
+		// info — who owns a contract and every build it ever ran, as JSON
+		// (execution context ContractInfo). From consensus 0.21.0; before it the
+		// VM does not register the function (types.Available).
+		"info": func(ctx context.Context, arg1 any) SdkResult {
+			eCtx := ctx.Value(wasm_context.WasmExecCtxKey).(wasm_context.ExecContextValue)
+			contractId, ok := arg1.(string)
+			if !ok {
+				return ErrInvalidArgument
+			}
+			session := eCtx.IOSession()
+			return result.Map(
+				eCtx.ContractInfo(contractId),
+				func(r string) SdkResultStruct {
+					return SdkResultStruct{Result: r, Gas: params.CONTRACT_INFO_GAS + session.End()}
+				},
+			)
+		},
 	},
 
 	// -------------------------------------------------------------------------

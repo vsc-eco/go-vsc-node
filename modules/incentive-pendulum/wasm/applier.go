@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 
 	"vsc-node/lib/intmath"
 	"vsc-node/modules/common/consensusversion"
@@ -86,6 +87,11 @@ type Config struct {
 	// StablePoolAt lists the pools that price on the StableSwap curve from
 	// consensus 0.13.0 (system-config StablePools). nil = none.
 	StablePoolAt StablePoolLookup
+	// PoolBuildsAt lists the approved pool builds at a height (system-config
+	// PendulumPoolBuildsAt). A contract running one passes the whitelist check
+	// whatever its id (consensus 0.21.0: the execution context names the running
+	// build only from that line on). nil = none.
+	PoolBuildsAt func(blockHeight uint64) []wasm_context.ContractBuild
 }
 
 // DefaultConfig returns the production defaults: PDF stabilizer, 25% network
@@ -137,6 +143,29 @@ func sdkErr[T any](inner error) result.Result[T] {
 	return result.Err[T](errors.Join(fmt.Errorf(contracts.SDK_ERROR), inner))
 }
 
+var (
+	_ wasm_context.PendulumApplier  = (*Applier)(nil)
+	_ wasm_context.PendulumPoolGate = (*Applier)(nil)
+)
+
+// MayApplySwapFees implements wasm_context.PendulumPoolGate: the one definition
+// of who may charge the swap fee, which ApplySwapFees enforces and
+// contracts.info reports.
+func (a *Applier) MayApplySwapFees(contractID string, running wasm_context.ContractBuild, blockHeight uint64) bool {
+	if a == nil || a.whitelist == nil {
+		return false
+	}
+	return contractWhitelisted(contractID, a.whitelist(blockHeight)) || a.PoolBuildApproved(running, blockHeight)
+}
+
+// PoolBuildApproved implements wasm_context.PendulumPoolGate.
+func (a *Applier) PoolBuildApproved(build wasm_context.ContractBuild, blockHeight uint64) bool {
+	if a == nil || a.cfg.PoolBuildsAt == nil || build.Runtime == "" || build.Code == "" {
+		return false
+	}
+	return slices.Contains(a.cfg.PoolBuildsAt(blockHeight), build)
+}
+
 // ApplySwapFees implements wasm_context.PendulumApplier under the unified
 // output-side fee model — both protocol and CLP fees live in the output
 // asset, matching the existing pre-pendulum contract math. The contract
@@ -166,7 +195,7 @@ func (a *Applier) ApplySwapFees(
 	}
 
 	// 1. Whitelist check, against the list in force at this block.
-	if !contractWhitelisted(contractID, a.whitelist(blockHeight)) {
+	if !a.MayApplySwapFees(contractID, args.Running, blockHeight) {
 		return sdkErr[wasm_context.PendulumSwapFeeResult](errNotWhitelisted)
 	}
 

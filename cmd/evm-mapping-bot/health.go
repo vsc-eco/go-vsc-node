@@ -164,6 +164,9 @@ func (h *botHealth) check(ctx context.Context, now time.Time, gql *vscGraphQL, r
 	for _, a := range stuckSweepAlarms() {
 		warn(a)
 	}
+	if n := reporterFailed.Load(); n >= 6 { // an hour
+		warn(fmt.Sprintf("B6: the theft watch could not check every vault %d times in a row: is there an endpoint in ETH_RPC with old state (archive)?", n))
+	}
 	if a := headWithdrawalAlarm(ctx, gql, contractID); a != "" {
 		warn(a)
 	}

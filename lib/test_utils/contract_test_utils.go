@@ -110,6 +110,31 @@ type ContractTest struct {
 	// TssKeyAllowlist as well, as the node does from consensus 0.16.0. False
 	// (the default) is the original: a nested call runs with no allowlist.
 	TssKeyAllowlistNested bool
+	// SelfListing gives contracts the host call contracts.info and lets a
+	// contract that runs one of PoolBuilds charge the pendulum swap fee, as the
+	// node does from consensus 0.21.0. False (the default): neither, as before.
+	SelfListing bool
+	// Version runs every Call under all the contract rules of that consensus
+	// version, from the one list the chain and the dry run use
+	// (stateEngine.ContractCallGatesFor), and the switches above no longer
+	// count, except TssKeyAllowlist and the RcChargeCapped of older suites. A
+	// new contract's suite should set it to the version the contract will run
+	// at: a rule that has no switch here is otherwise not tested at all (a
+	// staking contract passed its whole suite with "/" in its state keys, which
+	// nodes refuse since 0.17.0).
+	Version consensusversion.Version
+	// PoolBuilds are the approved pool builds SetPendulumGeometry's applier
+	// knows (Runtime "go", Code the module's CID: BuildOf).
+	PoolBuilds []wasm_context.ContractBuild
+}
+
+// BuildOf returns the build a registered contract runs, for PoolBuilds.
+func (ct *ContractTest) BuildOf(contractId string) wasm_context.ContractBuild {
+	info, err := ct.ContractDb.ContractById(contractId, ct.BlockHeight)
+	if err != nil {
+		panic(fmt.Errorf("contract %s: %w", contractId, err))
+	}
+	return contract_execution_context.BuildOf(info)
 }
 
 // stubGeometryReader is a deterministic pendulumwasm.GeometryReader for manual
@@ -255,6 +280,26 @@ func (ct *ContractTest) ioWriteRcCost() int {
 	return params.WRITE_IO_GAS_RC_COST
 }
 
+// callOptions are the rules a Call runs under.
+func (ct *ContractTest) callOptions() []contract_execution_context.Option {
+	opts := []contract_execution_context.Option{contract_execution_context.WithPendulumApplier(ct.PendulumApplier)}
+	if ct.Version != (consensusversion.Version{}) {
+		return append(opts, stateEngine.ContractCallGatesFor(true, ct.StateEngine.SystemConfig().ConsensusParams(), ct.TssKeyAllowlist, ct.BlockHeight, ct.Version)...)
+	}
+	return append(opts,
+		contract_execution_context.WithTryCatch(ct.TryCatchActive),
+		contract_execution_context.WithBigSwapAmounts(ct.BigSwapAmountsActive),
+		contract_execution_context.WithVaultRotationV2(ct.VaultRotationV2),
+		contract_execution_context.WithKeyReshared(ct.KeyReshared),
+		contract_execution_context.WithTssKeyAllowlist(ct.TssKeyAllowlist),
+		contract_execution_context.WithIoWriteRcCost(ct.ioWriteRcCost()),
+		contract_execution_context.WithStateSizeBound(ct.StateSizeBound),
+		contract_execution_context.WithTssKeyAllowlistNested(ct.TssKeyAllowlistNested),
+		contract_execution_context.WithContractInfo(ct.SelfListing),
+		contract_execution_context.WithPoolBuildGate(ct.SelfListing),
+	)
+}
+
 // chainEngine is the harness's StateEngine reading blocks from the harness's
 // DataLayer (the engine itself is built without one).
 type chainEngine struct {
@@ -363,6 +408,7 @@ func (ct *ContractTest) Call(tx stateEngine.TxVscCallContract) ContractTestCallR
 		contract_execution_context.Environment{
 			ContractId:           tx.ContractId,
 			ContractOwner:        info.Owner,
+			ContractBuild:        contract_execution_context.BuildOf(info),
 			BlockHeight:          ct.BlockHeight,
 			TxId:                 tx.Self.TxId,
 			BlockId:              tx.Self.BlockId,
@@ -377,15 +423,7 @@ func (ct *ContractTest) Call(tx stateEngine.TxVscCallContract) ContractTestCallR
 			PendulumOracle:       ct.StateEngine.PendulumOracleEnv(),
 		},
 		int64(gas), rc_system.FreeRcRemaining(ct.RcSession, rcPayer, ct.BlockHeight), gasCycles, ct.LedgerSession, ct.CallSession, 0,
-		contract_execution_context.WithPendulumApplier(ct.PendulumApplier),
-		contract_execution_context.WithTryCatch(ct.TryCatchActive),
-		contract_execution_context.WithBigSwapAmounts(ct.BigSwapAmountsActive),
-		contract_execution_context.WithVaultRotationV2(ct.VaultRotationV2),
-		contract_execution_context.WithKeyReshared(ct.KeyReshared),
-		contract_execution_context.WithTssKeyAllowlist(ct.TssKeyAllowlist),
-		contract_execution_context.WithIoWriteRcCost(ct.ioWriteRcCost()),
-		contract_execution_context.WithStateSizeBound(ct.StateSizeBound),
-		contract_execution_context.WithTssKeyAllowlistNested(ct.TssKeyAllowlistNested),
+		ct.callOptions()...,
 	)
 	ctx := context.WithValue(
 		context.WithValue(context.Background(), wasm_context.WasmExecCtxKey, ctxValue),
@@ -394,7 +432,7 @@ func (ct *ContractTest) Call(tx stateEngine.TxVscCallContract) ContractTestCallR
 	)
 	res := w.Execute(ctx, gasCycles, tx.Action, string(tx.Payload), wasm_runtime.Go)
 	rcUsed := int64(math.Max(math.Ceil(float64(res.Gas)/params.CYCLE_GAS_PER_RC), 100))
-	if ct.RcChargeCapped && rcUsed > int64(gas) {
+	if (ct.RcChargeCapped || consensusversion.RcChargeCappedAtLimitActive(ct.Version)) && rcUsed > int64(gas) {
 		rcUsed = int64(math.Max(float64(gas), 100))
 	}
 	ct.RcSession.Consume(rcPayer, ct.BlockHeight, rcUsed)
@@ -414,7 +452,7 @@ func (ct *ContractTest) Call(tx stateEngine.TxVscCallContract) ContractTestCallR
 	}
 	diff := ct.CallSession.GetStateDiff()
 	logs := ct.CallSession.PopLogs()
-	if ct.StateSizeBound {
+	if ct.StateSizeBound || consensusversion.SlotObjectSizeBoundActive(ct.Version) {
 		outs := stateEngine.CallOutputs(stateEngine.MakeTxId(tx.Self.TxId, tx.Self.OpIndex), tx.ContractId, res.Result, true, stateEngine.WithCalledContract(logs, tx.ContractId))
 		if reason := stateEngine.DryRunOverBound(map[string]int{}, outs, ct.LedgerSession.PendingOpBytes()); reason != "" {
 			ct.LedgerSession.Revert()
@@ -448,12 +486,16 @@ func (ct *ContractTest) Call(tx stateEngine.TxVscCallContract) ContractTestCallR
 // OK) is returned verbatim by the applier's GeometryReader, and only contracts
 // whose ID is in whitelist are allowed to apply fees — mirroring the on-chain
 // PendulumPoolWhitelist gate.
+//
+// PoolBuilds opens the gate as well once SelfListing is set.
 func (ct *ContractTest) SetPendulumGeometry(out pendulumoracle.GeometryOutputs, whitelist []string) {
+	cfg := pendulumwasm.DefaultConfig()
+	cfg.PoolBuildsAt = func(uint64) []wasm_context.ContractBuild { return ct.PoolBuilds }
 	ct.PendulumApplier = pendulumwasm.New(
 		stubGeometryReader{out: out},
 		func(uint64) []string { return whitelist },
 		nil, // no consensus-version reader → LP floor inert in contract tests
-		pendulumwasm.DefaultConfig(),
+		cfg,
 	)
 }
 

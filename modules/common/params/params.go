@@ -131,6 +131,25 @@ const EPHEM_IO_GAS = 100
 // per access plus a per-byte cost.
 const EPHEM_CALL_BASE_GAS = CYCLE_GAS_PER_RC / 10
 
+// contracts.info (consensus 0.21.0). CONTRACT_INFO_GAS is the whole price of a
+// call: 20 RC, what about 28 ms of instructions cost, for two indexed reads that
+// took 0.7 ms and 2.5 ms on a contract with 558 stored versions. It is flat
+// because the work is: the answer is bounded (CONTRACT_INFO_MAX_BUILDS), and a
+// router asks twice on every swap through a self-listed pool, where the per-byte
+// state price came to more than the rest of the swap.
+//
+// CONTRACT_INFO_MAX_ROWS bounds the versions one call reads: an owner can queue
+// name-only updates without a fee, so a contract's history has no natural end.
+// CONTRACT_INFO_MAX_BUILDS bounds the builds one answer lists. Over either, the
+// answer names no build and says "too_many", which no approval list contains.
+// Mainnet 2026-12-23: 104 contracts, at most 14 versions and 12 builds (the BTC
+// bridge), at most 5 for any pool or token.
+const (
+	CONTRACT_INFO_GAS        = 20 * CYCLE_GAS_PER_RC
+	CONTRACT_INFO_MAX_ROWS   = 64
+	CONTRACT_INFO_MAX_BUILDS = 8
+)
+
 // 2,000 HIVE
 var CONSENSUS_MINIMUM = int64(2_000_000)
 

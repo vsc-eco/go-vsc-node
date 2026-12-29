@@ -373,6 +373,52 @@ func (cs *CallSession) GetStateDiff() map[string]StateDiff {
 	return res
 }
 
+// ContractRecord is what contracts.info reads about a contract at a height.
+type ContractRecord struct {
+	// Active is the version calls run at the height; nil when none does.
+	Active *contracts.Contract
+	// Versions are those submitted at or below the height, oldest first, up to
+	// the requested limit.
+	Versions []contracts.ContractVersion
+}
+
+// GetContractRecord reads a contract's active version (through ContractById, the
+// one calls run by) and its history. The answer is contract-visible, so a
+// transient read error blocks and retries on the chain path rather than read as
+// "no such contract" on one node (ReadRetry); a dry run tries once and gets the
+// error. A miss is the same on every node and leaves the record empty.
+func (cs *CallSession) GetContractRecord(contractId string, height uint64, limit int) (ContractRecord, error) {
+	var rec ContractRecord
+	var fixed error // an error every node gets
+	cs.ReadRetry("contracts.ContractById("+contractId+")", func() error {
+		info, err := cs.contractDb.ContractById(contractId, height)
+		switch {
+		case err == nil:
+			rec.Active = &info
+		case errors.Is(err, mongo.ErrNoDocuments):
+		case failstop.IsDeterministicMiss(err):
+			fixed = err
+		default:
+			return err
+		}
+		return nil
+	})
+	if fixed == nil && cs.DbErr() == nil {
+		cs.ReadRetry("contracts.ContractHistory("+contractId+")", func() error {
+			versions, err := cs.contractDb.ContractHistory(contractId, height, limit)
+			if err != nil && !failstop.IsDeterministicMiss(err) {
+				return err
+			}
+			rec.Versions, fixed = versions, err
+			return nil
+		})
+	}
+	if fixed == nil {
+		fixed = cs.DbErr()
+	}
+	return rec, fixed
+}
+
 func (cs *CallSession) GetContractFromDb(contractId string, height uint64) result.Result[ContractWithCode] {
 	info, err := cs.contractDb.ContractById(contractId, height)
 	if err == mongo.ErrNoDocuments {

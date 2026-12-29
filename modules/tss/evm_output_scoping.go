@@ -163,7 +163,7 @@ func (d evmScopeDeps) verdict(keyId string, sighash []byte) scopeVerdict {
 		}
 		return scopeRefuse
 	case btcvault.VaultStatusRetiring, btcvault.VaultStatusDraining:
-		if d.sweepPaysSuccessor(v.Generation, d.keyName(vaults[active].Generation), sighash) {
+		if d.sweepPaysSuccessor(v.Generation, vaults[active].Generation, sighash) {
 			return scopeSuccessorSweep
 		}
 		if own, roll := d.ownInFlightWithdrawal(v.Generation, sighash); own {
@@ -226,11 +226,13 @@ func (d evmScopeDeps) chainId() (uint64, bool) {
 
 // sweepPaysSuccessor reports whether sighash is keccak of a signed version of an
 // open sweep of generation gen whose transaction pays only the successor.
-// Fails closed on any doubt.
-func (d evmScopeDeps) sweepPaysSuccessor(gen uint32, successorKeyId string, sighash []byte) bool {
-	pub, ok := d.committedPub(successorKeyId)
+// Fails closed on any doubt, and when the bridge holds a theft report of the
+// successor, by its nonce ("the-<gen>") or by a replaced transaction ("thsl",
+// ids with the address).
+func (d evmScopeDeps) sweepPaysSuccessor(gen, successorGen uint32, sighash []byte) bool {
+	pub, ok := d.committedPub(d.keyName(successorGen))
 	if !ok {
-		log.Warn("evm output-scoping: successor key not committed/active, refusing sweep", "successor", successorKeyId)
+		log.Warn("evm output-scoping: successor key not committed/active, refusing sweep", "successor", d.keyName(successorGen))
 		return false
 	}
 	ecpub, err := crypto.DecompressPubkey(pub)
@@ -238,6 +240,12 @@ func (d evmScopeDeps) sweepPaysSuccessor(gen uint32, successorKeyId string, sigh
 		return false
 	}
 	successor := crypto.PubkeyToAddress(*ecpub)
+	spent, _, err1 := d.readKeyStrict("the-" + strconv.FormatUint(uint64(successorGen), 10))
+	replaced, _, err2 := d.readKeyStrict("thsl")
+	if err1 != nil || err2 != nil || len(spent) > 0 || strings.Contains(string(replaced), strings.ToLower(successor.Hex())) {
+		log.Error("evm output-scoping: a theft report names the active generation (or that cannot be read), refusing the sweep into it", "successor", successorGen)
+		return false
+	}
 	chainId, ok := d.chainId()
 	if !ok {
 		return false

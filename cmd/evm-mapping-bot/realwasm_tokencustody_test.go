@@ -179,13 +179,18 @@ func TestRealWasm_TC_UsdcCustodyProof(t *testing.T) {
 		t.Fatalf("ETH's held proof lifted USDC's halt: si=%q sis-usdc=%q", si, f)
 	}
 
-	// The blacklist flag (bit 255) with the whole book: held, lifted.
+	// The blacklist flag (bit 255) with the whole book: held, and the halt stays
+	// until the owner lifts it.
 	flagged := new(big.Int).Add(new(big.Int).Lsh(big.NewInt(1), 255), book)
-	if out, ok, _, _ := round(113, flagged); !ok || !strings.Contains(out, "custody held") {
+	if out, ok, _, _ := round(113, flagged); ok || !strings.Contains(out, "custody held") || !strings.Contains(out, "until the owner lifts it") {
 		t.Fatalf("flagged word with the book: %q ok=%v", out, ok)
 	}
+	if si, f := flags(); si == "" || f == "" {
+		t.Fatalf("a held proof lifted the halt by itself: si=%q sis-usdc=%q", si, f)
+	}
+	rwLiftCustodyHalt(t, c)
 	if si, f := flags(); si != "" || f != "" {
-		t.Fatalf("held again: si=%q sis-usdc=%q (deleted, not overwritten)", si, f)
+		t.Fatalf("lifted by the owner: si=%q sis-usdc=%q (deleted, not overwritten)", si, f)
 	}
 
 	if out, ok, _, _ := round(50, book); ok || !strings.Contains(out, "credited deposit") {
