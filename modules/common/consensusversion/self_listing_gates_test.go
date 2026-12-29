@@ -16,5 +16,8 @@ func TestSelfListingRulesStartAt021(t *testing.T) {
 		if got := PoolBuildGateActive(v); got != tc.want {
 			t.Errorf("PoolBuildGateActive(0.%d.0) = %v, want %v", tc.consensus, got, tc.want)
 		}
+		if got := ContractFeeToMagiDaoActive(v); got != tc.want {
+			t.Errorf("ContractFeeToMagiDaoActive(0.%d.0) = %v, want %v", tc.consensus, got, tc.want)
+		}
 	}
 }
