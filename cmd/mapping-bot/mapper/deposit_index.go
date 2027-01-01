@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"golang.org/x/time/rate"
 	contractinterface "vsc-node/cmd/mapping-bot/contract-interface"
 	"vsc-node/cmd/mapping-bot/database"
 	"vsc-node/lib/btcvault"
@@ -63,8 +65,12 @@ type DepositKeySets struct {
 
 // FetchVaultKeySets reads the key sets the contract matches deposits against. A read
 // error is returned (the caller holds the block and retries); an empty contract
-// yields no sets.
+// yields no sets. Read from two nodes (agreedOrFirst).
 func (b *Bot) FetchVaultKeySets(ctx context.Context) (DepositKeySets, error) {
+	return agreedOrFirst(ctx, b, "the vault generations", func(ks DepositKeySets) string { return ks.Fingerprint }, b.vaultKeySetsOf)
+}
+
+func (b *Bot) vaultKeySetsOf(ctx context.Context) (DepositKeySets, error) {
 	st, err := b.fetchStateHex(ctx, []string{
 		contractinterface.VaultRegistryKey, contractinterface.VaultActiveGenKey,
 		contractinterface.PrimaryPublicKeyStateKey, contractinterface.BackupPublicKeyStateKey,
@@ -86,7 +92,9 @@ func (b *Bot) FetchVaultKeySets(ctx context.Context) (DepositKeySets, error) {
 		primary := st[contractinterface.PrimaryPublicKeyStateKey]
 		backup := st[contractinterface.BackupPublicKeyStateKey]
 		if len(primary) == 0 {
-			return DepositKeySets{Fingerprint: "none"}, nil
+			// The watch list stays and the block in work is read again. A contract that
+			// has no key yet has no deposit either: its blocks wait.
+			return DepositKeySets{}, errors.New("the contract has no vault key, or the answer left it out")
 		}
 		h := sha256.Sum256(append(append([]byte("legacy|"), primary...), backup...))
 		return DepositKeySets{
@@ -194,15 +202,10 @@ func (b *Bot) refreshDepositIndex(ctx context.Context) error {
 	idx := b.depositIdx()
 
 	idx.mu.Lock()
-	if ks.Fingerprint != idx.fingerprint {
-		idx.fingerprint = ks.Fingerprint
-		idx.hasRegistry = ks.HasRegistry
-		idx.sets = ks.Sets
-		idx.known = map[string]struct{}{}
-		idx.byAddr = map[string]depositTarget{}
-		idx.loadedAt = time.Time{}
+	was, since := idx.fingerprint, idx.loadedAt
+	if ks.Fingerprint != was {
+		since = time.Time{} // all of them; the old list serves until the new one is there
 	}
-	since := idx.loadedAt
 	idx.mu.Unlock()
 
 	if !since.IsZero() {
@@ -216,8 +219,15 @@ func (b *Bot) refreshDepositIndex(ctx context.Context) error {
 
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
-	if idx.fingerprint != ks.Fingerprint {
+	if idx.fingerprint != was {
 		return nil // a concurrent refresh moved on; it loads its own set
+	}
+	if ks.Fingerprint != was {
+		idx.fingerprint = ks.Fingerprint
+		idx.hasRegistry = ks.HasRegistry
+		idx.sets = ks.Sets
+		idx.known = map[string]struct{}{}
+		idx.byAddr = map[string]depositTarget{}
 	}
 	for _, instr := range instructions {
 		b.addInstructionLocked(idx, instr)
@@ -328,6 +338,15 @@ func (b *Bot) reportUncreditableDeposit(txId string, vout int, sats int64, addr 
 func (b *Bot) creditableAddresses(instr string) []string {
 	idx := b.depositIdx()
 	idx.mu.Lock()
+	if len(idx.sets) == 0 { // right after a start: the vaults are not read yet
+		idx.mu.Unlock()
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		if err := b.refreshDepositIndex(ctx); err != nil {
+			b.L.Warn("the vaults cannot be read; the history of a deposit address is not looked through", "err", err)
+		}
+		cancel()
+		idx.mu.Lock()
+	}
 	defer idx.mu.Unlock()
 	if b.Chain == nil || b.Chain.AddressGen == nil {
 		return nil
@@ -375,7 +394,7 @@ func (b *Bot) TouchInstruction(ctx context.Context, instr string) (bool, error) 
 // HandleExistingDeposits scans the recent history of every address the contract
 // credits for instr (each live generation, plus requested, the address just handed
 // out) and maps what it finds. Best effort, like HandleExistingTxs.
-func (b *Bot) HandleExistingDeposits(instr, requested string) {
+func (b *Bot) HandleExistingDeposits(instr, requested string) (looked bool) {
 	addrs := map[string]struct{}{}
 	if requested != "" {
 		addrs[requested] = struct{}{}
@@ -383,9 +402,88 @@ func (b *Bot) HandleExistingDeposits(instr, requested string) {
 	for _, a := range b.creditableAddresses(instr) {
 		addrs[a] = struct{}{}
 	}
+	looked = len(addrs) > 0 // none: the vaults could not be read
 	for a := range addrs {
-		b.HandleExistingTxs(a)
+		looked = b.HandleExistingTxs(a) && looked
 	}
+	return looked
+}
+
+// One look through the history at a time: ten at once, then two a minute. A look is two
+// questions or more, and the Bitcoin source has a limit.
+var (
+	historyWaiting atomic.Int64
+	historyTurn    sync.Mutex
+	historyRate    = rate.NewLimiter(rate.Every(30*time.Second), 10)
+)
+
+// QueueExistingDeposits is HandleExistingDeposits in its turn, so that the block loop
+// keeps its share of the Bitcoin source's
+// limit. Blocks to come do not need the look.
+func (b *Bot) QueueExistingDeposits(instr, requested string) {
+	if historyWaiting.Add(1) > 1000 {
+		historyWaiting.Add(-1)
+		b.L.Warn("too many looks through the history are waiting; a payment made before this request is not looked for", "instruction", instr)
+		return
+	}
+	go func() {
+		defer historyWaiting.Add(-1)
+		b.lookInTurn(instr, requested)
+	}()
+}
+
+func (b *Bot) lookInTurn(instr, requested string) bool {
+	historyTurn.Lock()
+	defer historyTurn.Unlock()
+	_ = historyRate.Wait(context.Background())
+	return b.HandleExistingDeposits(instr, requested)
+}
+
+// LookBackAtStart reads the latest deposits again: which
+// sender proofs and refunds are still to be sent is known in memory only, and ParseBlock
+// puts a credited deposit back on both lists. A bot often starts while a node or the
+// Bitcoin source is down, so what could not be read is read again after 1 h, 2 h, 4 h ...
+func (b *Bot) LookBackAtStart(instructions []string) {
+	go func() {
+		for try := 1; ; try++ {
+			var left []string
+			for _, instr := range instructions {
+				if !b.lookInTurn(instr, "") {
+					left = append(left, instr)
+				}
+			}
+			if len(left) == 0 {
+				return
+			}
+			if try > 7 {
+				b.L.Error("some of the latest deposits could not be read since the start; a refund still open from before it has to be sent home by hand", "count", len(left))
+				return
+			}
+			b.L.Warn("some of the latest deposits could not be read; reading them again later", "count", len(left), "in", mapRetryBackoff(try))
+			time.Sleep(mapRetryBackoff(try))
+			instructions = left
+		}
+	}()
+}
+
+// StartHeight is where a bot with an empty store begins: a day of blocks before the one the
+// contract can take next (THORChain's observer starts from the chain's own last height too).
+// The deposits below the tip are read too.
+func (b *Bot) StartHeight(ctx context.Context) (uint64, error) {
+	tip, err := b.Chain.Client.GetTipHeight()
+	if err != nil {
+		return 0, err
+	}
+	hs, err := b.gql().FetchLastHeight(ctx)
+	if err != nil {
+		return 0, err
+	}
+	h, err := strconv.ParseUint(hs, 10, 64)
+	if err != nil {
+		return 0, err
+	}
+	day := uint64(24*time.Hour/b.Chain.BlockInterval) + b.Chain.ConfirmationsRequired
+	return min(tip, max(h, day+1)-day), nil
 }
 
 // ResetDepositIndex forces a full reload of the watched instructions at the next

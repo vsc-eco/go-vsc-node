@@ -53,7 +53,7 @@ services:
   bitcoind:
     image: bitcoin/bitcoin:29.3@sha256:27b4c2d260b36df0e3c9929020392b71ae40c0e547d3cf95cae10e1538b1b798
     container_name: vsc-btcd
-    command: -rpcuser=vsc-node-user -rpcpassword=vsc-node-pass -rpcallowip=0.0.0.0/0 -rpcbind=0.0.0.0 -prune=550 -dbcache=2048 -server=1 -listen=1
+    command: -rpcuser=vsc-node-user -rpcpassword=vsc-node-pass -rpcallowip=0.0.0.0/0 -rpcbind=0.0.0.0 -prune=5000 -dbcache=2048 -server=1 -listen=1
     restart: always
     networks:
       - go-vsc-node

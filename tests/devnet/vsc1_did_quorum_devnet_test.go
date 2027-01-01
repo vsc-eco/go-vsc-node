@@ -1,9 +1,12 @@
 package devnet
 
 import (
-	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -14,7 +17,6 @@ import (
 	"vsc-node/modules/db/vsc/elections"
 	transactionpool "vsc-node/modules/transaction-pool"
 
-	blsu "github.com/protolambda/bls12-381-util"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
@@ -25,8 +27,9 @@ import (
 // under equal POA seat weights one seat fewer could sign it (3 of 5 here).
 //
 // Once the POA floor (0.9) gives every seat weight 1, the test signs one did:vsc
-// call with exactly floor(2/3) of the seats and one with ceil(2/3), using the
-// devnet's deterministic BLS keys, and submits both to magi-1's mempool.
+// call with exactly floor(2/3) of the seats and one with ceil(2/3), signed as the
+// nodes sign their votes (from 0.22.0 with two keys), and submits both to
+// magi-1's mempool.
 // Expected: the ceil(2/3) transaction is admitted on every build (positive
 // control); the floor(2/3) one is refused with the fix and admitted without it.
 func TestVscDidQuorumIsTwoThirds(t *testing.T) {
@@ -41,10 +44,6 @@ func TestVscDidQuorumIsTwoThirds(t *testing.T) {
 	cp.ConsensusVersionFloorMajor = 0
 	cp.ConsensusVersionFloorConsensus = 9
 	cp.ConsensusVersionFloorEpoch = floorEpoch
-	if cfg.MagiEnv == nil {
-		cfg.MagiEnv = map[string]string{}
-	}
-	cfg.MagiEnv["DEVNET_DETERMINISTIC_BLS"] = "1"
 	d, ctx := startDevnetNoKey(t, cfg, 45*time.Minute)
 
 	// An election with equal seat weights, where floor(2W/3) < ceil(2W/3).
@@ -53,8 +52,9 @@ func TestVscDidQuorumIsTwoThirds(t *testing.T) {
 	var row struct {
 		Epoch   uint64 `bson:"epoch"`
 		Members []struct {
-			Key     string `bson:"key"`
-			Account string `bson:"account"`
+			Key        string `bson:"key"`
+			Account    string `bson:"account"`
+			GatewayKey string `bson:"gatewaykey"`
 		} `bson:"members"`
 		Weights []uint64 `bson:"weights"`
 	}
@@ -78,7 +78,7 @@ func TestVscDidQuorumIsTwoThirds(t *testing.T) {
 		elec.Weights = row.Weights
 		elec.Members = nil
 		for _, m := range row.Members {
-			elec.Members = append(elec.Members, elections.ElectionMember{Key: m.Key, Account: m.Account})
+			elec.Members = append(elec.Members, elections.ElectionMember{Key: m.Key, Account: m.Account, GatewayKey: m.GatewayKey})
 		}
 		equal := len(elec.Weights) > 0
 		for _, w := range elec.Weights {
@@ -101,28 +101,39 @@ func TestVscDidQuorumIsTwoThirds(t *testing.T) {
 	ceilK := n - n/3
 	t.Logf("committee of %d equal seats: floor(2/3) = %d, ceil(2/3) = %d", n, floorK, ceilK)
 
-	// Each member's key from the deterministic devnet seed; it must match the
-	// key the election carries, or the test proves nothing.
-	privs := make([]*dids.BlsPrivKey, n)
+	// Each member's own keys, read from its node; the BLS key must match the one
+	// the election carries, or the test proves nothing.
+	idents := make([]common.IdentityConfig, n)
 	for i, m := range elec.Members {
-		seed := sha256.Sum256([]byte("devnet-bls-" + strings.TrimPrefix(m.Account, "hive:")))
-		priv := &dids.BlsPrivKey{}
-		if err := priv.Deserialize(&seed); err != nil {
-			t.Fatalf("deriving %s's key: %v", m.Account, err)
-		}
-		pub, err := blsu.SkToPk(priv)
+		node, err := strconv.Atoi(strings.TrimPrefix(strings.TrimPrefix(m.Account, "hive:"), cfg.WitnessPrefix))
 		if err != nil {
+			t.Fatalf("node number of %s: %v", m.Account, err)
+		}
+		raw, err := exec.CommandContext(ctx, "docker", "exec", d.containerName(node), "cat", fmt.Sprintf("/data/devnet/data-%d/config/identityConfig.json", node)).Output()
+		if err != nil {
+			t.Fatalf("magi-%d identity: %v", node, err)
+		}
+		dir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(dir, "config"), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		did, err := dids.NewBlsDID(pub)
+		if err := os.WriteFile(filepath.Join(dir, "config", "identityConfig.json"), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		idents[i] = common.NewIdentityConfig(dir)
+		if err := idents[i].Init(); err != nil {
+			t.Fatalf("magi-%d identity: %v", node, err)
+		}
+		did, err := idents[i].BlsDID()
 		if err != nil {
 			t.Fatal(err)
 		}
 		if string(did) != m.Key {
-			t.Fatalf("PRECONDITION FAILED: derived key for %s does not match the election (%s vs %s)", m.Account, did, m.Key)
+			t.Fatalf("PRECONDITION FAILED: the key of magi-%d does not match the election (%s vs %s)", node, did, m.Key)
 		}
-		privs[i] = priv
 	}
+	votes := elec.VoteKeys()
+	t.Logf("the committee lists %d second keys", len(votes))
 
 	submit := func(kid string, signers int) error {
 		op := transactionpool.VscContractCall{
@@ -147,20 +158,16 @@ func TestVscDidQuorumIsTwoThirds(t *testing.T) {
 		if err != nil {
 			return fmt.Errorf("signable block: %w", err)
 		}
-		circuit, err := dids.NewBlsCircuitGenerator(elec.MemberKeys()).Generate(blk.Cid())
+		circuit, err := dids.NewBlsCircuitGenerator(elec.MemberKeys()).WithVoteKeys(votes).Generate(blk.Cid())
 		if err != nil {
 			return fmt.Errorf("circuit: %w", err)
 		}
 		for i := 0; i < signers; i++ {
-			prov, err := dids.NewBlsProvider(privs[i])
+			sig, err := idents[i].SignVote(blk.Cid(), votes)
 			if err != nil {
 				return err
 			}
-			sig, err := prov.Sign(blk.Cid())
-			if err != nil {
-				return err
-			}
-			if ok, err := circuit.AddAndVerify(dids.BlsDID(elec.Members[i].Key), sig); err != nil || !ok {
+			if ok, err := circuit.AddAndVerifyRaw(dids.BlsDID(elec.Members[i].Key), sig); err != nil || !ok {
 				return fmt.Errorf("adding %s's signature: ok=%v err=%v", elec.Members[i].Account, ok, err)
 			}
 		}

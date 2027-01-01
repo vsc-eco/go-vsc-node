@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"vsc-node/lib/btcvault"
+	"vsc-node/lib/datalayer"
 	"vsc-node/modules/db"
 	tss_db "vsc-node/modules/db/vsc/tss"
 
@@ -443,7 +444,7 @@ func (tssMgr *TssManager) evmContractStateReaderAt(contract string, bh uint64) f
 			return fail(fmt.Errorf("state %s of %s not held by this node: %w", root, contract, gerr))
 		}
 	}
-	return tssMgr.stateKeyReader(output.StateMerkle)
+	return tssMgr.stateKeyReader(output.StateMerkle, (*datalayer.DataLayer).LocalOnly)
 }
 
 // errEvmOutputUndecodable marks committed contract output that cannot be read

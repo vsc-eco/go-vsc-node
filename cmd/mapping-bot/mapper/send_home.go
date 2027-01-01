@@ -45,6 +45,20 @@ const refundWatchPasses = 3
 // keeper leaves it to an operator: about a day of Bitcoin blocks.
 const refundRetryPasses = 144
 
+// A refund can go out later than that (a key change holds the coins for more
+// than a day) or come on record later (a payout on another chain that comes back).
+// An address that leaves the watch is looked at
+// again after 1 h, 2 h, 4 h ... a day (mapRetryBackoff): one with a refund on record until
+// it is sent, any other for refundLateLooks looks, about a week.
+const refundLateLooks = 11
+
+// lateRefund is an address that left the watch.
+type lateRefund struct {
+	looks int
+	next  time.Time
+	open  bool // its refund is on record and not sent
+}
+
 // sendHomeDustSats mirrors the contract's dustThreshold (btc-mapping-contract
 // mapping/unmapping.go): it refuses to send this little, so a record this small
 // (the fee-estimate surplus a sendHome leaves behind) is not worth a call.
@@ -65,7 +79,8 @@ const (
 type sendHomeOutcome int
 
 const (
-	sendHomeDone    sendHomeOutcome = iota // sent home, or refused on chain (kept for /retry)
+	sendHomeDone    sendHomeOutcome = iota // sent home
+	sendHomeRefused                        // refused on chain (kept for /retry, and looked at later)
 	sendHomeRecheck                        // not sent this pass: uses up a pass
 	sendHomeWait                           // not tried (node unreadable, call cap, bot RC low): no pass used
 )
@@ -111,23 +126,30 @@ func (b *Bot) watchRefundAddress(addr string) {
 	if b.refundWatch == nil {
 		b.refundWatch = map[string]*refundWatchEntry{}
 	}
-	if _, ok := b.refundWatch[addr]; !ok {
+	// Anew for an address on the watch already, unless its refund is on record: a second
+	// swap's refund comes later than the first one's.
+	if e := b.refundWatch[addr]; e == nil || !e.recorded {
 		b.refundWatch[addr] = &refundWatchEntry{passes: refundWatchPasses}
 	}
+	delete(b.refundLate, addr)
+}
+
+// restRefund takes an address off the watch until its next late look. refundWatchMu is held.
+func (b *Bot) restRefund(addr string, open bool) {
+	delete(b.refundWatch, addr)
+	looks := b.refundLate[addr].looks + 1
+	if !open && looks > refundLateLooks {
+		delete(b.refundLate, addr)
+		return
+	}
+	note(&b.refundLate, addr, lateRefund{looks: looks, next: time.Now().Add(mapRetryBackoff(looks)), open: open})
 }
 
 // watchRefunds puts the Bitcoin refund addresses of mapped instructions on the watch.
 func (b *Bot) watchRefunds(instructions []string) {
-	b.refundWatchMu.Lock()
-	defer b.refundWatchMu.Unlock()
 	for _, instr := range instructions {
 		if addr := refundAddressOf(instr, b); addr != "" {
-			if b.refundWatch == nil {
-				b.refundWatch = map[string]*refundWatchEntry{}
-			}
-			if _, ok := b.refundWatch[addr]; !ok {
-				b.refundWatch[addr] = &refundWatchEntry{passes: refundWatchPasses}
-			}
+			b.watchRefundAddress(addr)
 		}
 	}
 }
@@ -146,6 +168,11 @@ func (b *Bot) sendHomeRefunds(parent context.Context) {
 	defer cancel()
 
 	b.refundWatchMu.Lock()
+	for a, l := range b.refundLate {
+		if b.refundWatch[a] == nil && time.Now().After(l.next) {
+			note(&b.refundWatch, a, &refundWatchEntry{passes: 1, recorded: l.open})
+		}
+	}
 	addrs := make([]string, 0, len(b.refundWatch))
 	for a := range b.refundWatch {
 		addrs = append(addrs, a)
@@ -169,13 +196,13 @@ func (b *Bot) sendHomeRefunds(parent context.Context) {
 		}
 		switch {
 		case e == nil:
-		case outcome == sendHomeDone:
-			delete(b.refundWatch, addr)
+		case outcome == sendHomeDone || outcome == sendHomeRefused:
+			b.restRefund(addr, outcome == sendHomeRefused)
 		case outcome == sendHomeRecheck:
 			if e.passes--; e.passes <= 0 {
-				delete(b.refundWatch, addr)
+				b.restRefund(addr, e.recorded && sats > sendHomeDustSats)
 				if e.recorded {
-					b.L.Error("a refund is still waiting after a day of tries; send it home by hand (sendHome with the address)",
+					b.L.Error("a refund is still waiting after a day of tries; tried again more seldom from now on, or send it home by hand (sendHome with the address)",
 						"address", addr, "sats", sats)
 				}
 			}
@@ -218,13 +245,14 @@ func (b *Bot) sendHomeOnce(ctx context.Context, addr string, mayCall bool) (outc
 	}
 	if _, err := b.callWithRetry(ctx, payload, "sendHome", broadcastRetryAttempts); err != nil {
 		if errors.Is(err, ErrTxFailed) {
-			b.L.Error("sendHome refused on chain; the refund stays recorded, retry it from /retry",
+			b.L.Error("sendHome refused on chain; the refund stays recorded: tried again later, or from /retry",
 				"address", addr, "sats", sats, "err", err)
-			return sendHomeDone, true, sats
+			return sendHomeRefused, true, sats
 		}
 		b.L.Warn("sendHome did not land; trying again next pass", "address", addr, "sats", sats, "err", err)
 		return sendHomeRecheck, true, sats
 	}
+	b.clearFailed(ctx, "sendHome", payload)
 	b.L.Info("refund sent home on Bitcoin", "address", addr, "sats", sats)
 	return sendHomeDone, true, sats
 }

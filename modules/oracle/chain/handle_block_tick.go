@@ -88,6 +88,16 @@ func (o *ChainOracle) HandleBlockTick(
 	}
 }
 
+// relayNonce is the number of the relay's next transaction for symbol.
+func (o *ChainOracle) relayNonce(symbol string) uint64 {
+	if o.nonceDb != nil {
+		if rec, err := o.nonceDb.GetNonce("did:vsc:oracle:" + strings.ToLower(symbol)); err == nil {
+			return rec.Nonce
+		}
+	}
+	return 0
+}
+
 func (o *ChainOracle) processChainRelay(
 	chainStatus chainSession,
 	signal p2p.BlockTickSignal,
@@ -116,6 +126,7 @@ func (o *ChainOracle) processChainRelay(
 	// submissions when the mempool hasn't cleared.
 	// Expires after 2 minutes to avoid deadlocks if the tx failed on-chain.
 	if !chainStatus.replaceBlock {
+		o.submittedMu.Lock()
 		if lastEnd, ok := o.lastSubmittedEnd[chainStatus.symbol]; ok && startHeight <= lastEnd {
 			submittedAt := o.lastSubmittedAt[chainStatus.symbol]
 			expired := time.Since(submittedAt) > 2*time.Minute
@@ -139,9 +150,11 @@ func (o *ChainOracle) processChainRelay(
 					"range", rangeKey,
 					"lastSubmittedEnd", lastEnd,
 				)
+				o.submittedMu.Unlock()
 				return
 			}
 		}
+		o.submittedMu.Unlock()
 	}
 
 	// Skip if we recently witnessed (signed) this range for another producer
@@ -193,13 +206,7 @@ func (o *ChainOracle) processChainRelay(
 		}
 	}
 
-	oracleDid := "did:vsc:oracle:" + strings.ToLower(chainStatus.symbol)
-	var nonce uint64
-	if o.nonceDb != nil {
-		if nonceRecord, err := o.nonceDb.GetNonce(oracleDid); err == nil {
-			nonce = nonceRecord.Nonce
-		}
-	}
+	nonce := o.relayNonce(chainStatus.symbol)
 
 	var action, txPayloadStr string
 	if chainStatus.replaceBlock {
@@ -244,7 +251,7 @@ func (o *ChainOracle) processChainRelay(
 	}
 
 	memberKeys := electionResult.MemberKeys()
-	circuit, err := dids.NewBlsCircuitGenerator(memberKeys).Generate(txCid)
+	circuit, err := dids.NewBlsCircuitGenerator(memberKeys).WithVoteKeys(electionResult.VoteKeys()).Generate(txCid)
 	if err != nil {
 		o.logger.Error("failed to create BLS circuit",
 			"symbol", chainStatus.symbol, "err", err,
@@ -253,15 +260,7 @@ func (o *ChainOracle) processChainRelay(
 	}
 
 	// Self-sign: producer signs its own data
-	blsProvider, err := o.conf.BlsProvider()
-	if err != nil {
-		o.logger.Error("failed to get BLS provider",
-			"symbol", chainStatus.symbol, "err", err,
-		)
-		return
-	}
-
-	selfSig, err := blsProvider.Sign(txCid)
+	selfVote, err := o.conf.SignVote(txCid, electionResult.VoteKeys())
 	if err != nil {
 		o.logger.Error("failed to self-sign",
 			"symbol", chainStatus.symbol, "err", err,
@@ -277,7 +276,7 @@ func (o *ChainOracle) processChainRelay(
 		return
 	}
 
-	added, err := circuit.AddAndVerify(selfDid, selfSig)
+	added, err := circuit.AddAndVerifyRaw(selfDid, selfVote)
 	if err != nil || !added {
 		o.logger.Error("failed to add self-signature to circuit",
 			"symbol", chainStatus.symbol, "err", err, "added", added,
@@ -297,7 +296,7 @@ func (o *ChainOracle) processChainRelay(
 		return
 	}
 
-	sigChan, err := o.signatureChannels.makeSession(sessionID)
+	sigChan, err := o.signatureChannels.makeSession(sessionID, circuit)
 	if err != nil {
 		if errors.Is(err, errChannelExists) {
 			// A previous tick is already collecting signatures for this
@@ -529,8 +528,10 @@ func (o *ChainOracle) processChainRelay(
 
 	// Track the end height to prevent overlapping submissions
 	if !chainStatus.replaceBlock {
+		o.submittedMu.Lock()
 		o.lastSubmittedEnd[chainStatus.symbol] = endHeight
 		o.lastSubmittedAt[chainStatus.symbol] = time.Now()
+		o.submittedMu.Unlock()
 	}
 }
 

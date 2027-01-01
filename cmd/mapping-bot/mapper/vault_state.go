@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"time"
 
 	contractinterface "vsc-node/cmd/mapping-bot/contract-interface"
 	"vsc-node/lib/btcvault"
@@ -99,14 +100,24 @@ func (b *Bot) FetchPruneFloor(ctx context.Context) (uint64, bool, error) {
 	return v, true, nil
 }
 
-// FetchPaused reports whether the owner has paused the contract. The contract's
-// own gate (checkNotPaused) refuses while the flag is exactly "1".
+// FetchPaused reports whether the contract refuses every call: the owner has paused it,
+// or a theft was proven (checkNotPaused).
 func (b *Bot) FetchPaused(ctx context.Context) (bool, error) {
-	st, err := b.fetchStateHex(ctx, []string{contractinterface.PausedKey})
+	st, err := b.fetchStateHex(ctx, []string{contractinterface.PausedKey, contractinterface.TheftHaltKey})
 	if err != nil {
 		return false, err
 	}
-	return string(st[contractinterface.PausedKey]) == "1", nil
+	return string(st[contractinterface.PausedKey]) == "1" || string(st[contractinterface.TheftHaltKey]) == "1", nil
+}
+
+// BridgeStopped reports whether the owner has paused the contract or the contract itself
+// has stopped the vault after a theft. Unreadable, or not told in three seconds (mainnet
+// 30.12: 1 s at most), means no: as before, nobody is refused.
+func (b *Bot) BridgeStopped(ctx context.Context) bool {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	st, err := b.fetchStateHex(ctx, []string{contractinterface.PausedKey, contractinterface.TheftHaltKey})
+	return err == nil && (string(st[contractinterface.PausedKey]) == "1" || string(st[contractinterface.TheftHaltKey]) == "1")
 }
 
 // FetchAbandonedSweep reports whether the contract holds an abandoned-sweep record
@@ -280,11 +291,14 @@ func (b *Bot) sweepAlreadyRedriven(ctx context.Context, txId string) (bool, erro
 // sweepGroupRaw returns the raw spend-group object of the in-flight sweep txId,
 // or nil when the sweep has never been re-driven (no group yet).
 func (b *Bot) sweepGroupRaw(ctx context.Context, txId string) ([]byte, error) {
-	st, err := b.fetchStateHex(ctx, []string{contractinterface.MigrationSweepPrefix + txId})
+	st, err := b.fetchStateHex(ctx, []string{contractinterface.MigrationSweepPrefix + txId, contractinterface.PendingUnmapPrefix + txId})
 	if err != nil {
 		return nil, err
 	}
 	rec, ok := st[contractinterface.MigrationSweepPrefix+txId]
+	if !ok { // a withdrawal's record ("us-") has its input ids at the same place
+		rec, ok = st[contractinterface.PendingUnmapPrefix+txId]
+	}
 	if !ok {
 		return nil, fmt.Errorf("no sweep record for %s", txId)
 	}
@@ -353,15 +367,17 @@ func (b *Bot) FetchContractHeight(ctx context.Context) (uint64, error) {
 // when the sweep is already refused, with the generation now retiring and no way
 // forward until the reserve is funded. The testnet vault sat at FeeSupply=0 with
 // ten stale pending spends for exactly this reason.
-func (b *Bot) FetchFeeSupply(ctx context.Context) (int64, bool, error) {
+//
+// rate is the contract's base fee rate (sat/vB), the fourth.
+func (b *Bot) FetchFeeSupply(ctx context.Context) (fee, rate int64, known bool, err error) {
 	st, err := b.fetchStateHex(ctx, []string{contractinterface.SupplyKey})
 	if err != nil {
-		return 0, false, err
+		return 0, 0, false, err
 	}
 	raw, ok := st[contractinterface.SupplyKey]
-	if !ok || len(raw) < 24 {
-		return 0, false, nil // no supply record yet: unknown, not zero
+	if !ok || len(raw) < 32 {
+		return 0, 0, false, nil // no supply record yet: unknown, not zero
 	}
 	// Packed as four big-endian int64s: active, user, fee, baseFeeRate.
-	return int64(binary.BigEndian.Uint64(raw[16:24])), true, nil
+	return int64(binary.BigEndian.Uint64(raw[16:24])), int64(binary.BigEndian.Uint64(raw[24:32])), true, nil
 }

@@ -792,6 +792,10 @@ type ElectionMember {
   """
   account: String!
   """
+  The member's secp256k1 key at election time, empty before consensus 0.22.0.
+  """
+  gateway_key: String!
+  """
   True when per-member version fields were recorded at election time.
   """
   has_per_member_version: Boolean!

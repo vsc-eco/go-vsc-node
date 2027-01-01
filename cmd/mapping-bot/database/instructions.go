@@ -54,13 +54,21 @@ func (s *InstructionStore) MarkDeposit(ctx context.Context, instruction string) 
 // ListSince returns the instructions requested or used at or after since; a zero
 // since returns every instruction.
 func (s *InstructionStore) ListSince(ctx context.Context, since time.Time) ([]string, error) {
-	filter := bson.M{}
-	if !since.IsZero() {
-		filter = bson.M{"$or": bson.A{
-			bson.M{"lastRequestedAt": bson.M{"$gte": since}},
-			bson.M{"lastDepositAt": bson.M{"$gte": since}},
-		}}
+	if since.IsZero() {
+		return s.list(ctx, bson.M{})
 	}
+	return s.list(ctx, bson.M{"$or": bson.A{
+		bson.M{"lastRequestedAt": bson.M{"$gte": since}},
+		bson.M{"lastDepositAt": bson.M{"$gte": since}},
+	}})
+}
+
+// DepositedSince returns the instructions with a deposit mapped at or after since.
+func (s *InstructionStore) DepositedSince(ctx context.Context, since time.Time) ([]string, error) {
+	return s.list(ctx, bson.M{"lastDepositAt": bson.M{"$gte": since}})
+}
+
+func (s *InstructionStore) list(ctx context.Context, filter bson.M) ([]string, error) {
 	cursor, err := s.collection.Find(ctx, filter, options.Find().SetProjection(bson.M{"_id": 1}))
 	if err != nil {
 		return nil, fmt.Errorf("failed to list instructions: %w", err)
@@ -90,6 +98,14 @@ func (s *InstructionStore) DeleteStale(ctx context.Context, age time.Duration) (
 		return 0, fmt.Errorf("failed to delete stale instructions: %w", err)
 	}
 	return res.DeletedCount, nil
+}
+
+// DeleteUnused is DeleteStale once more than many instructions are held.
+func (s *InstructionStore) DeleteUnused(ctx context.Context, age time.Duration, many int64) (int64, error) {
+	if n, err := s.collection.EstimatedDocumentCount(ctx); err != nil || n <= many {
+		return 0, err
+	}
+	return s.DeleteStale(ctx, age)
 }
 
 // BackfillFromAddresses folds the instructions of the legacy address mappings into

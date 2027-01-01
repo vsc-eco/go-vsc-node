@@ -1604,3 +1604,29 @@ func PoolBuildGateActive(active Version) bool {
 func ContractFeeToMagiDaoActive(active Version) bool {
 	return Version0_21_0Active(active)
 }
+
+// V0_22_0: only a member of the committee may post its election result and its
+// key commitments, and an election lists its members' secp256k1 keys.
+var V0_22_0 = Version{Major: 0, Consensus: 22, NonConsensus: 0}
+
+// Version0_22_0Active reports whether the 0.22.0 line is in force given the
+// chain-active consensus version.
+func Version0_22_0Active(active Version) bool {
+	return active.MeetsConsensusMin(V0_22_0)
+}
+
+// CommitteePosterActive (0.22.0) reports whether vsc.election_result and
+// vsc.tss_commitment are posted by a member of the signing committee.
+func CommitteePosterActive(active Version) bool {
+	return Version0_22_0Active(active)
+}
+
+// ElectionVoteKeysActive (0.22.0) reports whether an election lists each member's
+// gateway key (secp256k1). The votes of a committee that is listed with them count
+// only when signed with that key next to the BLS key (dids.VerifyVote). Resolve
+// `active` from the version of the electing committee: every node that signs or
+// checks such a vote then runs 0.22.0. The committee that activates 0.22.0 was
+// elected without them and still votes with BLS alone.
+func ElectionVoteKeysActive(active Version) bool {
+	return Version0_22_0Active(active)
+}

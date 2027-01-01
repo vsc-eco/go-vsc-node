@@ -398,6 +398,9 @@ type Checkpoint struct {
 	// PendingMaps: map calls submitted to L2 whose on-chain result is not
 	// known yet, keyed by L2 tx id (B4).
 	PendingMaps map[string]PendingMap `json:"pending_maps,omitempty"`
+	// LateDeposits: deposits at a replaced vault, mapped once and to be mapped
+	// again after its sweep (late_deposits.go).
+	LateDeposits map[string]lateDeposit `json:"late_deposits,omitempty"`
 	// DeadLetters: deposits the bot will not map automatically, with the
 	// reason, kept for an operator (B4/B6); an AutoRetry one is mapped again
 	// on the next tick (I-46).
@@ -488,6 +491,8 @@ type PendingMap struct {
 	DepositTx   string `json:"deposit_tx"`
 	SubmittedAt int64  `json:"submitted_at"`
 	Vault       string `json:"vault,omitempty"` // the deposit's (I-26)
+	// Late: the deposit, when it is at a replaced vault (late_deposits.go).
+	Late *detectedDeposit `json:"late,omitempty"`
 }
 
 // DeadLetter is a deposit the bot gave up mapping, and why.
@@ -1282,15 +1287,16 @@ func (e *ethRPC) broadcastTx(signedTxHex string) (string, error) {
 	return txHash, nil
 }
 
-// fetchContractPaused reports whether the contract's "paused" state key is "1".
+// fetchContractPaused reports whether the contract refuses what a pause refuses: its
+// "paused" state key is "1", or a theft was proven ("th", the contract's isPaused).
 // MED-51 (F-M37-7): lets the tick loop detect a paused contract and back off
 // instead of burning RC retrying calls that the contract will reject.
 func fetchContractPaused(ctx context.Context, gql *vscGraphQL, contractID string) (bool, error) {
-	state, err := gql.fetchContractState(ctx, contractID, []string{"paused"})
+	state, err := gql.fetchContractState(ctx, contractID, []string{"paused", "th"})
 	if err != nil {
 		return false, err
 	}
-	return state["paused"] == "1", nil
+	return state["paused"] == "1" || state["th"] != "", nil
 }
 
 // ---------------------------------------------------------------------------
@@ -2106,7 +2112,7 @@ func (s *l2Submitter) callWithRetry(
 		}
 		// BOT-RC-EXHAUST-1: a map over the dry-run cap is not sent; trying again
 		// in this tick gives the same dry run.
-		if errors.Is(err, errMapOverDryRunCap) {
+		if errors.Is(err, errMapOverDryRunCap) || errors.Is(err, errMapNotSwept) || errors.Is(err, errMapProcessed) {
 			return "", err
 		}
 		lastErr = err
@@ -2332,6 +2338,12 @@ func (s *l2Submitter) sizeCallByDryRun(ctx context.Context, contractID, action, 
 		return configured, nil
 	}
 	if !sim.Success {
+		if action == "map" && strings.Contains(sim.ErrMsg, errNotSwept) {
+			return 0, errMapNotSwept
+		}
+		if action == "map" && strings.Contains(sim.ErrMsg, errAlreadyProcessed) {
+			return 0, errMapProcessed
+		}
 		if sim.Err == "gas_limit_hit" {
 			if action == "map" {
 				return 0, errMapOverDryRunCap
@@ -2430,6 +2442,9 @@ type detectedDeposit struct {
 	// (empty in a checkpoint from before I-26): retireVault waits while a
 	// deposit to an Inactive generation is unmapped.
 	Vault string `json:",omitempty"`
+	// Held: the bridge has booked it and holds it (late_deposits.go), so a
+	// minimum raised since then does not drop it.
+	Held bool `json:",omitempty"`
 }
 
 type blockScanResult struct {
@@ -4478,6 +4493,7 @@ func runOnce(
 		cp.noteBotRC(ctx, gql, submitter.did.String(), cfg.RcLimit)
 		if !cfg.VaultsUnknown { // RESTART-VAULTS-1: its rescan watches cfg.scanVaults()
 			requeueDeadLetters(rpc, cp, cfg, deadLetterRetryQueue) // P7: operator retries
+			requeueLateDeposits(cp, cfg)
 		}
 		parkedCtx, parkedCancel := context.WithTimeout(depCtx, depositPhaseBudget/2)
 		mapWaitingDeposits(parkedCtx, rpc, gql, submitter, cp, cfg, 0)
@@ -4741,6 +4757,16 @@ func mapDeposits(ctx context.Context, rpc *ethRPC, submitter *l2Submitter, cp *C
 			markMapped(cp, h, dep)
 			continue
 		}
+		if errors.Is(err, errMapNotSwept) || errors.Is(err, errMapProcessed) {
+			if errors.Is(err, errMapNotSwept) {
+				cp.mapAfterSweep(dep)
+			} else {
+				cp.mapDone(dep.TxHash)
+			}
+			slog.Info("map not sent", "block", h, "tx", dep.TxHash, "why", err)
+			markMapped(cp, h, dep)
+			continue
+		}
 		if err != nil {
 			slog.Error("map submission failed — block checkpoint will NOT advance",
 				"block", h, "tx", dep.TxHash, "err", err)
@@ -4749,8 +4775,13 @@ func mapDeposits(ctx context.Context, rpc *ethRPC, submitter *l2Submitter, cp *C
 			continue
 		}
 		if txID != "" {
+			pm := PendingMap{Block: h, DepositTx: dep.TxHash, SubmittedAt: time.Now().Unix(), Vault: dep.Vault}
+			if supersededVault(cfg.VaultGens, dep.Vault) {
+				late := dep
+				pm.Late = &late
+			}
 			cp.mu.Lock()
-			cp.PendingMaps[txID] = PendingMap{Block: h, DepositTx: dep.TxHash, SubmittedAt: time.Now().Unix(), Vault: dep.Vault}
+			cp.PendingMaps[txID] = pm
 			cp.mu.Unlock()
 		}
 		markMapped(cp, h, dep)
@@ -5555,6 +5586,9 @@ func resolvePendingMaps(ctx context.Context, gql *vscGraphQL, cp *Checkpoint) {
 		case err == nil && (status == "CONFIRMED" || status == "PROCESSED"):
 			slog.Info("map confirmed on chain", "block", pm.Block, "tx", pm.DepositTx, "mapTx", txID)
 			cp.mapDone(pm.DepositTx)
+			if pm.Late != nil && !pm.Late.Held { // credited, or held until the sweep: the next dry run tells. A held one's second map pays it
+				cp.mapAfterSweep(*pm.Late)
+			}
 		case err == nil && status == "FAILED":
 			// DEADLETTER-DUP: a map that failed because the deposit was already
 			// credited (another mapper's map landed first, RP-8, or this bot's
@@ -5569,6 +5603,10 @@ func resolvePendingMaps(ctx context.Context, gql *vscGraphQL, cp *Checkpoint) {
 				// The retry counters stay: a sibling deposit of the same transaction
 				// that still fails is on its backoff.
 				slog.Info("map not needed: the deposit was already credited", "block", pm.Block, "tx", pm.DepositTx, "mapTx", txID)
+				break
+			}
+			if pm.Late != nil && strings.Contains(msg, errNotSwept) {
+				cp.mapAfterSweep(*pm.Late)
 				break
 			}
 			reason := "map failed on chain"

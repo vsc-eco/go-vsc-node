@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"testing"
 	contractinterface "vsc-node/cmd/mapping-bot/contract-interface"
 	"vsc-node/cmd/mapping-bot/database"
 
+	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -14,12 +16,18 @@ func TestProcessTxSpends_NewTransaction(t *testing.T) {
 	db := setupTestDatabase(t)
 	bot := newTestBot(t, db)
 
+	var raw bytes.Buffer // a row that is no transaction is not stored
+	msg := wire.NewMsgTx(2)
+	msg.AddTxIn(&wire.TxIn{})
+	msg.AddTxOut(&wire.TxOut{Value: 1000})
+	require.NoError(t, msg.Serialize(&raw))
+
 	sigHash := make([]byte, 32)
 	sigHash[0] = 0x11
 	txID := mkTxID("txNew")
 	spends := map[string]*contractinterface.SigningData{
 		txID: {
-			Tx:                []byte{0x01},
+			Tx:                raw.Bytes(),
 			UnsignedSigHashes: []contractinterface.UnsignedSigHash{{Index: 0, SigHash: sigHash, WitnessScript: []byte{0x01}}},
 		},
 	}

@@ -19,7 +19,7 @@ func NewBTCMainnet(httpClient *http.Client) *ChainConfig {
 		BlockInterval:        10 * time.Minute,
 		SleepInterval:        time.Minute,
 		DropHeightDiff:       4320, // ~30 days
-		HistoricalTxLookback: 1080, // ~7.5 days
+		HistoricalTxLookback: 4320, // ~30 days: the contract takes a deposit for 32
 		ChainParams:          &chaincfg.MainNetParams,
 		DefaultDbName:        "btc-mapping-bot",
 		// contract constants.MinConfirmationDepth: 4 on mainnet

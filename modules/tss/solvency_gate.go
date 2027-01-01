@@ -224,13 +224,14 @@ func (tssMgr *TssManager) contractStateReaderAtStrict(contractID string, bh uint
 	if err != nil {
 		return fail(fmt.Errorf("get last output for %s@%d: %w", contractID, bh, err))
 	}
-	return tssMgr.stateKeyReader(output.StateMerkle)
+	return tssMgr.stateKeyReader(output.StateMerkle, (*datalayer.DataLayer).LocalOnlyTracking)
 }
 
 // stateKeyReader reads keys of the committed contract state stateMerkle with
 // contractStateReaderAtStrict's rules: no state, or a key not in it, is absent
-// (nil, false, nil); a state or value that cannot be read is an error.
-func (tssMgr *TssManager) stateKeyReader(stateMerkle string) func(key string) ([]byte, bool, error) {
+// (nil, false, nil); a state or value that cannot be read is an error. view is the
+// data layer's local view to read through (EVM: LocalOnly, as before).
+func (tssMgr *TssManager) stateKeyReader(stateMerkle string, view func(*datalayer.DataLayer) *datalayer.DataLayer) func(key string) ([]byte, bool, error) {
 	fail := func(err error) func(string) ([]byte, bool, error) {
 		return func(string) ([]byte, bool, error) { return nil, false, err }
 	}
@@ -244,7 +245,7 @@ func (tssMgr *TssManager) stateKeyReader(stateMerkle string) func(key string) ([
 	if tssMgr.da == nil {
 		return fail(fmt.Errorf("contract state reader unavailable"))
 	}
-	local := tssMgr.da.LocalOnly()
+	local := view(tssMgr.da)
 	if local == nil {
 		return fail(fmt.Errorf("local datalayer view unavailable"))
 	}
@@ -264,7 +265,9 @@ func (tssMgr *TssManager) stateKeyReader(stateMerkle string) func(key string) ([
 			// every legacy "main" keysign -> a withdrawal halt. ONLY a non-NotExist
 			// error is a real read failure (e.g. Find's dserv.Get or GetRaw below hit
 			// the blockstore/bitswap for a present link) -> fail closed (NT-6).
-			if errors.Is(err, os.ErrNotExist) {
+			// A piece of the state this node does not hold is answered as absent too; the
+			// tracking view remembers it (Missed), and that is a read failure.
+			if errors.Is(err, os.ErrNotExist) && !local.Missed() {
 				return nil, false, nil
 			}
 			return nil, false, fmt.Errorf("read %s: %w", key, err)

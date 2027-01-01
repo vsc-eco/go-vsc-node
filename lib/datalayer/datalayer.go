@@ -274,7 +274,9 @@ func (dl *DataLayer) PutRaw(rawData []byte, options common_types.PutRawOptions) 
 
 	blockData, _ := blocks.NewBlockWithCid(rawData, cid)
 
-	dl.blockServ.AddBlock(context.TODO(), blockData)
+	if err := dl.blockServ.AddBlock(context.TODO(), blockData); err != nil {
+		return nil, err
+	}
 
 	if options.Pin {
 		//Do pin here

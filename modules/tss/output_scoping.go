@@ -3,6 +3,7 @@ package tss
 import (
 	"bytes"
 	"encoding/hex"
+	"strings"
 	"sync"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	tss_db "vsc-node/modules/db/vsc/tss"
 
 	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/wire"
 )
 
 // S3 — node-side output-scoped retiring-key signing (Build Map non-negotiable
@@ -339,6 +341,25 @@ func (d btcScopeDeps) pendingSignIsCheckSig(keyId string, sighash []byte) bool {
 	return bytes.Equal(btcvault.CheckSigMessage(keyId, gen, pub), sighash)
 }
 
+// maxSweepFeePerByte is the fee limit of a sweep, in sats per byte of the tx without
+// signatures. The contract stays below 1,400: at most 500 per vbyte (MaxBaseFeeRate) plus
+// 2 for each of at most 64 fee bumps, at 2.2 times the size with signatures.
+const maxSweepFeePerByte = 2000
+
+func sweepFeeSane(tx *wire.MsgTx, inputs []btcvault.UnsignedSigHash) bool {
+	fee := int64(0)
+	for _, in := range inputs {
+		if !in.HasAmount {
+			return false
+		}
+		fee += in.Amount
+	}
+	for _, out := range tx.TxOut {
+		fee -= out.Value
+	}
+	return len(inputs) == len(tx.TxIn) && fee >= 0 && fee <= maxSweepFeePerByte*int64(tx.SerializeSizeStripped())
+}
+
 // retiringSignPaysSuccessor reports whether sighash is the BIP143 sighash of an
 // input of a pending migration sweep whose EVERY output pays the successor
 // vault's protocol-derived P2WSH. The successor PRIMARY pubkey comes from
@@ -407,8 +428,17 @@ func (d btcScopeDeps) retiringSignPaysSuccessor(sighash []byte, view *btcVaultVi
 				log.Warn("output-scoping: recomputed sighash != signed digest (corrupt/lying template) — refusing", "txid", txid)
 				return false
 			}
+			// The contract hands the backup key on from vault to vault.
+			if !strings.Contains(hex.EncodeToString(uh.WitnessScript), view.successorBackupHex) {
+				log.Warn("output-scoping: the successor has another backup key than this coin — refusing", "txid", txid)
+				return false
+			}
 			tx, err := btcvault.ParseTx(sd.Tx)
 			if err != nil {
+				return false
+			}
+			if !sweepFeeSane(tx, sd.UnsignedSigHashes) {
+				log.Warn("output-scoping: sweep leaves the miner more than any honest fee — refusing", "txid", txid)
 				return false
 			}
 			// Every output must pay the committed successor vault.

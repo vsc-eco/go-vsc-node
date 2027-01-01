@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"slices"
 
 	"vsc-node/modules/common/params"
 
@@ -89,6 +90,12 @@ func fitMapPayload(in *MappingInputData, tx *wire.MsgTx) {
 // deposit) fails the same way when /retry resends it as stored. Re-fit it; a payload
 // within the cap, or one this cannot parse, is returned unchanged.
 func refitStoredPayload(action string, payload json.RawMessage) json.RawMessage {
+	if action == "redriveSpend" { // recorded in quotes (recordFailedTx), sent without
+		var id string
+		if json.Unmarshal(payload, &id) == nil {
+			return json.RawMessage(id)
+		}
+	}
 	if action != "map" && action != "confirmSpend" {
 		return payload
 	}
@@ -157,6 +164,7 @@ func (b *Bot) ParseBlock(
 
 	// map of indices to their deposit instructions
 	matchedTxIndices := make(map[int][]string)
+	mapped := make(map[int][]string) // the same for outputs mapped already
 
 	for txIndex, tx := range msgBlock.Transactions {
 		for i, txOut := range tx.TxOut {
@@ -181,9 +189,14 @@ func (b *Bot) ParseBlock(
 				if observed.Has(tx.TxID(), i) {
 					// Mapped already (perhaps by someone else, without a sender
 					// proof): a swap held for its sender is proven after the block.
-					if isSwapInstruction(target.Instruction) {
-						b.pendingSenders.add(tx)
+					// Who mapped it may be gone since, so this
+					// instance keeps its address and watches for its refund too. (A look
+					// through the history does not count: each start looks at the latest.)
+					if ctx.Value(historyLook{}) == nil {
+						b.recordDeposits(ctx, []string{target.Instruction})
 					}
+					b.watchRefunds([]string{target.Instruction})
+					mapped[txIndex] = append(mapped[txIndex], target.Instruction)
 					break
 				}
 				matchedTxIndices[txIndex] = append(matchedTxIndices[txIndex], target.Instruction)
@@ -197,9 +210,7 @@ func (b *Bot) ParseBlock(
 		len(matchedTxIndices),
 	)
 
-	var mapInputs []*MappingInputData
-
-	for txIdx, instructions := range matchedTxIndices {
+	mapInput := func(txIdx int, instructions []string) (*MappingInputData, error) {
 		tx := msgBlock.Transactions[txIdx]
 
 		var txBuf bytes.Buffer
@@ -224,6 +235,26 @@ func (b *Bot) ParseBlock(
 			Instructions: instructions,
 		}
 		fitMapPayload(in, tx)
+		return in, nil
+	}
+
+	for txIdx, instructions := range mapped {
+		if AddressRefundParams(b.Chain) == nil { // no sender proofs, no refunds to addresses
+			break
+		}
+		in, err := mapInput(txIdx, instructions)
+		if err != nil {
+			return nil, err
+		}
+		b.pendingSenders.addMapped(msgBlock.Transactions[txIdx], in, slices.ContainsFunc(instructions, isSwapInstruction))
+	}
+
+	var mapInputs []*MappingInputData
+	for txIdx, instructions := range matchedTxIndices {
+		in, err := mapInput(txIdx, instructions)
+		if err != nil {
+			return nil, err
+		}
 		mapInputs = append(mapInputs, in)
 	}
 

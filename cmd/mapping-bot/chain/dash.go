@@ -25,6 +25,13 @@ func dashMainNetParams() *chaincfg.Params {
 	return &p
 }
 
+// newDashClient: DASH names a block by the X11 hash of its header, not by its double SHA-256.
+func newDashClient(httpClient *http.Client, baseURL string) *MempoolSpaceClient {
+	m := NewMempoolSpaceClient(httpClient, baseURL)
+	m.x11 = true
+	return m
+}
+
 func dashTestNetParams() *chaincfg.Params {
 	p := chaincfg.TestNet3Params
 	p.PubKeyHashAddrID = 0x8c // 'y' prefix
@@ -38,7 +45,7 @@ func NewDASHMainnet(httpClient *http.Client) *ChainConfig {
 	return &ChainConfig{
 		Name:                 "dash",
 		AssetSymbol:          "DASH",
-		Client:               NewMempoolSpaceClient(httpClient, "https://insight.dash.org/insight-api"),
+		Client:               newDashClient(httpClient, "https://insight.dash.org/insight-api"),
 		Parser:               &BTCBlockParser{Params: params},
 		AddressGen:           &BTCAddressGenerator{Params: params, BackupCSVBlocks: 17280},
 		BlockInterval:        150 * time.Second, // 2.5 min blocks
@@ -55,7 +62,7 @@ func NewDASHTestnet(httpClient *http.Client) *ChainConfig {
 	return &ChainConfig{
 		Name:                 "dash",
 		AssetSymbol:          "DASH",
-		Client:               NewMempoolSpaceClient(httpClient, "https://insight.dash.org/insight-api-testnet"),
+		Client:               newDashClient(httpClient, "https://insight.dash.org/insight-api-testnet"),
 		Parser:               &BTCBlockParser{Params: params},
 		AddressGen:           &BTCAddressGenerator{Params: params, BackupCSVBlocks: 2},
 		BlockInterval:        150 * time.Second,
@@ -75,7 +82,7 @@ func NewDASHRegtest(httpClient *http.Client) *ChainConfig {
 	return &ChainConfig{
 		Name:                 "dash",
 		AssetSymbol:          "DASH",
-		Client:               NewMempoolSpaceClient(httpClient, "http://localhost:3000/api"),
+		Client:               newDashClient(httpClient, "http://localhost:3000/api"),
 		Parser:               &BTCBlockParser{Params: &chaincfg.RegressionNetParams},
 		AddressGen:           &BTCAddressGenerator{Params: &chaincfg.RegressionNetParams, BackupCSVBlocks: 2},
 		BlockInterval:        time.Second,

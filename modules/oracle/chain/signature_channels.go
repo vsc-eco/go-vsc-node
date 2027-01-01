@@ -3,6 +3,7 @@ package chain
 import (
 	"errors"
 	"sync"
+	"vsc-node/lib/dids"
 )
 
 var (
@@ -10,6 +11,7 @@ var (
 	errInvalidSession = errors.New("invalid session")
 	errChannelFull    = errors.New("channel full")
 	errDuplicateSig   = errors.New("duplicate signature for session")
+	errNotGenuine     = errors.New("not a member's signature for this round")
 )
 
 // signatureMessage carries a witness's BLS signature response through
@@ -50,17 +52,22 @@ type signatureChannels struct {
 	// collection goroutine drains it (each drain does a BLS verify), pushing GENUINE
 	// signatures from other witnesses into errChannelFull.
 	seen map[string]map[seenKey]bool
+	// The circuits of the running rounds.
+	circuits map[string]dids.PartialBlsCircuit
 }
 
 func makeSignatureChannels() *signatureChannels {
 	rwLock := &sync.RWMutex{}
 	chanMap := make(map[string]chan signatureMessage)
 	seen := make(map[string]map[seenKey]bool)
-	return &signatureChannels{rwLock: rwLock, chanMap: chanMap, seen: seen}
+	circuits := make(map[string]dids.PartialBlsCircuit)
+	return &signatureChannels{rwLock: rwLock, chanMap: chanMap, seen: seen, circuits: circuits}
 }
 
+// makeSession opens a session, with the round's circuit one place per member.
 func (s *signatureChannels) makeSession(
 	sessionID string,
+	circuit ...dids.PartialBlsCircuit,
 ) (<-chan signatureMessage, error) {
 	s.rwLock.Lock()
 	defer s.rwLock.Unlock()
@@ -70,7 +77,12 @@ func (s *signatureChannels) makeSession(
 		return nil, errChannelExists
 	}
 
-	s.chanMap[sessionID] = make(chan signatureMessage, 8)
+	places := 8
+	if len(circuit) > 0 {
+		s.circuits[sessionID] = circuit[0]
+		places = len(circuit[0].CircuitMap())
+	}
+	s.chanMap[sessionID] = make(chan signatureMessage, places)
 	s.seen[sessionID] = make(map[seenKey]bool)
 
 	return s.chanMap[sessionID], nil
@@ -80,6 +92,20 @@ func (s *signatureChannels) receiveSignature(
 	sessionID string,
 	msg signatureMessage,
 ) error {
+	// Outside the write lock: a BLS check takes about a millisecond.
+	s.rwLock.RLock()
+	circuit := s.circuits[sessionID]
+	counted := s.seen[sessionID][seenKey{did: msg.BlsDid}]
+	s.rwLock.RUnlock()
+	if circuit != nil {
+		if counted {
+			return errDuplicateSig
+		}
+		if ok, err := circuit.AddAndVerify(dids.BlsDID(msg.BlsDid), msg.Signature); err != nil || !ok {
+			return errNotGenuine
+		}
+	}
+
 	// A write lock: the duplicate check and the enqueue must be atomic, or two
 	// concurrent copies of the same signature both pass the check.
 	s.rwLock.Lock()
@@ -95,6 +121,9 @@ func (s *signatureChannels) receiveSignature(
 	// cannot pre-block a genuine distinct signature. A message with no signature carries
 	// nothing to dedup on (and the collector skips it anyway), so it is never deduped here.
 	key := seenKey{did: msg.BlsDid, sig: msg.Signature}
+	if circuit != nil {
+		key.sig = "" // one place per member
+	}
 	if msg.Signature != "" {
 		if s.seen[sessionID][key] {
 			return errDuplicateSig
@@ -125,6 +154,7 @@ func (s *signatureChannels) clearSession(sessionID string) {
 		delete(s.chanMap, sessionID)
 	}
 	delete(s.seen, sessionID)
+	delete(s.circuits, sessionID)
 }
 
 func (s *signatureChannels) clearMap() {
@@ -136,4 +166,5 @@ func (s *signatureChannels) clearMap() {
 	}
 	s.chanMap = make(map[string]chan signatureMessage)
 	s.seen = make(map[string]map[seenKey]bool)
+	s.circuits = make(map[string]dids.PartialBlsCircuit)
 }

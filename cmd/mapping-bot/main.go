@@ -28,6 +28,11 @@ import (
 // instruction with a deposit is never dropped.
 const unusedInstructionRetention = 30 * 24 * time.Hour
 
+// manyInstructions: up to here none is dropped (people keep an address and pay to it
+// much later). Below
+// the 50,000 a hand-over to a second instance takes (peer_sync.go).
+const manyInstructions = 40_000
+
 func releaseBlockLease(bot *mapper.Bot, blockHeight uint64, instanceID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -178,6 +183,11 @@ func main() {
 	// instruction it never saw, so until this first pass finishes a standby
 	// watches only what was requested through itself.
 	go bot.RunPeerSync(httpCtx)
+	if recent, err := db.Instructions.DepositedSince(httpCtx, time.Now().Add(-7*24*time.Hour)); err != nil {
+		bot.L.Error("the latest deposits cannot be read; refunds still open from before the start are not looked for", "err", err)
+	} else {
+		bot.LookBackAtStart(recent)
+	}
 
 	// BOT-LEASE-1 (testnet 2026-10-06): a stop used to kill the bot mid-cycle with
 	// the block lease held, so the next start sat idle and silent for up to
@@ -205,9 +215,8 @@ func main() {
 			}
 			// BOT-ADDR-2: the watched set is the instruction store. Only an
 			// instruction that never received a deposit and was not requested for
-			// unusedInstructionRetention is dropped (a bound on what the public
-			// request endpoint can make the bot watch); one that saw a deposit stays.
-			if n, err := db.Instructions.DeleteStale(ctx, unusedInstructionRetention); err != nil {
+			// unusedInstructionRetention is dropped; one that saw a deposit stays.
+			if n, err := db.Instructions.DeleteUnused(ctx, unusedInstructionRetention, manyInstructions); err != nil {
 				bot.L.Error("error deleting stale deposit instructions", "err", err)
 			} else if n > 0 {
 				bot.L.Info("deleted unused deposit instructions", "count", n)
@@ -239,14 +248,16 @@ func main() {
 		}
 
 		if blockHeight == 0 {
-			startHeight, err := bot.Chain.Client.GetTipHeight()
+			cancel() // a node that does not answer takes ten seconds by itself
+			ctx, cancel = context.WithTimeout(context.Background(), time.Minute)
+			startHeight, err := bot.StartHeight(ctx)
 			if err != nil {
-				bot.L.Error("error fetching tip height", "err", err)
+				bot.L.Error("error fetching the height to start from", "err", err)
 				sleepOrStop(stop, chainCfg.SleepInterval)
 				cancel()
 				continue
 			}
-			bot.L.Info("no stored block height, starting from tip", "height", startHeight)
+			bot.L.Info("no stored block height, starting a day of blocks before the contract's own height", "height", startHeight)
 
 			if err := bot.Db.State.SetBlockHeight(ctx, startHeight); err != nil {
 				bot.L.Error("error seeding block height", "err", err)
@@ -276,21 +287,27 @@ func main() {
 			continue
 		}
 
-		hash, status, err := bot.Chain.Client.GetBlockHashAtHeight(blockHeight)
-		if status == http.StatusNotFound {
-			bot.L.Info("no new block")
-			// At head — still run unmap/confirmations, then sleep before checking again
+		// What does not need the next block: payouts, settlements, vault steps, retries.
+		// Also when that block cannot be had.
+		withoutBlock := func() {
 			bot.HandleUnmap()
 			bot.HandleConfirmations()
 			bot.HandleVaultRotation()
 			bot.RetryFailedMaps() // BOT-DEADLETTER-PURGE-STUCK-1
 			bot.WarnKeyExpiry()   // B8: D7 key-expiry alarm
+		}
+		hash, status, err := bot.Chain.Client.GetBlockHashAtHeight(blockHeight)
+		if status == http.StatusNotFound {
+			bot.L.Info("no new block")
+			// At head — still run unmap/confirmations, then sleep before checking again
+			withoutBlock()
 			releaseBlockLease(bot, blockHeight, instanceID)
 			sleepOrStop(stop, chainCfg.SleepInterval)
 			cancel()
 			continue
 		} else if err != nil {
 			bot.L.Error("error fetching block hash", "height", blockHeight, "err", err)
+			withoutBlock()
 			releaseBlockLease(bot, blockHeight, instanceID)
 			sleepOrStop(stop, chainCfg.SleepInterval)
 			cancel()
@@ -299,6 +316,7 @@ func main() {
 		blockBytes, err := blocks.get(hash, bot.Chain.Client.GetRawBlock) // I-42: not again while it waits for depth
 		if err != nil {
 			bot.L.Error("error fetching raw block", "hash", hash, "err", err)
+			withoutBlock()
 			releaseBlockLease(bot, blockHeight, instanceID)
 			sleepOrStop(stop, chainCfg.SleepInterval)
 			cancel()

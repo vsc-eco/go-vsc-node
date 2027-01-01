@@ -221,9 +221,14 @@ import (
 //   - 0.21.0 (consensusversion.V0_21_0): self-listing. The host call
 //     contracts.info, and the swap-fee gate by approved pool build. A new line
 //     because mainnet runs 0.20.0. Inert until 0.21.0 is chain-active.
+//   - 0.22.0 (consensusversion.V0_22_0): an election result and a key commitment
+//     are posted by a member of the committee. An election lists the members'
+//     secp256k1 keys, and their votes carry a signature with these next to BLS. A
+//     node then announces a new gateway key. A new line because mainnet runs
+//     0.21.0. Inert until chain-active.
 const (
 	currentMajor        uint64 = 0
-	currentConsensus    uint64 = 21
+	currentConsensus    uint64 = 22
 	currentNonConsensus uint64 = 0
 )
 

@@ -9,6 +9,7 @@ import (
 	data_availability_server "vsc-node/modules/data-availability/server"
 	"vsc-node/modules/db"
 	"vsc-node/modules/db/vsc"
+	"vsc-node/modules/db/vsc/elections"
 	"vsc-node/modules/db/vsc/witnesses"
 	p2pInterface "vsc-node/modules/p2p"
 	stateEngine "vsc-node/modules/state-processing"
@@ -70,6 +71,7 @@ func MakeNode(input MakeNodeInput) *Node {
 	db := db.New(dbConf)
 	vscDb := vsc.New(db, dbConf)
 	witnessesDb := witnesses.New(vscDb)
+	electionDb := elections.New(vscDb)
 
 	nodeCount++
 
@@ -83,7 +85,7 @@ func MakeNode(input MakeNodeInput) *Node {
 	if input.Client {
 		da = data_availability_client.New(p2p, identityConfig, sysConfig, datalayer)
 	} else {
-		da = data_availability_server.New(p2p, identityConfig, datalayer)
+		da = data_availability_server.New(p2p, identityConfig, datalayer, electionDb)
 	}
 
 	plugins := []aggregate.Plugin{
@@ -92,6 +94,7 @@ func MakeNode(input MakeNodeInput) *Node {
 		identityConfig,
 		vscDb,
 		witnessesDb,
+		electionDb,
 		p2p,
 		datalayer,
 		da,

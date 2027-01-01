@@ -49,6 +49,7 @@ func (o *Oracle) startBtcSolvencyCheck(bh uint64) {
 	}
 	state, l1, done, ok := o.chainOracle.BtcSolvencyInputs()
 	if !ok {
+		o.logger.Warn("BTC solvency watch: no Bitcoin node set up here, this member checks no coins", "c", bh)
 		o.solvencyRunning.Store(false)
 		return
 	}

@@ -78,4 +78,9 @@ type ElectionMember struct {
 	MemberMajor         uint64 `json:"member_major,omitempty" graphql:"member_major" refmt:"member_major"`
 	MemberConsensus     uint64 `json:"member_consensus,omitempty" graphql:"member_consensus" refmt:"member_consensus"`
 	MemberNonConsensus  uint64 `json:"member_non_consensus,omitempty" graphql:"member_non_consensus" refmt:"member_non_consensus"`
+	// GatewayKey is the member's secp256k1 key at election time (0.22.0): it signs
+	// its votes with this key next to the BLS key. Omitted when empty, so the CID
+	// of an election without it does not change. Not asked for by the election
+	// query of the deploy tools (data-availability client), which reads it apart.
+	GatewayKey string `json:"gateway_key,omitempty" graphql:"-" refmt:"gateway_key,omitempty"`
 }

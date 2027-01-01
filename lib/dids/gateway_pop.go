@@ -86,15 +86,28 @@ func VerifyGatewayKeyPoP(gatewayKey string, account string, pop string) error {
 	if err != nil {
 		return fmt.Errorf("gateway pop: decode signature: %w", err)
 	}
+	recovered, err := recoverSecpKey(sigBytes, gatewayPoPDigest(gatewayKey, account))
+	if err != nil {
+		return fmt.Errorf("gateway pop: %w", err)
+	}
+	if recovered != gatewayKey {
+		return fmt.Errorf("gateway pop: recovered key does not match announced gateway key")
+	}
+	return nil
+}
+
+// recoverSecpKey returns the Hive public key that made a compact secp256k1
+// signature over digest. Deterministic for any input, and safe on any input.
+func recoverSecpKey(sigBytes, digest []byte) (string, error) {
 	if len(sigBytes) != gatewayPoPSigSize {
-		return fmt.Errorf("gateway pop: invalid signature length: got %d, want %d", len(sigBytes), gatewayPoPSigSize)
+		return "", fmt.Errorf("invalid signature length: got %d, want %d", len(sigBytes), gatewayPoPSigSize)
 	}
 	// Reject the high-S malleated twin (S in the upper half of N) before
 	// recovery, so a tampered-but-still-recoverable signature can't yield a
 	// divergent verdict across nodes.
 	s := new(big.Int).SetBytes(sigBytes[1+32:])
 	if s.Sign() <= 0 || s.Cmp(gatewayPoPHalfOrderN) > 0 {
-		return fmt.Errorf("gateway pop: non-canonical high-S signature")
+		return "", fmt.Errorf("non-canonical high-S signature")
 	}
 	// secp256k1/v2 v2.0.1 RecoverCompact does not range-check R: for R == 0 it
 	// takes ModInverse(0, N) == nil and nil-panics (the gateway's H3). The PoP
@@ -103,15 +116,15 @@ func VerifyGatewayKeyPoP(gatewayKey string, account string, pop string) error {
 	// panic here would stop the node at every election. Require 1 <= R < N.
 	r := new(big.Int).SetBytes(sigBytes[1 : 1+32])
 	if r.Sign() <= 0 || r.Cmp(secp256k1.S256().Params().N) >= 0 {
-		return fmt.Errorf("gateway pop: signature R is zero or out of range")
+		return "", fmt.Errorf("signature R is zero or out of range")
 	}
-	pubKey, _, err := secp256k1.RecoverCompact(sigBytes, gatewayPoPDigest(gatewayKey, account))
+	pubKey, _, err := secp256k1.RecoverCompact(sigBytes, digest)
 	if err != nil {
-		return fmt.Errorf("gateway pop: recover: %w", err)
+		return "", fmt.Errorf("recover: %w", err)
 	}
 	recovered := hivego.GetPublicKeyString(pubKey)
-	if recovered == nil || *recovered != gatewayKey {
-		return fmt.Errorf("gateway pop: recovered key does not match announced gateway key")
+	if recovered == nil {
+		return "", fmt.Errorf("recovered key has no Hive form")
 	}
-	return nil
+	return *recovered, nil
 }

@@ -8,6 +8,9 @@ import (
 	"time"
 	contractinterface "vsc-node/cmd/mapping-bot/contract-interface"
 
+	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
+	"github.com/btcsuite/btcd/txscript"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
@@ -268,6 +271,33 @@ type SignatureUpdate struct {
 	IsBackup bool
 }
 
+// Fit returns sig in the one form Bitcoin takes, or false when it is not a
+// signature of slot by the key of its path (the script's first key signs, its last
+// is the backup key).
+//
+// Only such a signature takes the slot, in its plain form.
+// A script without keys is not a vault's: sig is kept as it is.
+func (slot SignatureSlot) Fit(sig []byte, backup bool) ([]byte, bool) {
+	var keys []*btcec.PublicKey
+	for t := txscript.MakeScriptTokenizer(0, slot.WitnessScript); t.Next(); {
+		if k, err := btcec.ParsePubKey(t.Data()); err == nil {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return sig, true
+	}
+	key := keys[0]
+	if backup {
+		key = keys[len(keys)-1]
+	}
+	parsed, err := ecdsa.ParseDERSignature(sig)
+	if err != nil || !parsed.Verify(slot.SigHash, key) {
+		return nil, false
+	}
+	return parsed.Serialize(), true
+}
+
 // UpdateSignatures updates transactions with new signatures
 // Returns transactions that are now fully signed
 func (s *StateStore) UpdateSignatures(
@@ -295,6 +325,10 @@ func (s *StateStore) UpdateSignatures(
 
 		for i := range tx.Signatures {
 			if hex.EncodeToString(tx.Signatures[i].SigHash) == sigHash && tx.Signatures[i].Signature == nil {
+				sigBytes, fits := tx.Signatures[i].Fit(sigBytes, update.IsBackup)
+				if !fits {
+					break
+				}
 				dbUpdate := bson.M{
 					"$set": bson.M{
 						fmt.Sprintf("signatures.%d.signature", i): sigBytes,
@@ -305,9 +339,15 @@ func (s *StateStore) UpdateSignatures(
 					},
 				}
 
-				_, err := s.txCollection.UpdateOne(ctx, bson.M{"_id": tx.TxID}, dbUpdate)
+				// Only an empty place: /sign and the loop may write at the same time, and each
+				// signature counts once.
+				res, err := s.txCollection.UpdateOne(ctx, bson.M{"_id": tx.TxID,
+					"signatures": bson.M{"$elemMatch": bson.M{"sigHash": sigHashBytes, "signature": nil}}}, dbUpdate)
 				if err != nil {
 					return nil, fmt.Errorf("failed to update signature for txID %s: %w", tx.TxID, err)
+				}
+				if res.MatchedCount == 0 {
+					break
 				}
 
 				tx.Signatures[i].Signature = sigBytes

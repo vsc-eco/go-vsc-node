@@ -52,7 +52,12 @@ func (mt p2pMessageType) String() string {
 	}
 }
 
-const signatureLength = 96 // See bls.Signature.Serialize() for details. (github.com/protolambda/bls12-381-util)
+// A signature message is a vote (dids.VerifyVote): the 96 byte BLS signature,
+// from 0.22.0 followed by the signer's 65 byte secp256k1 one.
+const (
+	signatureLength     = 96
+	voteSignatureLength = 96 + 65
+)
 
 type P2pMessage struct {
 	data []byte
@@ -80,7 +85,7 @@ func (p P2pMessage) Valid() bool {
 	case P2pMessageData:
 		return len(p.Data()) > 0
 	case P2pMessageSignature:
-		return len(p.Data()) == signatureLength
+		return len(p.Data()) == signatureLength || len(p.Data()) == voteSignatureLength
 	default:
 		return false
 	}

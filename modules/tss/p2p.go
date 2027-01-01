@@ -3,7 +3,6 @@ package tss
 import (
 	"context"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math/big"
@@ -11,10 +10,10 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"vsc-node/modules/common"
 	tss_helpers "vsc-node/modules/tss/helpers"
 
 	libp2p "vsc-node/modules/p2p"
+	"vsc-node/modules/p2p/admission"
 
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/network"
@@ -22,8 +21,6 @@ import (
 	"github.com/libp2p/go-libp2p/core/peerstore"
 	"github.com/libp2p/go-libp2p/core/protocol"
 	multiaddr "github.com/multiformats/go-multiaddr"
-	"github.com/multiformats/go-multicodec"
-	blsu "github.com/protolambda/bls12-381-util"
 )
 
 var protocolId = protocol.ID("/vsc.network/tss/1.0.0")
@@ -31,6 +28,9 @@ var protocolId = protocol.ID("/vsc.network/tss/1.0.0")
 type p2pSpec struct {
 	tssMgr *TssManager
 }
+
+// sigSeen: who has answered in a collection.
+var sigSeen = admission.NewSeen()
 
 type p2pMessage struct {
 	Type    string                 `json:"type"`
@@ -130,7 +130,7 @@ func (s p2pSpec) HandleMessage(
 			if !ok {
 				return nil
 			}
-			sigStr, ok := s.tssMgr.blsSignCommitment(stmt)
+			sigStr, ok := s.tssMgr.signCommitment(stmt)
 			if !ok {
 				return nil
 			}
@@ -184,31 +184,10 @@ func (s p2pSpec) HandleMessage(
 				}
 			}
 
-			commitBytes, _ := common.EncodeDagCbor(baseCommitment)
-
-			commitCid, _ := common.HashBytes(commitBytes, multicodec.DagCbor)
-
-			log.Trace("committed cid", "commitCid", commitCid)
-			blsPrivKey := blsu.SecretKey{}
-			var arr [32]byte
-			blsPrivSeedHex := s.tssMgr.config.Get().BlsPrivKeySeed
-			blsPrivSeed, err := hex.DecodeString(blsPrivSeedHex)
-			if err != nil {
+			sigStr, ok := s.tssMgr.signCommitment(baseCommitment)
+			if !ok {
 				return nil
 			}
-			if len(blsPrivSeed) != 32 {
-				return nil
-			}
-
-			copy(arr[:], blsPrivSeed)
-			if err = blsPrivKey.Deserialize(&arr); err != nil {
-				return nil
-			}
-			sig := blsu.Sign(&blsPrivKey, commitCid.Bytes())
-
-			sigBytes := sig.Serialize()
-
-			sigStr := base64.URLEncoding.EncodeToString(sigBytes[:])
 
 			log.Trace("sending signature", "sig", sigStr)
 			send(p2pMessage{
@@ -234,13 +213,17 @@ func (s p2pSpec) HandleMessage(
 			return nil
 		}
 
+		if account, _, known := s.tssMgr.memberPeers.Lookup(from); known && account != msg.Account {
+			return nil
+		}
+
 		accused, _ := msg.Data["accused"].(string)
 		sigKey := accuseSigKey(sessId, accused)
 
 		s.tssMgr.bufferLock.RLock()
 		sigChan := s.tssMgr.sigChannels[sigKey]
 		s.tssMgr.bufferLock.RUnlock()
-		if sigChan != nil {
+		if sigChan != nil && sigSeen.First(sigKey, from) {
 			// Non-blocking send: the collector may have already exited
 			// (threshold reached or WaitForSigsTimeout fired) and a blocking
 			// send here would park this goroutine forever, leaking a pubsub
