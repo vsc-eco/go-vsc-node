@@ -32,7 +32,7 @@ func TestI26_RetireWaitsForMappableBlocks(t *testing.T) {
 	gql := &mockGraphQL{txStatuses: map[string]string{"mock-tx-id": "CONFIRMED"}, keyCommitment: map[string]string{}, readErr: map[string]error{}}
 	caller := &mockContractCaller{}
 	state := newMockStateStore()
-	bot.Gql, bot.Caller, bot.StateDB = gql, caller, state
+	bot.Gql, bot.Caller, bot.StateDB, bot.FailedTxDB = gql, caller, state, newMockFailedTxStore()
 	bot.Chain = &chain.ChainConfig{Client: newMockChainClient(), ConfirmationsRequired: 4}
 	retires := func() int {
 		n := 0

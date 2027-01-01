@@ -303,13 +303,13 @@ func (c *ChainOracle) BtcSolvencyInputs() (state SolvencyStateReader, l1 Solvenc
 		if err != nil {
 			return nil, err
 		}
-		local := c.da.LocalOnly()
+		local := c.da.LocalOnlyTracking()
 		if local == nil {
 			return nil, errors.New("local datalayer view unavailable")
 		}
 		return func(key string) ([]byte, bool, error) {
 			kc, err := datalayer.GetPathCid(local, root, key)
-			if errors.Is(err, os.ErrNotExist) {
+			if errors.Is(err, os.ErrNotExist) && !local.Missed() { // missed: not held here, which is not the same as absent
 				return nil, false, nil
 			}
 			if err != nil {

@@ -1,11 +1,14 @@
 package chain
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"math"
 	"strings"
 	"time"
+
+	"github.com/ipfs/go-cid"
 )
 
 // witnessChainData independently verifies chain data and returns a BLS signature.
@@ -54,15 +57,18 @@ func witnessChainData(c *ChainOracle, msg *chainOracleMessage) (*chainRelayRespo
 		)
 	}
 
-	// ORACLE-WITNESS-ANY-RANGE-1: sign only a range that follows what the
+	// ORACLE-WITNESS-ANY-RANGE-1: sign only the range that follows what the
 	// contract already holds. The producer starts at the contract height + 1
-	// (fetchChainStatus); a range at or below it is old, and signing it lets
-	// any peer spend every witness's RPC fetches and an oracle nonce on a
-	// transaction the contract refuses. The read is local and non-blocking; if
-	// it fails, or the contract has no height yet, sign as before: the
-	// contract itself refuses a range that does not link to its last header.
-	if contractHeight, err := c.getContractBlockHeight(request.ContractId); err == nil && contractHeight > 0 && startBlock <= contractHeight {
-		return nil, fmt.Errorf("range %d-%d already relayed: the contract holds %s up to %d", startBlock, endBlock, chainSymbol, contractHeight)
+	// (fetchChainStatus); the contract refuses any other. The
+	// read is local and non-blocking; if it fails, or the contract has no height
+	// yet, sign as before: the contract itself refuses a range that does not
+	// link to its last header.
+	if contractHeight, err := c.getContractBlockHeight(request.ContractId); err == nil && contractHeight > 0 && startBlock != contractHeight+1 {
+		return nil, fmt.Errorf("range %d-%d does not follow: the contract holds %s up to %d", startBlock, endBlock, chainSymbol, contractHeight)
+	}
+
+	if err := c.checkCallNumber(chainSymbol, &request); err != nil {
+		return nil, err
 	}
 
 	// ORACLE-WITNESS-TIP-MARGIN-1: sign only blocks this witness's own node
@@ -120,20 +126,9 @@ func witnessChainData(c *ChainOracle, msg *chainOracleMessage) (*chainRelayRespo
 
 	txCid := signableBlock.Cid()
 
-	// Sign the CID with our BLS key
-	blsProvider, err := c.conf.BlsProvider()
+	sig, blsDid, err := c.signRelay(txCid)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get BLS provider: %w", err)
-	}
-
-	sig, err := blsProvider.Sign(txCid)
-	if err != nil {
-		return nil, fmt.Errorf("failed to sign chain data: %w", err)
-	}
-
-	blsDid, err := c.conf.BlsDID()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get BLS DID: %w", err)
+		return nil, err
 	}
 
 	// Record that we witnessed this range so we don't re-produce it
@@ -150,8 +145,20 @@ func witnessChainData(c *ChainOracle, msg *chainOracleMessage) (*chainRelayRespo
 	return &chainRelayResponse{
 		Signature: sig,
 		Account:   c.conf.Get().HiveUsername,
-		BlsDid:    blsDid.String(),
+		BlsDid:    blsDid,
 	}, nil
+}
+
+// checkCallNumber refuses a relay call for another network or with another nonce than
+// the relay's next one.
+func (c *ChainOracle) checkCallNumber(chainSymbol string, request *chainRelayRequest) error {
+	if request.NetId != c.sconf.NetId() {
+		return fmt.Errorf("network %q is not this node's", request.NetId)
+	}
+	if next := c.relayNonce(chainSymbol); request.Nonce != next {
+		return fmt.Errorf("nonce %d is not the relay's next one (%d)", request.Nonce, next)
+	}
+	return nil
 }
 
 // isReplaceSession checks if a session ID is for a replaceBlock operation.
@@ -191,6 +198,10 @@ func witnessReplaceBlock(c *ChainOracle, sessionID string, request *chainRelayRe
 		)
 	}
 
+	if err := c.checkCallNumber(chainSymbol, request); err != nil {
+		return nil, err
+	}
+
 	// Get the contract height to know which blocks to replace
 	contractHeight, err := c.getContractBlockHeight(request.ContractId)
 	if err != nil {
@@ -217,19 +228,9 @@ func witnessReplaceBlock(c *ChainOracle, sessionID string, request *chainRelayRe
 
 	txCid := signableBlock.Cid()
 
-	blsProvider, err := c.conf.BlsProvider()
+	sig, blsDid, err := c.signRelay(txCid)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get BLS provider: %w", err)
-	}
-
-	sig, err := blsProvider.Sign(txCid)
-	if err != nil {
-		return nil, fmt.Errorf("failed to sign: %w", err)
-	}
-
-	blsDid, err := c.conf.BlsDID()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get BLS DID: %w", err)
+		return nil, err
 	}
 
 	c.logger.Info("signed replaceBlocks data",
@@ -242,6 +243,24 @@ func witnessReplaceBlock(c *ChainOracle, sessionID string, request *chainRelayRe
 	return &chainRelayResponse{
 		Signature: sig,
 		Account:   c.conf.Get().HiveUsername,
-		BlsDid:    blsDid.String(),
+		BlsDid:    blsDid,
 	}, nil
+}
+
+// signRelay returns this node's vote for a relay call, and its BLS DID. The pool
+// checks the call against the latest election too.
+func (c *ChainOracle) signRelay(txCid cid.Cid) (sig, blsDid string, err error) {
+	election, err := c.electionDb.GetElectionByHeight(math.MaxInt64 - 1)
+	if err != nil {
+		return "", "", fmt.Errorf("failed to read the election: %w", err)
+	}
+	vote, err := c.conf.SignVote(txCid, election.VoteKeys())
+	if err != nil {
+		return "", "", fmt.Errorf("failed to sign: %w", err)
+	}
+	did, err := c.conf.BlsDID()
+	if err != nil {
+		return "", "", fmt.Errorf("failed to get BLS DID: %w", err)
+	}
+	return base64.URLEncoding.EncodeToString(vote), did.String(), nil
 }

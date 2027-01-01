@@ -10,6 +10,7 @@ import (
 	a "vsc-node/modules/aggregate"
 	"vsc-node/modules/common"
 	"vsc-node/modules/common/common_types"
+	"vsc-node/modules/common/consensusversion"
 	systemconfig "vsc-node/modules/common/system-config"
 	data_availability_spec "vsc-node/modules/data-availability/spec"
 	"vsc-node/modules/db/vsc/elections"
@@ -115,7 +116,33 @@ func FetchElection(gqlUrl string) (elections.ElectionResult, error) {
 		ElectionByBlockHeight elections.ElectionResult `graphql:"electionByBlockHeight"`
 	}
 	err := client.Query(context.Background(), &q, nil)
-	return q.ElectionByBlockHeight, err
+	if err != nil {
+		return q.ElectionByBlockHeight, err
+	}
+	// The members' secp256k1 keys (0.22.0) on their own: an API node below it does
+	// not know the field and refuses the whole query. Before 0.22.0 is active there
+	// are none; after that a proof without them would be refused on chain.
+	var k struct {
+		ElectionByBlockHeight struct {
+			Epoch   uint64 `graphql:"epoch"`
+			Members []struct {
+				GatewayKey string `graphql:"gateway_key"`
+			} `graphql:"members"`
+		} `graphql:"electionByBlockHeight"`
+	}
+	election := q.ElectionByBlockHeight
+	kErr := client.Query(context.Background(), &k, nil)
+	keys := k.ElectionByBlockHeight
+	if kErr != nil || keys.Epoch != election.Epoch || len(keys.Members) != len(election.Members) {
+		if consensusversion.ElectionVoteKeysActive(elections.ResultVersion(election)) {
+			return election, fmt.Errorf("could not read the committee's keys, try again; the API node has to run 0.22.0 or later: %v", kErr)
+		}
+		return election, nil
+	}
+	for i := range keys.Members {
+		election.Members[i].GatewayKey = keys.Members[i].GatewayKey
+	}
+	return election, nil
 }
 
 func (d *DataAvailability) RequestProof(gqlUrl string, data []byte) (stateEngine.StorageProof, error) {
@@ -163,7 +190,7 @@ func awaitSigners(circuit dids.PartialBlsCircuit, need int, wait time.Duration) 
 }
 
 func (d *DataAvailability) RequestProofWithElection(data []byte, election elections.ElectionResult) (stateEngine.StorageProof, error) {
-	gen := dids.NewBlsCircuitGenerator(election.MemberKeys())
+	gen := dids.NewBlsCircuitGenerator(election.MemberKeys()).WithVoteKeys(election.VoteKeys())
 	c, err := d.dl.PutRaw(data, common_types.PutRawOptions{})
 	if err != nil {
 		return stateEngine.StorageProof{}, err

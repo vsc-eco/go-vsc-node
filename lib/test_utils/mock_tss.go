@@ -115,9 +115,15 @@ func (m *MockTssKeysDb) SetSignatureVerified(id string) error {
 type MockTssCommitmentsDb struct {
 	aggregate.Plugin
 	Commitments map[string]tss.TssCommitment
+	// SetErrs: the next SetErrs writes fail with a transient error.
+	SetErrs int
 }
 
 func (m *MockTssCommitmentsDb) SetCommitmentData(commitment tss.TssCommitment) error {
+	if m.SetErrs > 0 {
+		m.SetErrs--
+		return fmt.Errorf("transient write error")
+	}
 	key := fmt.Sprintf("%s:%d:%s", commitment.KeyId, commitment.Epoch, commitment.Type)
 	m.Commitments[key] = commitment
 	return nil
@@ -277,9 +283,12 @@ func (m *MockTssRequestsDb) FindRequests(keyID string, msgs []string) ([]tss.Tss
 }
 
 func (m *MockTssRequestsDb) UpdateRequest(req tss.TssRequest) error {
-	if _, exists := m.Requests[req.Id]; !exists {
-		return fmt.Errorf("request not found: %s", req.Id)
+	// As the Mongo store: found by key and message, and a request nobody made is no error.
+	for id, r := range m.Requests {
+		if r.KeyId == req.KeyId && r.Msg == req.Msg && (req.Status == tss.SignComplete || r.Status != tss.SignComplete) {
+			r.Sig, r.Status = req.Sig, req.Status
+			m.Requests[id] = r
+		}
 	}
-	m.Requests[req.Id] = req
 	return nil
 }

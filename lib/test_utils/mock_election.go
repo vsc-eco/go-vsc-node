@@ -14,26 +14,36 @@ type MockElectionDb struct {
 	Elections         map[uint64]*elections.ElectionResult
 	ElectionsByHeight map[uint64]elections.ElectionResult
 	PreviousElections []elections.ElectionResult
+	OnStore           func(elections.ElectionResult)
+	// ReadErr (optional) is asked before every read by epoch or by height; its
+	// error is a transient fault of this node's database.
+	ReadErr func(epochOrHeight uint64) error
 }
 
 func (m *MockElectionDb) StoreElection(elecResult elections.ElectionResult) error {
+	if m.OnStore != nil {
+		m.OnStore(elecResult)
+	}
 	return nil
 }
 
 func (m *MockElectionDb) GetElection(epoch uint64) *elections.ElectionResult {
-	if m.Elections == nil {
+	r, err := m.GetElectionStrict(epoch)
+	if err != nil {
 		return nil
 	}
-	if r, ok := m.Elections[epoch]; ok {
-		return r
-	}
-	return nil
+	return r
 }
 
 // GetElectionStrict mirrors the production strict variant: a genuine absence
 // returns mongo.ErrNoDocuments (deterministic) so the #11 bond-lock fail-stop path
 // can tell absence from a transient error.
 func (m *MockElectionDb) GetElectionStrict(epoch uint64) (*elections.ElectionResult, error) {
+	if m.ReadErr != nil {
+		if err := m.ReadErr(epoch); err != nil {
+			return nil, err
+		}
+	}
 	if m.Elections != nil {
 		if r, ok := m.Elections[epoch]; ok {
 			return r, nil
@@ -59,6 +69,11 @@ func (m *MockElectionDb) GetPreviousElections(beforeEpoch uint64, limit int) []e
 }
 
 func (m *MockElectionDb) GetElectionByHeight(height uint64) (elections.ElectionResult, error) {
+	if m.ReadErr != nil {
+		if err := m.ReadErr(height); err != nil {
+			return elections.ElectionResult{}, err
+		}
+	}
 	if m.ElectionsByHeight == nil {
 		return elections.ElectionResult{
 			ElectionCommonInfo: elections.ElectionCommonInfo{

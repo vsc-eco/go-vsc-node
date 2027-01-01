@@ -271,6 +271,7 @@ func (tp *TransactionPool) IngestTx(sTx SerializedVSCTransaction, options ...Ing
 		electionData.Weights,
 		txShell.Headers.RequiredAuths,
 		sigPack.Sigs,
+		electionData.VoteKeys(),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse DIDs: %w", err)
@@ -461,12 +462,17 @@ func (tp *TransactionPool) ReceiveTx(p2pMsg p2pMessage) {
 	if err != nil && err != mongo.ErrNoDocuments {
 		return
 	}
+	// The network check of IngestTx, from the first committee of 0.22.0 on.
+	if tp.netId != "" && txShell.Headers.NetId != tp.netId && electionData.VoteKeys() != nil {
+		return
+	}
 
 	didBuf, hasVscDID, err := makeDIDs(
 		electionData.Members,
 		electionData.Weights,
 		txShell.Headers.RequiredAuths,
 		sigPack.Sigs,
+		electionData.VoteKeys(),
 	)
 	if err != nil {
 		return
@@ -646,6 +652,7 @@ func makeDIDs(
 	electionMemberWeights []uint64,
 	requiredAuths []string,
 	signatures []common.Sig,
+	votes dids.VoteKeys,
 ) ([]dids.DID, bool, error) {
 	if len(electionMembers) == 0 {
 		return nil, false, errors.New("no election member provided")
@@ -722,6 +729,7 @@ func makeDIDs(
 			electionMemberWeights,
 			sig.Bv,
 			threshold,
+			votes,
 		)
 
 		if err != nil {

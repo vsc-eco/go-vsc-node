@@ -25,6 +25,9 @@ var errTxTooLarge = errors.New("L2 tx too large for the transaction pool")
 // callAboveCapCeiling, so a doubled limit is not sent.
 var errRcBoostAtCeiling = errors.New("the map already declared the most a map may (callAboveCapCeiling); not sent again with a doubled limit")
 
+// errRcShortForMap: the bot can pay an ordinary call but not this costly map.
+var errRcShortForMap = errors.New("not enough RC for this map")
+
 // errBotEthKeyMissing is returned when the bot is asked to submit an L2 tx but
 // no signing key is configured.
 var errBotEthKeyMissing = errors.New("L2 signing key not configured for this bot")
@@ -97,6 +100,9 @@ func (b *Bot) callContractL2(
 		b.L.Warn("RC pre-flight skipped: could not read available credits",
 			"action", action, "err", rcErr)
 	} else if known && available < int64(rcLimit) {
+		if action == "map" && available >= int64(b.BotConfig.RcLimit()) {
+			return "", fmt.Errorf("%w: %d available, %d needed", errRcShortForMap, available, rcLimit)
+		}
 		return "", fmt.Errorf(
 			"insufficient RC for %s: %d available, %d needed for this op alone; "+
 				"fund the bot account before starting a rotation (a mid-cycle stall "+
@@ -219,6 +225,9 @@ func (b *Bot) sizeVaultOpByDryRun(ctx context.Context, caller, action, payload s
 		}
 		return 0, fmt.Errorf("%s refused in dry run (%s): %s", action, sim.Err, sim.ErrMsg)
 	}
+	if impossibleCost(sim) {
+		return ceiling, nil
+	}
 	if action == "retireVault" && sim.Ret == retireNoTransitions {
 		return 0, errRetireNoTransition
 	}
@@ -262,10 +271,16 @@ func (b *Bot) sizeCallByDryRun(ctx context.Context, caller, action, payload stri
 		}
 		return configured
 	}
-	if need := uint64(sim.RcUsed) * 2; need > configured {
+	if need := uint64(sim.RcUsed) * 2; need > configured && !impossibleCost(sim) {
 		return need
 	}
 	return configured
+}
+
+// impossibleCost: a cost outside the dry run's range. Only for a call that passed: one
+// that hits the cap may tell a cost a little above it.
+func impossibleCost(sim SimulatedCall) bool {
+	return sim.RcUsed < 0 || sim.RcUsed > int64(simulateRcCap)
 }
 
 // sizeAboveDryRunCap sizes a vault op the dry run could not measure because it

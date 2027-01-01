@@ -23,6 +23,8 @@ type i39Node struct {
 	srv  *httptest.Server
 }
 
+func (n *i39Node) answer() map[string]string { return map[string]string{"data": n.name} }
+
 func newI39Node(t *testing.T, name string, head int64) *i39Node {
 	n := &i39Node{name: name}
 	n.head.Store(head)
@@ -37,7 +39,7 @@ func newI39Node(t *testing.T, name string, head int64) *i39Node {
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"localNodeInfo": map[string]any{"last_processed_block": h}}})
 			return
 		}
-		_, _ = w.Write([]byte(n.name))
+		_ = json.NewEncoder(w).Encode(n.answer())
 	}))
 	t.Cleanup(n.srv.Close)
 	return n
@@ -63,9 +65,10 @@ func TestI39_BTCBotReadsAStaleEndpointLast(t *testing.T) {
 	viaHTTP := func() string {
 		var got string
 		if err := bot.gqlHTTPPost(ctx, []byte(`{"query":"x"}`), func(r *http.Response) error {
-			b, _ := io.ReadAll(r.Body)
-			got = string(b)
-			return nil
+			var a map[string]string
+			err := json.NewDecoder(r.Body).Decode(&a)
+			got = a["data"]
+			return err
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -93,10 +96,10 @@ func TestI39_BTCBotReadsAStaleEndpointLast(t *testing.T) {
 	if h := viaHTTP(); h != "B" {
 		t.Fatalf("A %d behind: %s, want B", gqlStaleBlocks+1, h)
 	}
-	a.head.Store(-1) // the head query fails: keeps its place
+	a.head.Store(-1) // the head query fails: after those that answer
 	rank()
-	if h := viaHTTP(); h != "A" {
-		t.Fatalf("A's head query failed: %s, want A kept first", h)
+	if h := viaHTTP(); h != "B" {
+		t.Fatalf("A's head query failed: %s, want B", h)
 	}
 	// A single-endpoint override is never reordered.
 	b.head.Store(1)

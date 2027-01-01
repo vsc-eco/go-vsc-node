@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"vsc-node/modules/aggregate"
 	vscBlocks "vsc-node/modules/db/vsc/vsc_blocks"
+
+	"go.mongodb.org/mongo-driver/mongo"
 )
 
 type MockVscBlocksDb struct {
@@ -12,6 +14,15 @@ type MockVscBlocksDb struct {
 }
 
 func (m *MockVscBlocksDb) StoreHeader(header vscBlocks.VscHeaderRecord) error {
+	for i, b := range m.Blocks { // as the collection: one row per id, one per slot
+		if b.Id == header.Id {
+			m.Blocks[i] = header
+			return nil
+		}
+		if b.SlotHeight == header.SlotHeight {
+			return mongo.CommandError{Code: 11000, Message: "E11000 duplicate key: slot_height"}
+		}
+	}
 	m.Blocks = append(m.Blocks, header)
 	return nil
 }

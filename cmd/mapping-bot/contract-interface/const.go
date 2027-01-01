@@ -21,6 +21,10 @@ const PruneFloorKey = "pf"
 // map, unmap, transfer and the vault ops are refused while it is set.
 const PausedKey = "paused"
 
+// TheftHaltKey is "1" once the contract itself stopped the vault after a proven theft
+// (constants.BtcTheftHaltKey), until the owner clears it.
+const TheftHaltKey = "th"
+
 // AbandonedSweepPrefix ("sa-"+txid) marks a migration sweep the contract wrote
 // off with abandonSweep (constants.AbandonedSweepPrefix). If it confirms anyway,
 // confirmSpend settles it.
@@ -35,6 +39,11 @@ const RefundablePrefix = "rf" + DirPathDelimiter
 // proof of its sender (SENDER-REFUND-1, constants.SenderPendingPrefix):
 // proveSender sends it home to the sending address.
 const SenderPendingPrefix = "sph" + DirPathDelimiter
+
+// RefundHoldPrefix ("rh-"+txid:vout) holds the sats of a held deposit
+// (constants.RefundHoldPrefix). Without a "sph-" record it was paid to a replaced
+// vault: once its coin is swept, the same map again credits it.
+const RefundHoldPrefix = "rh" + DirPathDelimiter
 
 const PrimaryPublicKeyStateKey = "pubkey"
 const BackupPublicKeyStateKey = "backupkey"

@@ -26,6 +26,9 @@ type signRequest struct {
 type signResponse struct {
 	TxId string `json:"tx_id"`
 	Sig  string `json:"sig"`
+	// NextSig is made with the key that follows the node's old one (signResponse
+	// in multisig.go). Leaders below 0.22.0 ignore it.
+	NextSig string `json:"next_sig,omitempty"`
 }
 
 type p2pSpec struct {
@@ -113,18 +116,9 @@ func (s p2pSpec) HandleMessage(ctx context.Context, from peer.ID, msg p2pMessage
 			}
 
 			if signPkg.TxId == signReq.TxId {
-				kp := s.ms.getSigningKp()
-				if kp == nil {
-					return nil
-				}
-				sig, err := signPkg.Tx.Sign(*kp, s.ms.hiveClient.ChainID)
+				resp, err := s.ms.signResponse(signPkg.Tx, signPkg.TxId)
 				if err != nil {
 					return nil
-				}
-
-				resp := signResponse{
-					TxId: signPkg.TxId,
-					Sig:  sig,
 				}
 
 				data, _ := json.Marshal(resp)
@@ -159,18 +153,9 @@ func (s p2pSpec) HandleMessage(ctx context.Context, from peer.ID, msg p2pMessage
 			}
 
 			if signPkg.TxId == signReq.TxId {
-				kp := s.ms.getSigningKp()
-				if kp == nil {
-					return nil
-				}
-				sig, err := signPkg.Tx.Sign(*kp, s.ms.hiveClient.ChainID)
+				resp, err := s.ms.signResponse(signPkg.Tx, signPkg.TxId)
 				if err != nil {
 					return nil
-				}
-
-				resp := signResponse{
-					TxId: signPkg.TxId,
-					Sig:  sig,
 				}
 
 				data, _ := json.Marshal(resp)
@@ -202,18 +187,9 @@ func (s p2pSpec) HandleMessage(ctx context.Context, from peer.ID, msg p2pMessage
 			}
 
 			if signPkg.TxId == signReq.TxId {
-				kp := s.ms.getSigningKp()
-				if kp == nil {
-					return nil
-				}
-				sig, err := signPkg.Tx.Sign(*kp, s.ms.hiveClient.ChainID)
+				resp, err := s.ms.signResponse(signPkg.Tx, signPkg.TxId)
 				if err != nil {
 					return nil
-				}
-
-				resp := signResponse{
-					TxId: signPkg.TxId,
-					Sig:  sig,
 				}
 
 				data, _ := json.Marshal(resp)

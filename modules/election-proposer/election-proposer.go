@@ -37,6 +37,7 @@ import (
 	"vsc-node/modules/incentive-pendulum/rewards"
 	pendulumsettlement "vsc-node/modules/incentive-pendulum/settlement"
 	libp2p "vsc-node/modules/p2p"
+	"vsc-node/modules/p2p/admission"
 	stateEngine "vsc-node/modules/state-processing"
 
 	"github.com/JustinKnueppel/go-result"
@@ -96,7 +97,10 @@ type electionProposer struct {
 	// Look the channel up under this lock, then send OUTSIDE it (sending under
 	// a lock the receiver path also needs would deadlock waitForSigs).
 	sigChannelsMu sync.Mutex
-	sigRunning    bool
+
+	// memberPeers: the nodes whose answers the running round takes.
+	memberPeers admission.PeerAccounts
+	sigRunning  bool
 
 	// scoreMapMinSamples and banThresholdPercent are the two knobs of the
 	// per-witness ban rule (see computeBanScores): a witness is banned when,
@@ -1499,7 +1503,14 @@ func (e *electionProposer) GenerateFullElection(
 			continue
 		}
 		t := w.ConsensusVersionTriple()
+		// A 0.22.0 node always announces a key it holds, together with its version.
+		// A member that listed another one could not vote: like one that is offline.
+		gatewayKey := ""
+		if consensusversion.ElectionVoteKeysActive(prevVersion) {
+			gatewayKey = w.GatewayKey
+		}
 		members = append(members, elections.ElectionMember{
+			GatewayKey:          gatewayKey,
 			Key:                 key.String(),
 			Account:             w.Account,
 			HasPerMemberVersion: true,
@@ -1902,7 +1913,7 @@ func (ep *electionProposer) HoldElection(blk uint64) error {
 			memberKeys = electionResult.MemberKeys()
 		}
 
-		circuit, err := dids.NewBlsCircuitGenerator(memberKeys).Generate(cid)
+		circuit, err := dids.NewBlsCircuitGenerator(memberKeys).WithVoteKeys(electionResult.VoteKeys()).Generate(cid)
 		if err != nil {
 			log.Error("generate BLS circuit failed", "block_height", blk, "epoch", electionHeader.Epoch, "err", err)
 			return err
@@ -1926,6 +1937,10 @@ func (ep *electionProposer) HoldElection(blk uint64) error {
 		// 	return err
 		// }
 
+		// The member map of the round, as on the block topic.
+		peers, _ := ep.se.ElectionMemberPeers(blk)
+		ep.memberPeers.Replace(peers)
+
 		signReq := signRequest{
 			Epoch:       electionHeader.Epoch,
 			BlockHeight: anchorBh,
@@ -1941,6 +1956,7 @@ func (ep *electionProposer) HoldElection(blk uint64) error {
 			})
 		}()
 
+		electionSigSeen.Forget(fmt.Sprint(electionHeader.Epoch)) // an earlier try of this epoch
 		ep.sigChannelsMu.Lock()
 		// Buffered by member count (H-15 follow-up): an unbuffered channel makes
 		// a pubsub sender block forever if the collector already returned (quorum
@@ -1948,7 +1964,7 @@ func (ep *electionProposer) HoldElection(blk uint64) error {
 		// late sign_response — 256 such leaks wedge the topic. One slot per
 		// possible signer means no send ever blocks. memberKeys (one BLS DID per
 		// member) is the signer count in scope here.
-		ep.sigChannels[ep.signingInfo.epoch] = make(chan *signResponse, len(memberKeys))
+		ep.sigChannels[ep.signingInfo.epoch] = make(chan *signResponse, max(len(memberKeys), len(peers)))
 		ep.sigChannelsMu.Unlock()
 
 		log.Info("waiting for signatures",

@@ -2,7 +2,6 @@ package tss
 
 import (
 	"encoding/base64"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"math/big"
@@ -15,7 +14,6 @@ import (
 	tss_helpers "vsc-node/modules/tss/helpers"
 
 	"github.com/multiformats/go-multicodec"
-	blsu "github.com/protolambda/bls12-381-util"
 	"go.mongodb.org/mongo-driver/mongo"
 )
 
@@ -464,9 +462,8 @@ func circuitWeight(bv string, weights []uint64) uint64 {
 	return total
 }
 
-// blsSignCommitment signs a commitment's CID with this node's consensus BLS key,
-// exactly as the ask_sigs handler signs a session's own commitment.
-func (tssMgr *TssManager) blsSignCommitment(c tss_helpers.BaseCommitment) (string, bool) {
+// signCommitment returns this node's vote for a commitment.
+func (tssMgr *TssManager) signCommitment(c tss_helpers.BaseCommitment) (string, bool) {
 	raw, err := common.EncodeDagCbor(c)
 	if err != nil {
 		return "", false
@@ -475,18 +472,16 @@ func (tssMgr *TssManager) blsSignCommitment(c tss_helpers.BaseCommitment) (strin
 	if err != nil {
 		return "", false
 	}
-	seed, err := hex.DecodeString(tssMgr.config.Get().BlsPrivKeySeed)
-	if err != nil || len(seed) != 32 {
+	// The election the leader collects with and the chain checks with.
+	election, err := tssMgr.electionDb.GetElectionByHeight(c.BlockHeight)
+	if err != nil {
 		return "", false
 	}
-	var arr [32]byte
-	copy(arr[:], seed)
-	var sk blsu.SecretKey
-	if err := sk.Deserialize(&arr); err != nil {
+	vote, err := tssMgr.config.SignVote(commitCid, election.VoteKeys())
+	if err != nil {
 		return "", false
 	}
-	sig := blsu.Sign(&sk, commitCid.Bytes()).Serialize()
-	return base64.URLEncoding.EncodeToString(sig[:]), true
+	return base64.URLEncoding.EncodeToString(vote), true
 }
 
 // applyAccusedExclusions leaves the selected accused parties out of both
@@ -551,15 +546,17 @@ func accuseNewMin(active consensusversion.Version, electionSize int) int {
 }
 
 // commitmentOpPackets splits one leader broadcast into custom_json payloads,
-// each sent in its own transaction: the session commitments exactly as before
-// (omitted when empty), then at most accusePerOp POA-8 statements.
+// each sent in its own transaction: the session commitments (omitted when
+// empty), then at most accusePerOp POA-8 statements. Each kind is split where it
+// would pass Hive's custom_json size limit: from 0.22.0 an entry carries a
+// secp256k1 signature per signer, about 1 to 1.5 KB.
 func commitmentOpPackets(sessions, accusations []map[string]any) [][]map[string]any {
 	out := make([][]map[string]any, 0, 2)
 	if len(sessions) > 0 {
-		out = append(out, sessions)
+		out = append(out, chunkSigPacket(sessions, maxTssSignPacketBytes)...)
 	}
 	if len(accusations) > 0 {
-		out = append(out, accusations[:min(accusePerOp, len(accusations))])
+		out = append(out, chunkSigPacket(accusations[:min(accusePerOp, len(accusations))], maxTssSignPacketBytes)...)
 	}
 	return out
 }

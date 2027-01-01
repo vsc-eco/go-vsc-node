@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -21,14 +22,15 @@ import (
 // longer credits the address (the reverse of the EVM bot, whose dead letters
 // held every purge until the operator acted). Now:
 //   - a map refused for a condition of the moment (the contract paused, the bot
-//     short of RC, a failure whose reason cannot be read) is not recorded and
-//     keeps its block, as a full slot does (callWithRetry);
+//     short of RC) is not recorded and keeps its block, as a full slot does
+//     (callWithRetry). A failure whose reason cannot be read is recorded
+//     and tried again like any other;
 //   - a map that ran out of its RC limit is sent once more with the limit
 //     doubled (never above callAboveCapCeiling), then recorded, and not mapped
 //     again by the bot: its instruction prices it, so it fails the same way;
 //   - any other recorded map is mapped again by the bot, 1 h doubling to 24 h,
-//     while the contract is unpaused, until its deposit's generation is purged
-//     (RetryFailedMaps);
+//     when a dry run takes it and while the contract is unpaused, until its
+//     deposit's generation is purged (RetryFailedMaps);
 //   - a recorded map whose generation is within 7 days of its purge, or past it,
 //     is an ERROR and a /health issue (PurgeAlarms). Past the purge it is hand
 //     recovery: the key is kept and the coins stay at the address;
@@ -55,10 +57,8 @@ var errMapRetryLater = errors.New("map refused for a condition of the moment")
 
 // passingMapFailure says why a FAILED map should be sent again on a later cycle
 // rather than recorded, or "".
-func passingMapFailure(msg string, msgErr error) string {
+func passingMapFailure(msg string, _ error) string {
 	switch {
-	case msgErr != nil:
-		return "its failure reason is not readable (CG-A3): " + msgErr.Error()
 	case strings.Contains(msg, errContractPausedText):
 		return "the contract was paused"
 	case strings.Contains(msg, errRcNotMetText):
@@ -66,6 +66,11 @@ func passingMapFailure(msg string, msgErr error) string {
 	}
 	return ""
 }
+
+// failedMapRenew: the store drops a record 30 days after its failure (datastore.go). A
+// deposit's is written anew before that until it is credited: it is
+// all that is left to find the coin by.
+const failedMapRenew = 7 * 24 * time.Hour
 
 type rcBoostKey struct{}
 
@@ -178,11 +183,11 @@ func (b *Bot) failedMapPurgeAlarm(d failedDeposit, vaults []btcvault.Vault, heig
 	// Terminal whatever the generation says, and checked first for that reason:
 	// a credited generation does not help once the header is pruned.
 	if depositUnprovable(d.block, pruneFloor, pruneFloorSet) {
-		return fmt.Sprintf("BOT-DEADLETTER-PURGE-STUCK-1: deposit %s (block %d) failed to map and its block is below the contract's prune floor (%d), so the header its proof needs is gone and no map can be verified: recover it by hand (the key is kept, the coins stay at the address)",
+		return fmt.Sprintf("BOT-DEADLETTER-PURGE-STUCK-1: deposit %s (block %d) failed to map and its block is below the contract's prune floor (%d), so the header its proof needs is gone and no map can be verified: recover it by hand (the key is kept, the coins stay at the address; one the contract holds goes out with releaseHold)",
 			d.tx, d.block, pruneFloor)
 	}
 	if !d.creditable {
-		return fmt.Sprintf("BOT-DEADLETTER-PURGE-STUCK-1: deposit %s (block %d) failed to map and its address is no longer credited (its generation is purged): recover it by hand (the key is kept, the coins stay at the address)",
+		return fmt.Sprintf("BOT-DEADLETTER-PURGE-STUCK-1: deposit %s (block %d) failed to map and its address is no longer credited (its generation is purged): recover it by hand (the key is kept, the coins stay at the address; one the contract holds goes out with releaseHold)",
 			d.tx, d.block)
 	}
 	for _, gen := range d.gens {
@@ -246,11 +251,14 @@ func (b *Bot) RetryFailedMaps() {
 	}
 	var alarms []string
 	live := map[string]bool{}
-	gateChecked, hold, tried := false, false, 0
+	gateChecked, hold, rcLow, tried := false, false, false, 0
 	for _, rec := range maps {
 		var in MappingInputData
 		if err := json.Unmarshal(rec.Payload, &in); err != nil || in.TxData == nil {
 			continue
+		}
+		if time.Since(rec.FailedAt) > failedMapRenew {
+			_ = b.recordFailedTx(ctx, rec.TxId, "map", rec.Payload)
 		}
 		d, err := b.failedDepositOf(ctx, in.TxData)
 		if err != nil {
@@ -264,7 +272,7 @@ func (b *Bot) RetryFailedMaps() {
 				alarms = append(alarms, a)
 			}
 		}
-		if strings.HasPrefix(rec.TxId, "map-too-large-") {
+		if strings.HasPrefix(rec.TxId, database.MapTooLarge) {
 			continue // no map can carry it: the operator's, alerted on only
 		}
 		st := b.mapRetryStateFor(d.tx, rec.FailedAt)
@@ -274,9 +282,10 @@ func (b *Bot) RetryFailedMaps() {
 		// Before the generation check: the proof, not the credit, is what has run
 		// out here, and every further try is refused on chain and charged anyway.
 		if depositUnprovable(d.block, pruneFloor, pruneFloorSet) {
-			st.stopped = true
-			b.L.Error("BOT-DEADLETTER-PURGE-STUCK-1: a failed map's block is below the contract's prune floor, so its proof cannot be rebuilt; no more retries, recover it by hand",
-				"btcTxId", d.tx, "blockHeight", d.block, "pruneFloor", pruneFloor, "txId", rec.TxId)
+			if warnUnprovableOnce("floor-" + d.tx) {
+				b.L.Error("BOT-DEADLETTER-PURGE-STUCK-1: a failed map's block is below the contract's prune floor, so its proof cannot be rebuilt; no more retries, recover it by hand",
+					"btcTxId", d.tx, "blockHeight", d.block, "pruneFloor", pruneFloor, "txId", rec.TxId)
+			}
 			continue
 		}
 		if !d.creditable {
@@ -285,13 +294,24 @@ func (b *Bot) RetryFailedMaps() {
 				"btcTxId", d.tx, "blockHeight", d.block, "txId", rec.TxId)
 			continue
 		}
-		if obs, err := b.gql().FetchObservedAtHeight(ctx, d.block); err == nil && len(d.outs) > 0 && allObserved(obs, d.tx, d.outs) {
-			b.L.Info("failed map not needed: the deposit was credited", "btcTxId", d.tx, "txId", rec.TxId)
-			b.clearFailedTxs(ctx, []string{rec.TxId})
-			delete(live, d.tx)
-			continue
+		due := !time.Now().Before(st.next) && tried < maxFailedMapRetriesPerPass
+		if !due && len(maps) > 20 {
+			continue // many: only those due are asked about
 		}
-		if time.Now().Before(st.next) || tried >= maxFailedMapRetriesPerPass {
+		if obs, err := b.gql().FetchObservedAtHeight(ctx, d.block); err == nil && len(d.outs) > 0 && allObserved(obs, d.tx, d.outs) {
+			_, sweep, err := b.heldFor(ctx, d.tx, slices.Max(d.outs)+1)
+			if err != nil {
+				continue // not known: the record stays
+			}
+			if !sweep {
+				b.L.Info("failed map not needed: the deposit was credited", "btcTxId", d.tx, "txId", rec.TxId)
+				b.mapped(ctx, &in) // perhaps by this bot, whose call landed after it stopped waiting
+				b.clearFailedTxs(ctx, []string{rec.TxId})
+				delete(live, d.tx)
+				continue
+			}
+		}
+		if !due {
 			continue
 		}
 		if !gateChecked {
@@ -304,11 +324,12 @@ func (b *Bot) RetryFailedMaps() {
 				hold = true
 				b.L.Warn("failed-map retry: retries wait, the contract is paused or its pause flag cannot be read", "paused", paused, "err", perr)
 			} else if rc, known, rcErr := b.gql().FetchAccountRC(ctx, b.botEthDID.String()); rcErr == nil && known && rc < sendHomeRcReserve {
-				hold = true
+				rcLow = true
 				b.L.Warn("failed-map retry: retries wait, the bot's RC is below the reserve", "rc", rc, "reserve", sendHomeRcReserve)
 			}
 		}
-		if hold {
+		// One that waits for RC goes out once the bot can pay it (callContractL2 looks).
+		if hold || rcLow && !strings.HasPrefix(rec.TxId, database.MapWaits) {
 			continue
 		}
 		// A map that ran out of its RC limit, also with the limit doubled
@@ -316,11 +337,11 @@ func (b *Bot) RetryFailedMaps() {
 		// fails the same way and is charged its whole limit each time, so a
 		// crafted deposit would drain the bot's RC on every backoff (row 96d
 		// bounded it to one map). The operator's (/retry), alerted on near the
-		// purge, as the EVM bot never sends a map over the dry-run cap. A reason
-		// that cannot be read decides nothing: read again next pass.
-		msg, merr := b.gql().FetchTransactionError(ctx, rec.TxId)
-		if merr != nil {
-			continue
+		// purge, as the EVM bot never sends a map over the dry-run cap.
+		var msg string
+		var merr error
+		if !strings.HasPrefix(rec.TxId, database.MapWaits) { // that one was never sent
+			msg, merr = b.gql().FetchTransactionError(ctx, rec.TxId)
 		}
 		if strings.Contains(msg, errCostLimitText) {
 			st.stopped = true
@@ -328,19 +349,33 @@ func (b *Bot) RetryFailedMaps() {
 				"btcTxId", d.tx, "blockHeight", d.block, "txId", rec.TxId)
 			continue
 		}
+		// Every record is tried, in a dry run first:
+		// one the contract still refuses there costs nothing. When the
+		// node cannot say why the map failed, only a dry run that passes sends it.
+		tried++
+		in2 := refitStoredPayload("map", rec.Payload)
+		sim, serr := b.gql().SimulateContractCall(ctx, b.botEthDID.String(), b.BotConfig.ContractId(), "map", string(in2), simulateRcCap)
+		if serr == nil && !sim.Success && strings.Contains(sim.ErrMsg, "not swept yet") {
+			st.next = time.Now().Add(time.Hour) // only a matter of time: no longer and longer waits
+			continue
+		}
+		if serr == nil && !sim.Success && (sim.Err != "gas_limit_hit" || merr != nil) || serr != nil && merr != nil {
+			st.failures++
+			st.next = time.Now().Add(mapRetryBackoff(st.failures + 1))
+			b.L.Warn("failed-map retry: still refused in a dry run, or not to be judged; not sent", "btcTxId", d.tx, "txId", rec.TxId, "reason", sim.ErrMsg, "err", errors.Join(serr, merr))
+			continue
+		}
 		allowed, err := b.failedTxDB().TryMarkRetrying(ctx, rec.TxId, retryTxThrottle)
 		if err != nil || !allowed {
 			continue // another instance (or an operator's /retry) has it
 		}
-		tried++
 		b.L.Info("BOT-DEADLETTER-PURGE-STUCK-1: mapping a failed deposit again", "btcTxId", d.tx, "txId", rec.TxId, "try", st.failures+1)
 		b.proveSenderBeforeMap(ctx, &in)
-		newTxId, rerr := b.callWithRetry(ctx, refitStoredPayload("map", rec.Payload), "map", broadcastRetryAttempts)
+		newTxId, rerr := b.callWithRetry(ctx, in2, "map", broadcastRetryAttempts)
 		switch {
 		case rerr == nil:
 			b.clearFailedTxs(ctx, []string{rec.TxId})
-			b.recordDeposits(ctx, in.Instructions)
-			b.watchRefunds(in.Instructions)
+			b.mapped(ctx, &in)
 			delete(live, d.tx)
 		case errors.Is(rerr, ErrTxFailed):
 			if newTxId != "" && newTxId != rec.TxId {

@@ -1825,11 +1825,15 @@ func (se *StateEngine) ProcessBlock(block hive_blocks.HiveBlock) {
 										verified := signature.Verify(msgBytes, pubKey)
 
 										if verified {
-											se.tssRequests.UpdateRequest(tss_db.TssRequest{
-												KeyId:  sigPack.KeyId,
-												Msg:    sigPack.Msg,
-												Sig:    sigPack.Sig,
-												Status: tss_db.SignComplete,
+											// The checked signature is stored in its plain form, the one Bitcoin takes.
+											// repeated until it is stored, as the other writes here
+											blockingRetry("tssRequests.UpdateRequest(signature)", func() error {
+												return se.tssRequests.UpdateRequest(tss_db.TssRequest{
+													KeyId:  sigPack.KeyId,
+													Msg:    sigPack.Msg,
+													Sig:    hex.EncodeToString(signature.Serialize()),
+													Status: tss_db.SignComplete,
+												})
 											})
 											se.tssLogSync(txSelf.BlockHeight, "indexing TSS signature", "keyId", sigPack.KeyId, "algo", "ecdsa")
 											// BRK-2: if this verified sig is over the canonical
@@ -1845,11 +1849,14 @@ func (se *StateEngine) ProcessBlock(block hive_blocks.HiveBlock) {
 										edVerify := ed25519.Verify(pk, msgBytes, sigBytes)
 
 										if edVerify {
-											se.tssRequests.UpdateRequest(tss_db.TssRequest{
-												KeyId:  sigPack.KeyId,
-												Msg:    sigPack.Msg,
-												Sig:    sigPack.Sig,
-												Status: tss_db.SignComplete,
+											// repeated until it is stored, as the other writes here
+											blockingRetry("tssRequests.UpdateRequest(signature)", func() error {
+												return se.tssRequests.UpdateRequest(tss_db.TssRequest{
+													KeyId:  sigPack.KeyId,
+													Msg:    sigPack.Msg,
+													Sig:    sigPack.Sig,
+													Status: tss_db.SignComplete,
+												})
 											})
 											se.tssLogSync(txSelf.BlockHeight, "indexing TSS signature", "keyId", sigPack.KeyId, "algo", "eddsa")
 										}
@@ -1930,11 +1937,22 @@ func (se *StateEngine) ProcessBlock(block hive_blocks.HiveBlock) {
 							continue
 						}
 
-						electionData, elErr := se.electionDb.GetElectionByHeight(commitment.BlockHeight)
+						electionData, elOk := se.electionByHeightOrBlock(commitment.BlockHeight, "tss_commitment")
 
-						if elErr != nil || electionData.Members == nil {
-							tssLog.Debug("election lookup failed", "keyId", commitment.KeyId, "epoch", commitment.Epoch, "blockHeight", commitment.BlockHeight, "err", elErr)
+						if !elOk || electionData.Members == nil {
+							tssLog.Debug("election lookup failed", "keyId", commitment.KeyId, "epoch", commitment.Epoch, "blockHeight", commitment.BlockHeight)
 							continue
+						}
+						if consensusversion.CommitteePosterActive(se.ActiveConsensusVersion(block.BlockNumber)) && !postedByMember(cj.RequiredAuths, electionData.Members) {
+							tssLog.Warn("commitment ignored: not posted by a member of its committee", "keyId", commitment.KeyId, "auths", cj.RequiredAuths)
+							continue
+						}
+						// Vote keys apply once the committee in office lists them.
+						if len(electionData.VoteKeys()) == 0 {
+							if office, err := se.electionAtHeightOrBlock(block.BlockNumber, "tss_commitment"); err == nil && len(office.VoteKeys()) > 0 {
+								tssLog.Warn("commitment ignored: committee without vote keys", "keyId", commitment.KeyId, "blockHeight", commitment.BlockHeight)
+								continue
+							}
 						}
 						for _, mbr := range electionData.Members {
 							members = append(members, dids.BlsDID(mbr.Key))
@@ -1951,7 +1969,12 @@ func (se *StateEngine) ProcessBlock(block hive_blocks.HiveBlock) {
 							Epoch:       commitment.Epoch,
 						}
 
-						data, _ := common.EncodeDagCbor(baseComment)
+						// Run like the other system ops.
+						var data []byte
+						runSystemOpSafely(cj.Id, txSelf, func() { data, _ = common.EncodeDagCbor(baseComment) })
+						if data == nil {
+							continue
+						}
 
 						commitmentCid, err := common.HashBytes(data, multicodec.DagCbor)
 						if err != nil {
@@ -1966,7 +1989,7 @@ func (se *StateEngine) ProcessBlock(block hive_blocks.HiveBlock) {
 						circuit, derr := dids.DeserializeBlsCircuit(dids.SerializedCircuit{
 							Signature: commitment.Signature,
 							BitVector: commitment.BitSet,
-						}, members, commitmentCid)
+						}, members, commitmentCid, electionData.VoteKeys())
 						if derr != nil || circuit == nil {
 							tssLog.Debug("BLS deserialize failed", "keyId", commitment.KeyId, "sessionId", commitment.SessionId, "err", derr)
 							se.profiler.Record(PhaseTxParseTssCommitment, time.Since(tssCommitmentStart))
@@ -2015,15 +2038,17 @@ func (se *StateEngine) ProcessBlock(block hive_blocks.HiveBlock) {
 							}
 						}
 						se.tssLogSync(block.BlockNumber, "writing commitment to DB", "keyId", commitment.KeyId, "sessionId", commitment.SessionId, "type", commitment.Type, "epoch", commitment.Epoch, "txId", tx.TransactionID)
-						se.tssCommitments.SetCommitmentData(tss_db.TssCommitment{
-							Type:        commitment.Type,
-							BlockHeight: commitment.BlockHeight,
-							Epoch:       commitment.Epoch,
-							Commitment:  commitment.Commitment,
-							KeyId:       commitment.KeyId,
-							PublicKey:   commitment.PublicKey,
-							TxId:        tx.TransactionID,
-							BitSet:      commitment.BitSet,
+						blockingRetry("tssCommitments.SetCommitmentData", func() error {
+							return se.tssCommitments.SetCommitmentData(tss_db.TssCommitment{
+								Type:        commitment.Type,
+								BlockHeight: commitment.BlockHeight,
+								Epoch:       commitment.Epoch,
+								Commitment:  commitment.Commitment,
+								KeyId:       commitment.KeyId,
+								PublicKey:   commitment.PublicKey,
+								TxId:        tx.TransactionID,
+								BitSet:      commitment.BitSet,
+							})
 						})
 						se.tssCommitWrites.Add(1)
 						if commitment.Type == "blame" {

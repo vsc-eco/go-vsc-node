@@ -27,6 +27,7 @@ type VscDID struct {
 	weightMap []uint64
 	threshold uint64
 	bitvector string
+	votes     VoteKeys
 }
 
 func NewVscDID(
@@ -34,6 +35,7 @@ func NewVscDID(
 	weightMap []uint64,
 	bitVector string,
 	threshold uint64,
+	votes VoteKeys,
 ) (*VscDID, error) {
 	if len(members) != len(weightMap) {
 		return nil, ErrInvalidWeightMap
@@ -44,6 +46,7 @@ func NewVscDID(
 		weightMap: weightMap,
 		threshold: threshold,
 		bitvector: bitVector,
+		votes:     votes,
 	}
 
 	return vscDid, nil
@@ -66,7 +69,7 @@ func (v *VscDID) Verify(data blocks.Block, sig string) (bool, error) {
 		msg     = data.Cid()
 	)
 
-	blsCircuit, err := DeserializeBlsCircuit(circuit, keyset, msg)
+	blsCircuit, err := DeserializeBlsCircuit(circuit, keyset, msg, v.votes)
 	if err != nil {
 		return false, fmt.Errorf("failed to deserialize BLS circuit: %w", err)
 	}

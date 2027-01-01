@@ -2,9 +2,11 @@ package database
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/ipfs/go-cid"
@@ -17,14 +19,27 @@ import (
 // The mapping bot only stores IDs returned by SubmitTransactionV1, which are
 // always VSC L2 CIDs. Hive tx IDs (64-char hex) are never stored here.
 func IsValidTxID(txId string) bool {
-	_, err := cid.Decode(txId)
+	_, err := validateTxID(txId)
 	return err == nil
 }
+
+// A deposit no map was sent for has no L2 id: it is recorded under one of these
+// and its Bitcoin txid. MapTooLarge: no call can carry it, the operator's.
+// MapWaits: the bot sends it later (mapper.RetryFailedMaps).
+const (
+	MapTooLarge = "map-too-large-"
+	MapWaits    = "map-waits-"
+)
 
 // validateTxID parses txId as an IPFS CID and returns its canonical string
 // representation, breaking the CodeQL taint chain analogous to the
 // hex.DecodeString/EncodeToString round-trip used in state.go.
 func validateTxID(txId string) (string, error) {
+	for _, p := range []string{MapTooLarge, MapWaits} {
+		if raw, err := hex.DecodeString(strings.TrimPrefix(txId, p)); strings.HasPrefix(txId, p) && err == nil && len(raw) == 32 {
+			return p + hex.EncodeToString(raw), nil
+		}
+	}
 	c, err := cid.Decode(txId)
 	if err != nil {
 		return "", fmt.Errorf("invalid txId: %w", err)
@@ -53,19 +68,13 @@ func (s *FailedTxStore) RecordFailed(ctx context.Context, txId, action string, p
 	return nil
 }
 
-// maxFailedTxResults caps the number of records returned by GetAll to prevent
-// unbounded memory use in the health endpoint for unusually large failure sets.
-const maxFailedTxResults = 100
-
-// GetAll returns the most recent persisted failed VSC transactions, newest first,
-// up to maxFailedTxResults records.
+// GetAll returns all persisted failed VSC transactions, newest first.
 func (s *FailedTxStore) GetAll(ctx context.Context) ([]FailedVscTx, error) {
 	cursor, err := s.collection.Find(
 		ctx,
 		bson.M{},
 		options.Find().
-			SetSort(bson.D{{Key: "failedAt", Value: -1}}).
-			SetLimit(maxFailedTxResults),
+			SetSort(bson.D{{Key: "failedAt", Value: -1}}),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list failed txs: %w", err)

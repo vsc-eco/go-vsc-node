@@ -317,12 +317,13 @@ func main() {
 		log.Error("announcements init failed", "err", err)
 		os.Exit(1)
 	}
+	announcementsManager.SetElections(electionDb)
 
 	wasm := wasm_runtime.New()
 
 	da := datalayer.New(p2p, args.dataDir)
 
-	dataAvailability := data_availability.New(p2p, identityConfig, da)
+	dataAvailability := data_availability.New(p2p, identityConfig, da, electionDb)
 
 	se := stateEngine.New(
 		sysConfig,

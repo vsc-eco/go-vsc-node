@@ -21,6 +21,22 @@ type BlockTickHandler interface {
 	HandleBlockTick(p2p.BlockTickSignal, p2p.OracleP2PSpec)
 }
 
+// refreshMemberPeers rebuilds the member map every 10 blocks and at once when a new
+// election is stored, like the block topic's. A read error keeps the previous map.
+func (o *Oracle) refreshMemberPeers(bh uint64) {
+	mark := o.stateEngine.ElectionsStoredMark()
+	if _, _, known := o.memberPeers.Lookup(""); known && bh%10 != 0 && mark == o.memberPeersMark.Load() {
+		return
+	}
+	m, err := o.stateEngine.ElectionMemberPeers(bh)
+	if err != nil {
+		o.logger.Debug("oracle topic member map not refreshed", "bh", bh, "err", err)
+		return
+	}
+	o.memberPeers.Store(m)
+	o.memberPeersMark.Store(mark)
+}
+
 func (o *Oracle) blockTick(bh uint64, headHeight *uint64) {
 	if headHeight == nil {
 		return
@@ -34,6 +50,8 @@ func (o *Oracle) blockTick(bh uint64, headHeight *uint64) {
 	if blockDiff > blockHeightThreshold {
 		return
 	}
+
+	o.refreshMemberPeers(bh)
 
 	slotInfo := stateEngine.CalculateSlotInfo(bh)
 	schedule := o.stateEngine.GetSchedule(slotInfo.StartHeight)

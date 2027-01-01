@@ -164,6 +164,7 @@ func MakeNode(input MakeNodeInput) *Node {
 	p2p := p2pInterface.New(witnessesDb, p2pConfig, identityConfig, sysConfig, blockStatus)
 
 	announcementsManager, _ := announcements.New(hrpc, identityConfig, sysConfig, p2pConfig, time.Hour*24, &txCreator, p2p)
+	announcementsManager.SetElections(electionDb)
 
 	datalayer := DataLayer.New(p2p, dataDir)
 	wasm := wasm_runtime.New()
@@ -245,7 +246,7 @@ func MakeNode(input MakeNodeInput) *Node {
 		hiveClient,
 	)
 
-	dataAvailability := data_availability.New(p2p, identityConfig, datalayer)
+	dataAvailability := data_availability.New(p2p, identityConfig, datalayer, electionDb)
 
 	sr := streamer.NewStreamReader(hiveBlocks, blockConsumer.ProcessBlock, se.SaveBlockHeight, 0)
 

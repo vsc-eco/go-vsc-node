@@ -337,6 +337,7 @@ func TestHandleMap_BlockNotYetInContract(t *testing.T) {
 
 func TestHandleUnmap_EndToEnd(t *testing.T) {
 	bot, gql, _, state, _, _ := newTestBotWithMocks()
+	raw, _ := oneInputTx(t, 1)
 
 	sigHash := make([]byte, 32)
 	sigHash[0] = 0xAA
@@ -344,7 +345,7 @@ func TestHandleUnmap_EndToEnd(t *testing.T) {
 	// GraphQL returns a new tx spend
 	gql.txSpends = map[string]*contractinterface.SigningData{
 		"txUnmap1": {
-			Tx: []byte{0x01, 0x02},
+			Tx: raw,
 			UnsignedSigHashes: []contractinterface.UnsignedSigHash{
 				{Index: 0, SigHash: sigHash, WitnessScript: []byte{0xDE, 0xAD}},
 			},
@@ -493,12 +494,13 @@ func TestHandleConfirmations_DelaysWhenBlockNotInContract(t *testing.T) {
 
 func TestProcessTxSpends_NewTransaction(t *testing.T) {
 	bot, _, _, state, _, _ := newTestBotWithMocks()
+	raw, _ := oneInputTx(t, 1)
 
 	sigHash := make([]byte, 32)
 	sigHash[0] = 0x11
 	spends := map[string]*contractinterface.SigningData{
 		"txNew": {
-			Tx: []byte{0x01},
+			Tx: raw,
 			UnsignedSigHashes: []contractinterface.UnsignedSigHash{
 				{Index: 0, SigHash: sigHash, WitnessScript: []byte{0x01}},
 			},
@@ -633,6 +635,7 @@ func TestCheckSignatures_NoSignaturesAvailable(t *testing.T) {
 
 func TestProcessTxSpends_MultipleMixed(t *testing.T) {
 	bot, _, _, state, _, _ := newTestBotWithMocks()
+	raw, _ := oneInputTx(t, 3)
 
 	// Pre-populate one sent tx
 	sigHash1 := make([]byte, 32)
@@ -664,7 +667,7 @@ func TestProcessTxSpends_MultipleMixed(t *testing.T) {
 			UnsignedSigHashes: []contractinterface.UnsignedSigHash{{Index: 0, SigHash: sigHash2, WitnessScript: []byte{0x02}}},
 		},
 		"txBrandNew": {
-			Tx:                []byte{0x03},
+			Tx:                raw,
 			UnsignedSigHashes: []contractinterface.UnsignedSigHash{{Index: 0, SigHash: sigHash3, WitnessScript: []byte{0x03}}},
 		},
 	}

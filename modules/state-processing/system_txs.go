@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -263,7 +264,7 @@ func (tx *TxCreateContract) ExecuteTx(se *StateEngine) TxResult {
 			Ret:     "invalid contract code cid",
 		}
 	}
-	if consensusversion.ContractCodeBoundToProofActive(se.ActiveConsensusVersion(tx.Self.BlockHeight)) && !codeIsProven(cidz, &tx.StorageProof) {
+	if consensusversion.ContractCodeBoundToProofActive(se.ActiveConsensusVersion(tx.Self.BlockHeight)) && !codeIsProven(cidz, &tx.StorageProof, consensusversion.Version0_22_0Active(se.ActiveConsensusVersion(tx.Self.BlockHeight))) {
 		return TxResult{
 			Success: false,
 			Ret:     "storage proof is not for the contract code",
@@ -334,7 +335,7 @@ func (sp *StorageProof) Verify(electionInfo elections.ElectionResult, sconf syst
 	if err != nil {
 		return false
 	}
-	circuit, err := dids.DeserializeBlsCircuit(sp.Signature, didMembers, cid)
+	circuit, err := dids.DeserializeBlsCircuit(sp.Signature, didMembers, cid, electionInfo.VoteKeys())
 
 	if err != nil {
 		return false
@@ -499,7 +500,7 @@ func (tx *TxUpdateContract) ExecuteTx(se *StateEngine, hasFee bool) UpdateContra
 				Err:     "invalid contract code cid",
 			}
 		}
-		if consensusversion.ContractCodeBoundToProofActive(se.ActiveConsensusVersion(tx.Self.BlockHeight)) && !codeIsProven(cidz, tx.StorageProof) {
+		if consensusversion.ContractCodeBoundToProofActive(se.ActiveConsensusVersion(tx.Self.BlockHeight)) && !codeIsProven(cidz, tx.StorageProof, consensusversion.Version0_22_0Active(se.ActiveConsensusVersion(tx.Self.BlockHeight))) {
 			return UpdateContractResult{
 				Success: false,
 				Err:     "storage proof is not for the contract code",
@@ -711,10 +712,19 @@ func (se *StateEngine) getDagNodeBlocking(c cid.Cid, what string) *dagCbor.Node 
 	}
 }
 
+// postedByMember reports whether the account whose active key signed the
+// operation (Hive checks it) has a seat in members. An election carries the bare
+// account name, a key commitment "hive:" + name.
+func postedByMember(auths []string, members []elections.ElectionMember) bool {
+	return len(auths) > 0 && slices.ContainsFunc(members, func(m elections.ElectionMember) bool {
+		return m.Account == strings.TrimPrefix(auths[0], "hive:")
+	})
+}
+
 func (tx *TxElectionResult) ExecuteTx(se *StateEngine) {
 	// ctx := context.Background()
 	if tx.Epoch == 0 {
-		electionResult := se.electionDb.GetElection(0)
+		electionResult := se.electionOrBlock(0, "genesis election")
 
 		if electionResult == nil {
 			parsedCid, err := cid.Parse(tx.Data)
@@ -756,9 +766,14 @@ func (tx *TxElectionResult) ExecuteTx(se *StateEngine) {
 			return
 		}
 
+		if consensusversion.CommitteePosterActive(se.ActiveConsensusVersion(tx.Self.BlockHeight)) && !postedByMember(tx.Self.RequiredAuths, prevElection.Members) {
+			log.Warn("election ignored: not posted by a member of the electing committee", "epoch", tx.Epoch, "auths", tx.Self.RequiredAuths)
+			return
+		}
+
 		// Ignore duplicate election results from the dedup epoch onwards
 		if se.sconf.ConsensusParams().ElectionDupeFixActive(tx.Epoch) {
-			if existing := se.electionDb.GetElection(tx.Epoch); existing != nil {
+			if existing := se.electionOrBlock(tx.Epoch, "election_result duplicate"); existing != nil {
 				log.Verbose("duplicate election ignored", "epoch", tx.Epoch)
 				return
 			}
@@ -795,7 +810,7 @@ func (tx *TxElectionResult) ExecuteTx(se *StateEngine) {
 
 		parsedCid, _ := cid.Parse(tx.Data)
 
-		blsCircuit, err := dids.DeserializeBlsCircuit(tx.Signature, memberDids, verifyHash)
+		blsCircuit, err := dids.DeserializeBlsCircuit(tx.Signature, memberDids, verifyHash, prevElection.VoteKeys())
 		if err != nil {
 			return
 		}
@@ -1164,6 +1179,14 @@ func (t *TxProposeBlock) ValidateDetailed(se *StateEngine) BlockValidationOutcom
 		// every node. Not the producer's fault.
 		return BlockValidationOutcome{Kind: BlockSkip, Reason: "election lookup failed: " + err.Error()}
 	}
+	// A block is signed by the committee of its slot. When a new election landed
+	// since (an election counts from the block after it), that is the one before.
+	// Only for a committee with vote keys, so older blocks are judged as before.
+	if slot := uint64(t.SignedBlock.Headers.Br[1]); len(elecResult.VoteKeys()) > 0 && slot <= elecResult.BlockHeight {
+		if elecResult, err = se.electionAtHeightOrBlock(slot, "propose_block slot election"); err != nil {
+			return BlockValidationOutcome{Kind: BlockSkip, Reason: "slot election lookup failed: " + err.Error()}
+		}
+	}
 	memberDids := make([]dids.BlsDID, 0)
 	for _, member := range elecResult.Members {
 		memberDids = append(memberDids, dids.BlsDID(member.Key))
@@ -1194,7 +1217,7 @@ func (t *TxProposeBlock) ValidateDetailed(se *StateEngine) BlockValidationOutcom
 		return BlockValidationOutcome{Kind: BlockSkip, Reason: "header hash failed"}
 	}
 
-	circuit, dErr := dids.DeserializeBlsCircuit(t.SignedBlock.Signature, memberDids, *headerCid)
+	circuit, dErr := dids.DeserializeBlsCircuit(t.SignedBlock.Signature, memberDids, *headerCid, elecResult.VoteKeys())
 	if dErr != nil {
 		// Malformed signature bytes — deterministic from the proposal.
 		return BlockValidationOutcome{Kind: BlockInvalid, Reason: "malformed BLS signature"}
@@ -1295,16 +1318,21 @@ func (t *TxProposeBlock) ExecuteTx(se *StateEngine) {
 	}
 	// Fail-stop: a header write that one node drops while its peers keep theirs
 	// changes what later slots read back (the oplog start height), so retry
-	// until it lands. A duplicate slot cannot occur here: the produce_block
-	// handler applies one block per slot.
+	// until it lands. A slot that has its block keeps it; the same post read again
+	// after a restart is no duplicate.
+	filled := false
 	blockingRetry("StoreHeader "+t.Self.TxId, func() error {
 		err := se.vscBlocks.StoreHeader(header)
 		if mongo.IsDuplicateKeyError(err) {
+			filled = true
 			log.Error("block header for an already-filled slot not stored", "id", t.Self.TxId, "slot_height", header.SlotHeight, "err", err)
 			return nil
 		}
 		return err
 	})
+	if filled && consensusversion.Version0_22_0Active(se.ActiveConsensusVersion(t.Self.BlockHeight)) {
+		return
+	}
 
 	se.logMagiBlock(t, &blockContentC, slotInfo.StartHeight, start)
 
@@ -1727,10 +1755,11 @@ func (d *applyDedup) admit(tx *OffchainTransaction) (bool, string) {
 // codeIsProven reports whether the storage proof is for the contract's code:
 // the proof's CID equals the code CID (CONTRACT-CODE-UNBOUND-HALT-1, 0.19.0).
 // The proof's signers hold the bytes they signed, so a call can fetch the code.
-func codeIsProven(code cid.Cid, sp *StorageProof) bool {
+// raw (0.22.0): the code is a raw CID, as PutRaw gives it.
+func codeIsProven(code cid.Cid, sp *StorageProof, raw bool) bool {
 	if sp == nil {
 		return false
 	}
 	proven, err := cid.Decode(sp.Hash)
-	return err == nil && proven.Equals(code)
+	return err == nil && proven.Equals(code) && (!raw || code.Type() == cid.Raw)
 }

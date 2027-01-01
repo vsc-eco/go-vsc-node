@@ -38,8 +38,8 @@ func s5World(t *testing.T, errText string) (*Bot, *mockGraphQL, *mockContractCal
 }
 
 // BOT-DEADLETTER-PURGE-STUCK-1: a map refused for a condition of the moment
-// (the contract paused, the bot short of RC, a reason that cannot be read) is
-// not recorded and keeps its block; any other refusal is recorded as before.
+// (the contract paused, the bot short of RC) is not recorded and keeps its block; any
+// other refusal is recorded, one whose reason cannot be read too.
 func TestS5BTC_APassingRefusalKeepsTheBlock(t *testing.T) {
 	for _, c := range []struct {
 		name, errText string
@@ -48,7 +48,7 @@ func TestS5BTC_APassingRefusalKeepsTheBlock(t *testing.T) {
 	}{
 		{"paused", "init_error: contract is paused", false, true},
 		{"rc not met", "minimum RC requirement is not met. RCs available: 0", false, true},
-		{"unreadable", "", true, true},
+		{"unreadable", "", true, false}, // recorded and tried again
 		{"final", "proof_failed: merkle proof verification failed", false, false},
 	} {
 		bot, gql, _, state, _, failed, blockBytes := s5World(t, c.errText)
@@ -192,6 +192,12 @@ func TestS5BTC_RetriesWaitForRCAndSkipTheUnmappable(t *testing.T) {
 	tx, err := decodeMapTx(in.TxData)
 	require.NoError(t, err)
 	gql.observedTx = map[string]bool{tx.TxID() + ":0": true}
+	st := serveState(bot, nil)
+	st.down = true
+	bot.RetryFailedMaps()
+	all, _ = failed.GetAll(context.Background())
+	assert.Len(t, all, 1, "not known whether the contract holds it: it stays")
+	st.down = false
 	bot.RetryFailedMaps()
 	assert.Equal(t, calls, len(caller.getCalls()), "credited by someone else: no call")
 	all, _ = failed.GetAll(context.Background())

@@ -144,7 +144,11 @@ func (ms *MultiSig) Init() error {
 // returns it. All msgChan mutations go through these helpers so the lock
 // discipline lives in one place.
 func (ms *MultiSig) setMsgChan(txId string) chan *p2pMessage {
-	ch := make(chan *p2pMessage, 16)
+	size := 16
+	if allowed := ms.witnessPeerIDs.Load(); allowed != nil {
+		size = max(size, len(*allowed)) // each of them may answer once
+	}
+	ch := make(chan *p2pMessage, size)
 	ms.msgMu.Lock()
 	ms.msgChan[txId] = ch
 	ms.msgMu.Unlock()
@@ -1277,9 +1281,11 @@ func (ms *MultiSig) waitForSigs(
 					sigRes := signResponse{}
 					err := json.Unmarshal([]byte(msg.Data), &sigRes)
 
-					if err == nil {
-
-						pubKey, err := RecoverPublicKey(sigRes.Sig, txHash)
+					if err != nil {
+						continue
+					}
+					for _, sig := range []string{sigRes.Sig, sigRes.NextSig} {
+						pubKey, err := RecoverPublicKey(sig, txHash)
 						if err != nil {
 							continue
 						}
@@ -1287,9 +1293,10 @@ func (ms *MultiSig) waitForSigs(
 						if idx != -1 {
 							if _, already := signedByPubKey[pubKey]; !already {
 								signedByPubKey[pubKey] = struct{}{}
-								sigs = append(sigs, sigRes.Sig)
+								sigs = append(sigs, sig)
 								signedWeight = signedWeight + uint64(weights[idx])
 							}
+							break // one key per node: a second one would be more than Hive needs
 						}
 					}
 				}
@@ -1353,13 +1360,21 @@ func (ms *MultiSig) waitCheckBh(INTERVAL uint64, blockHeight uint64) error {
 	return nil
 }
 
-func (ms *MultiSig) getSigningKp() *hivego.KeyPair {
-	kp, err := GatewayKeyFromBlsSeed(ms.identity.Get().BlsPrivKeySeed)
+// signResponse signs tx with both of this node's gateway keys. The wallet lists
+// the keys of its last rotation, so until the one after this node's new key was
+// announced only the old key counts; the collector takes the one listed.
+func (ms *MultiSig) signResponse(tx hivego.HiveTransaction, txId string) (signResponse, error) {
+	old, next, err := ms.identity.GatewayKeys()
 	if err != nil {
-		log.Error("failed to decode bls priv seed", "err", err)
-		return nil
+		log.Error("failed to derive the gateway keys", "err", err)
+		return signResponse{}, err
 	}
-	return kp
+	sig, err := tx.Sign(*old, ms.hiveClient.ChainID)
+	if err != nil {
+		return signResponse{}, err
+	}
+	nextSig, err := tx.Sign(*next, ms.hiveClient.ChainID)
+	return signResponse{TxId: txId, Sig: sig, NextSig: nextSig}, err
 }
 
 func (ms *MultiSig) toHiveAssetName(asset string) string {

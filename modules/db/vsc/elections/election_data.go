@@ -1,6 +1,7 @@
 package elections
 
 import (
+	"slices"
 	"vsc-node/lib/dids"
 	"vsc-node/lib/utils"
 
@@ -25,6 +26,16 @@ func (e ElectionData) Node() (*cbornode.Node, error) {
 	}
 
 	return node, nil
+}
+
+// VoteKeys returns the secp256k1 keys with which the members of this committee
+// have to sign their votes too, none for a committee elected before 0.22.0.
+func (e ElectionResult) VoteKeys() dids.VoteKeys {
+	keys := utils.Map(e.Members, func(m ElectionMember) string { return m.GatewayKey })
+	if !slices.ContainsFunc(keys, func(k string) bool { return k != "" }) {
+		return nil
+	}
+	return keys
 }
 
 func (e ElectionData) MemberKeys() []dids.BlsDID {

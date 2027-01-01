@@ -7,12 +7,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
-	"vsc-node/modules/common"
 	libp2p "vsc-node/modules/p2p"
 	"vsc-node/modules/p2p/admission"
 	"weak"
 
-	"github.com/ipfs/go-cid"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/peer"
 	blsu "github.com/protolambda/bls12-381-util"
@@ -209,7 +207,12 @@ func (s p2pSpec) HandleMessage(
 				"member_count", len(electionData.Members),
 				"members", strings.Join(memberAccounts, ","))
 
-			sig, err := signCid(ep.conf, cid)
+			prev := ep.elections.GetElection(signReq.Epoch - 1)
+			if prev == nil {
+				log.Warn("sign_request: electing committee not read; not signing", "from", from.String(), "req_epoch", signReq.Epoch)
+				return nil
+			}
+			sigBytes, err := ep.conf.SignVote(cid, prev.VoteKeys())
 
 			if err != nil {
 				log.Warn("sign_request: sign failed",
@@ -219,9 +222,7 @@ func (s p2pSpec) HandleMessage(
 				return nil
 			}
 
-			sigBytes := sig.Serialize()
-
-			sigStr := base64.URLEncoding.EncodeToString(sigBytes[:])
+			sigStr := base64.URLEncoding.EncodeToString(sigBytes)
 
 			log.Verbose("sign_request: produced signature",
 				"from", from.String(),
@@ -251,6 +252,10 @@ func (s p2pSpec) HandleMessage(
 			var signResp signResponse
 			err := json.Unmarshal([]byte(msg.Data), &signResp)
 			if err != nil {
+				return nil
+			}
+
+			if _, member, known := ep.memberPeers.Lookup(from); known && !member {
 				return nil
 			}
 
@@ -381,31 +386,6 @@ func (s p2pSpec) SerializeMessage(msg p2pMessage) []byte {
 // Topic implements libp2p.PubSubServiceParams.
 func (p2pSpec) Topic() string {
 	return "/election-proposal/v1"
-}
-
-func signCid(conf common.IdentityConfig, cid cid.Cid) (blsu.Signature, error) {
-	blsPrivKey := blsu.SecretKey{}
-	var arr [32]byte
-	blsPrivSeedHex := conf.Get().BlsPrivKeySeed
-	blsPrivSeed, err := hex.DecodeString(blsPrivSeedHex)
-	if err != nil {
-		return blsu.Signature{}, fmt.Errorf("failed to decode bls priv seed: %w", err)
-	}
-	if len(blsPrivSeed) != 32 {
-		return blsu.Signature{}, fmt.Errorf("bls priv seed must be 32 bytes")
-	}
-
-	copy(arr[:], blsPrivSeed)
-	if err = blsPrivKey.Deserialize(&arr); err != nil {
-		return blsu.Signature{}, fmt.Errorf("failed to deserialize bls priv key: %w", err)
-	}
-
-	sig := blsu.Sign(&blsPrivKey, cid.Bytes())
-	if sig == nil {
-		return blsu.Signature{}, fmt.Errorf("signing failed")
-	}
-
-	return *sig, nil
 }
 
 var (

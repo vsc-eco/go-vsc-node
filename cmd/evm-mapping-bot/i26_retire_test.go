@@ -45,6 +45,7 @@ func i26World(t *testing.T) (*fakeL2, *l2Submitter, vaultView, func() int) {
 	// Gen 1's MagiDeposit is attested (I-28), as on any running bridge: the
 	// rotation pass's attestation step then reads only this and needs no L1.
 	l2.set("vsc1bridge", depositAttestedKey(1), "12061029")
+	l2.set("vsc1bridge", depositV2AttestedKey(1), "12061029")
 	view := vaultView{Registry: true, Gens: []vaultGen{
 		{Gen: 0, Status: btcvault.VaultStatusInactive, Address: rotAddr(1)},
 		{Gen: 1, Status: btcvault.VaultStatusActive, Address: rotAddr(2)},

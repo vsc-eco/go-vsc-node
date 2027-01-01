@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -45,7 +44,6 @@ import (
 	"github.com/chebyrash/promise"
 	"github.com/ipfs/go-cid"
 	"github.com/multiformats/go-multicodec"
-	blsu "github.com/protolambda/bls12-381-util"
 	"github.com/vsc-eco/hivego"
 )
 
@@ -609,7 +607,7 @@ func (bp *BlockProducer) ProduceBlock(bh uint64) {
 		return
 	}
 
-	circuit, err := dids.NewBlsCircuitGenerator(electionResult.MemberKeys()).Generate(*cid)
+	circuit, err := dids.NewBlsCircuitGenerator(electionResult.MemberKeys()).WithVoteKeys(electionResult.VoteKeys()).Generate(*cid)
 
 	go func() {
 		// 4 ms
@@ -751,20 +749,10 @@ func (bp *BlockProducer) HandleBlockMsg(msg p2pMessage) (string, error) {
 		return "", errors.New("invalid producer")
 	}
 
-	blsPrivKey := blsu.SecretKey{}
-	var arr [32]byte
-	blsPrivSeedHex := bp.config.Get().BlsPrivKeySeed
-	blsPrivSeed, err := hex.DecodeString(blsPrivSeedHex)
+	// The slot's committee: the producer collects with it, the chain checks with it.
+	election, err := bp.electionsDb.GetElectionByHeight(msg.SlotHeight)
 	if err != nil {
-		return "", fmt.Errorf("failed to decode bls priv seed: %w", err)
-	}
-	if len(blsPrivSeed) != 32 {
-		return "", fmt.Errorf("bls priv seed must be 32 bytes")
-	}
-
-	copy(arr[:], blsPrivSeed)
-	if err = blsPrivKey.Deserialize(&arr); err != nil {
-		return "", fmt.Errorf("failed to deserialize bls priv key: %w", err)
+		return "", fmt.Errorf("election at slot %d: %w", msg.SlotHeight, err)
 	}
 
 	// Producer receiving its own message: use cached CID, skip GenerateBlock
@@ -772,9 +760,8 @@ func (bp *BlockProducer) HandleBlockMsg(msg p2pMessage) (string, error) {
 	signing := bp.blockSigning
 	bp.sigMu.RUnlock()
 	if producer == bp.config.Get().HiveUsername && signing != nil {
-		sig := blsu.Sign(&blsPrivKey, signing.cid.Bytes())
-		sigBytes := sig.Serialize()
-		return base64.RawURLEncoding.EncodeToString(sigBytes[:]), nil
+		vote, err := bp.config.SignVote(signing.cid, election.VoteKeys())
+		return base64.RawURLEncoding.EncodeToString(vote), err
 	}
 
 	// Remote signer: validate transactions exist locally
@@ -916,11 +903,8 @@ func (bp *BlockProducer) HandleBlockMsg(msg p2pMessage) (string, error) {
 	}
 
 	// CIDs match — sign
-	sig := blsu.Sign(&blsPrivKey, localCid.Bytes())
-	sigBytes := sig.Serialize()
-	sigStr := base64.RawURLEncoding.EncodeToString(sigBytes[:])
-
-	return sigStr, nil
+	vote, err := bp.config.SignVote(*localCid, election.VoteKeys())
+	return base64.RawURLEncoding.EncodeToString(vote), err
 }
 
 // Busy reports whether this node is collecting signatures for, or broadcasting,

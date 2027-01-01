@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -83,7 +85,15 @@ func (b *Bot) HandleUnmap() {
 				continue
 			}
 			b.L.Debug("request to be sent", "txId", tx.TxId, "rawTx", tx.RawTx)
-			if err := b.postTxWithRetry(tx.RawTx, 3); err != nil {
+			err := b.postTxWithRetry(tx.RawTx, 3)
+			if err != nil {
+				// Refused because somebody else posted it, and it is mined and spent on
+				// already: it only has to be settled.
+				if d, derr := b.Chain.Client.GetTxDetails(tx.TxId); derr == nil && d.Confirmed {
+					err = nil
+				}
+			}
+			if err != nil {
 				notePostFailed(tx.TxId)
 				noteInputsMissing(tx.TxId, err)
 				b.L.Warn("transaction failed to post after retries; next attempt in "+postRetryInterval.String(), "err", err, "txId", tx.TxId)
@@ -129,12 +139,23 @@ func (b *Bot) HandleConfirmations() {
 		return
 	}
 
+	// The Bitcoin source has a
+	// limit. A payout can only settle when the contract has a new block, so that, another
+	// number of posted payouts or a pass that left something to do starts a look; else
+	// every 15 minutes, or three after a question without an answer.
+	look := fmt.Sprint(lastContractHeightStr, "/", len(sentTxs))
+	if look == b.confirmLook && time.Since(b.confirmLookAt) < 15*time.Minute {
+		return
+	}
+	b.confirmLook, b.confirmLookAt = look, time.Now()
+
 	// A spend mined below the contract's prune floor can never be proven: its header
 	// is gone, so confirmSpend fails on every cycle and burns RC until the 7-day
 	// cleanup drops the tx. Skip it with one warning.
 	pruneFloor, pruneFloorSet, err := b.gql().FetchPruneFloor(ctx)
 	if err != nil {
 		b.L.Warn("skipping confirmSpend pass: contract prune floor unreadable", "error", err)
+		b.confirmLook = ""
 		return
 	}
 
@@ -142,6 +163,7 @@ func (b *Bot) HandleConfirmations() {
 	pending, err := b.gql().FetchTxSpends(ctx)
 	if err != nil {
 		b.L.Warn("skipping confirmSpend pass: pending spends unreadable", "error", err)
+		b.confirmLook = ""
 		return
 	}
 
@@ -151,9 +173,13 @@ func (b *Bot) HandleConfirmations() {
 		details, err := b.Chain.Client.GetTxDetails(txId)
 		if err != nil {
 			b.L.Debug("failed to check tx details", "txId", txId, "error", err)
+			b.confirmLookAt = time.Now().Add(-12 * time.Minute) // no answer: looked at again in three minutes
 			continue
 		}
 		if !details.Confirmed {
+			if _, open := pending[txId]; open {
+				b.postAgain(&dbTx)
+			}
 			continue
 		}
 
@@ -181,9 +207,18 @@ func (b *Bot) HandleConfirmations() {
 			abandoned, aerr := b.gql().FetchAbandonedSweep(ctx, txId)
 			if aerr != nil {
 				b.L.Warn("cannot read the contract's abandoned-sweep record; retrying next pass", "txId", txId, "error", aerr)
+				b.confirmLook = ""
+				continue
+			}
+			if !abandoned && !b.goneOnce[txId] {
+				// An answer can be older than the payout.
+				// Two passes in a row have to miss it.
+				note(&b.goneOnce, txId, true)
+				b.confirmLook = ""
 				continue
 			}
 			if !abandoned {
+				delete(b.goneOnce, txId)
 				b.L.Info("spend already settled in the contract; marking it confirmed", "txId", txId)
 				if err := b.stateDB().MarkTransactionConfirmed(ctx, txId); err != nil {
 					b.L.Warn("failed to mark tx confirmed in DB", "txId", txId, "error", err)
@@ -191,6 +226,8 @@ func (b *Bot) HandleConfirmations() {
 				continue
 			}
 			b.L.Info("an abandoned sweep confirmed after all; settling it", "txId", txId)
+		} else {
+			delete(b.goneOnce, txId)
 		}
 
 		if pruneFloorSet && details.BlockHeight < pruneFloor {
@@ -206,12 +243,30 @@ func (b *Bot) HandleConfirmations() {
 		payload, err := b.buildConfirmSpendPayload(ctx, dbTx, details)
 		if err != nil {
 			b.L.Warn("failed to build confirmSpend payload", "txId", txId, "error", err)
+			b.confirmLook = ""
 			continue
 		}
 
+		// One the chain refused is not sent on every
+		// pass. It is tried again when a dry run takes it, and every six hours anyway.
+		if at, refused := b.confirmRefused[txId]; refused && time.Since(at) < 6*time.Hour {
+			sim, serr := b.gql().SimulateContractCall(ctx, b.botEthDID.String(), b.BotConfig.ContractId(), "confirmSpend", string(payload), simulateRcCap)
+			if serr != nil || !sim.Success {
+				b.L.Warn("a refused confirmSpend is still refused in a dry run; not sent", "txId", txId, "reason", sim.ErrMsg, "error", serr)
+				continue
+			}
+		}
 		if _, err := b.callWithRetry(ctx, payload, "confirmSpend", broadcastRetryAttempts); err != nil {
 			b.L.Warn("confirmSpend failed", "txId", txId, "error", err)
+			b.confirmLook = ""
+			if errors.Is(err, ErrTxFailed) {
+				note(&b.confirmRefused, txId, time.Now())
+			}
 			continue
+		}
+		if _, refused := b.confirmRefused[txId]; refused {
+			b.clearFailed(ctx, "confirmSpend", payload)
+			delete(b.confirmRefused, txId)
 		}
 
 		if err := b.stateDB().MarkTransactionConfirmed(ctx, txId); err != nil {
@@ -221,6 +276,32 @@ func (b *Bot) HandleConfirmations() {
 
 		b.L.Info("tx confirmed and confirmSpend called", "txId", txId)
 	}
+}
+
+func note[V any](m *map[string]V, k string, v V) {
+	if *m == nil {
+		*m = map[string]V{}
+	}
+	(*m)[k] = v
+}
+
+// postAgain offers a posted payout that is not mined to the network once more, every hour
+// (Bitcoin nodes drop a low-fee one after a while; the EVM bot does the same).
+// An answer that it is known already is the normal case.
+func (b *Bot) postAgain(tx *database.Transaction) {
+	at, seen := b.postedAgain[tx.TxID]
+	if seen && time.Since(at) < time.Hour {
+		return
+	}
+	note(&b.postedAgain, tx.TxID, time.Now())
+	if !seen {
+		return
+	}
+	pair, err := attachSignatures(tx)
+	if err == nil {
+		err = b.postTxWithRetry(pair.RawTx, 1)
+	}
+	b.L.Info("a payout is posted but not mined; offered to the network again", "txId", tx.TxID, "err", err)
 }
 
 // buildConfirmSpendPayload constructs the JSON-encoded ConfirmSpendParams for a confirmed BTC tx.
@@ -241,6 +322,10 @@ func (b *Bot) buildConfirmSpendPayload(
 		return nil, fmt.Errorf("failed to deserialize block: %w", err)
 	}
 
+	// Before the proof, which needs a place inside the block.
+	if int(details.TxIndex) >= len(msgBlock.Transactions) {
+		return nil, fmt.Errorf("confirmSpend: tx index %d out of range (%d txs in block)", details.TxIndex, len(msgBlock.Transactions))
+	}
 	merkleProofHex, err := generateMerkleProof(&msgBlock, int(details.TxIndex))
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate merkle proof: %w", err)
@@ -259,9 +344,6 @@ func (b *Bot) buildConfirmSpendPayload(
 	// come from the confirmed tx the Merkle proof above covers
 	// (msgBlock.Transactions[details.TxIndex]) - the same tx as dbTx.RawTx, proof-bound to
 	// this block position, and already deserialized and validated here.
-	if int(details.TxIndex) >= len(msgBlock.Transactions) {
-		return nil, fmt.Errorf("confirmSpend: tx index %d out of range (%d txs in block)", details.TxIndex, len(msgBlock.Transactions))
-	}
 	indices := confirmSpendOutputVouts(msgBlock.Transactions[details.TxIndex])
 
 	params := ConfirmSpendParams{
@@ -341,6 +423,13 @@ func (b *Bot) ProcessTxSpends(
 			b.L.Debug("tx spend already processed, skipping", "txId", txId)
 			continue
 		}
+		// A row names inputs of its own transaction only.
+		var tx wire.MsgTx
+		if err := tx.Deserialize(bytes.NewReader(signingData.Tx)); err != nil || slices.ContainsFunc(signingData.UnsignedSigHashes,
+			func(h contractinterface.UnsignedSigHash) bool { return int(h.Index) >= len(tx.TxIn) }) {
+			b.L.Error("a withdrawal's record does not fit its transaction; not stored, read again next pass", "txId", txId, "err", err)
+			continue
+		}
 
 		err = b.stateDB().AddPendingTransaction(ctx, txId, signingData.Tx, signingData.UnsignedSigHashes)
 		if err == database.ErrTxExists {
@@ -394,9 +483,14 @@ func (b *Bot) CheckSignagures(
 
 func attachSignatures(signedData *database.Transaction) (*TxRawIdPair, error) {
 	var tx wire.MsgTx
-	tx.Deserialize(bytes.NewReader(signedData.RawTx))
+	if err := tx.Deserialize(bytes.NewReader(signedData.RawTx)); err != nil {
+		return nil, fmt.Errorf("%s: %w", signedData.TxID, err)
+	}
 
 	for _, inputData := range signedData.Signatures {
+		if inputData.Index >= uint64(min(len(tx.TxIn), len(signedData.Signatures))) {
+			return nil, fmt.Errorf("%s has no input %d", signedData.TxID, inputData.Index)
+		}
 		sig := signedData.Signatures[inputData.Index].Signature
 		signature := make([]byte, len(sig)+1)
 		copy(signature, sig)

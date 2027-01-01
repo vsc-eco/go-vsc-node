@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"vsc-node/cmd/mapping-bot/database"
 	"vsc-node/modules/common/params"
 
 	"github.com/btcsuite/btcd/wire"
@@ -107,8 +108,16 @@ func (b *Bot) HandleMap(
 	// deposit tx, so a deposit inside a large Bitcoin tx (an exchange's batched
 	// withdrawal) can never be mapped. Holding its block would stall every later
 	// deposit behind it; it is recorded for the operator instead.
+	//
+	// While a block is held for one deposit, one that was refused for
+	// good is not sent again; and a map the bot cannot pay
+	// just now, though it could an ordinary one, waits on record (RetryFailedMaps), not
+	// in front of everybody else's deposits.
 	retryBlock := false
 	for i, tx := range jsonMessages {
+		if b.mapDone[string(tx)] {
+			continue
+		}
 		// MAP-SIZE-1: a map over the node's contract-payload cap even in the compact
 		// form fails on chain; record it for the operator, as an oversize L2 tx, and
 		// do not hold the block or spend RC on it.
@@ -116,22 +125,30 @@ func (b *Bot) HandleMap(
 			btcTxId := txIDFromTxData(foundTxs[i].TxData)
 			b.L.Error("deposit tx is too large for a map call even without its witness; recorded for the operator",
 				"btcTxId", btcTxId, "blockHeight", blockHeight, "payloadBytes", n, "limit", params.MAX_CONTRACT_PAYLOAD_SIZE)
-			b.recordFailedTx(ctx, "map-too-large-"+btcTxId, "map", tx)
+			b.recordFailedTx(ctx, database.MapTooLarge+btcTxId, "map", tx)
 			continue
 		}
 		b.proveSenderBeforeMap(ctx, foundTxs[i])
 		if _, err := b.callWithRetry(ctx, tx, "map", broadcastRetryAttempts); err == nil {
-			b.recordDeposits(ctx, foundTxs[i].Instructions)
-			b.watchRefunds(foundTxs[i].Instructions)
+			b.mapped(ctx, foundTxs[i])
 		} else {
 			b.L.Error("map call failed", "err", err)
 			switch {
 			case errors.Is(err, ErrTxFailed):
+				if b.mapDone == nil {
+					b.mapDone = map[string]bool{}
+				}
+				b.mapDone[string(tx)] = true
+			case errors.Is(err, errRcShortForMap):
+				if rerr := b.failedTxDB().RecordFailed(ctx, database.MapWaits+txIDFromTxData(foundTxs[i].TxData), "map", tx); rerr != nil {
+					b.L.Error("could not put a waiting map on record; block kept for retry", "err", rerr)
+					retryBlock = true
+				}
 			case isTooBigForPool(err):
 				btcTxId := txIDFromTxData(foundTxs[i].TxData)
 				b.L.Error("deposit tx is too large for a map call and cannot be credited; recorded for the operator",
 					"btcTxId", btcTxId, "blockHeight", blockHeight, "error", err)
-				b.recordFailedTx(ctx, "map-too-large-"+btcTxId, "map", tx)
+				b.recordFailedTx(ctx, database.MapTooLarge+btcTxId, "map", tx)
 			default:
 				retryBlock = true
 			}
@@ -153,6 +170,7 @@ func (b *Bot) HandleMap(
 	}
 
 	b.setLastBlock(blockHeight)
+	b.mapDone = nil
 	// After the cursor moved, on its own budget: the senders of swap deposits
 	// mapped without one (prove_sender.go), then refunds to Bitcoin addresses go
 	// back on Bitcoin (send_home.go).
@@ -161,19 +179,23 @@ func (b *Bot) HandleMap(
 	return true
 }
 
+// historyLook marks the context of a look through an address's history.
+type historyLook struct{}
+
 // HandleExistingTxs checks for existing txs for newly registered addresses.
 // This is a best-effort scan — the main loop's block-by-block processing
 // is the primary detection mechanism. The lookback window is chain-specific
-// (b.Chain.HistoricalTxLookback), sized to roughly one week of chain time.
-func (b *Bot) HandleExistingTxs(chainAddress string) {
+// (b.Chain.HistoricalTxLookback). looked: everything could be read.
+func (b *Bot) HandleExistingTxs(chainAddress string) (looked bool) {
 	b.L.Debug("checking existing txs for new address", "address", chainAddress)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	look := context.WithValue(context.Background(), historyLook{}, true)
+	ctx, cancel := context.WithTimeout(look, 5*time.Minute)
 	defer cancel()
 
 	tipHeight, err := b.Chain.Client.GetTipHeight()
 	if err != nil {
 		b.L.Error("failed to fetch chain tip height for historical tx scan", "err", err)
-		return
+		return false
 	}
 	lookback := b.Chain.HistoricalTxLookback
 	var minHeight uint64
@@ -184,8 +206,9 @@ func (b *Bot) HandleExistingTxs(chainAddress string) {
 	entries, err := b.Chain.Client.GetAddressTxs(chainAddress)
 	if err != nil {
 		b.L.Error("failed to fetch address tx history", "address", chainAddress, "err", err)
-		return
+		return false
 	}
+	looked = true
 	if len(entries) == 0 {
 		return
 	}
@@ -231,6 +254,7 @@ func (b *Bot) HandleExistingTxs(chainAddress string) {
 		details, err := b.Chain.Client.GetTxDetails(entry.TxID)
 		if err != nil {
 			b.L.Warn("failed to fetch tx confirmation details", "txid", entry.TxID, "err", err)
+			looked = false
 			continue
 		}
 		if !details.Confirmed || details.BlockHash == "" {
@@ -246,6 +270,8 @@ func (b *Bot) HandleExistingTxs(chainAddress string) {
 	}
 
 	for blockHash, wantedTxIDs := range blockTxIDs {
+		ctx, cancel := context.WithTimeout(look, 5*time.Minute) // each block its own
+		defer cancel()
 		var blockHeight uint64
 		for _, h := range wantedTxIDs {
 			blockHeight = h
@@ -266,11 +292,13 @@ func (b *Bot) HandleExistingTxs(chainAddress string) {
 		blockBytes, err := b.Chain.Client.GetRawBlock(blockHash)
 		if err != nil {
 			b.L.Warn("failed to fetch raw block for historical tx scan", "blockHash", blockHash, "err", err)
+			looked = false
 			continue
 		}
 		foundTxs, err := b.ParseBlock(ctx, blockBytes, blockHeight)
 		if err != nil {
 			b.L.Warn("failed to parse historical block", "blockHash", blockHash, "height", blockHeight, "err", err)
+			looked = false
 			continue
 		}
 
@@ -286,16 +314,29 @@ func (b *Bot) HandleExistingTxs(chainAddress string) {
 				b.L.Warn("could not marshal historical transaction", "err", err)
 				continue
 			}
-			b.proveSenderBeforeMap(ctx, tx)
-			if _, err := b.callWithRetry(ctx, json.RawMessage(jsonBytes), "map", broadcastRetryAttempts); err != nil {
+			err = errors.New(errContractPausedText)
+			if paused, _ := b.gql().FetchPaused(ctx); !paused { // in a pause a map is refused and paid for: it waits on record
+				b.proveSenderBeforeMap(ctx, tx)
+				_, err = b.callWithRetry(ctx, json.RawMessage(jsonBytes), "map", broadcastRetryAttempts)
+			}
+			if err != nil {
 				b.L.Error("historical map call failed", "err", err)
+				if !errors.Is(err, ErrTxFailed) { // no block brings it again, so it waits on record
+					id := database.MapWaits + txID
+					if isTooBigForPool(err) {
+						id = database.MapTooLarge + txID
+					}
+					rctx, rcancel := context.WithTimeout(context.Background(), 30*time.Second)
+					_ = b.recordFailedTx(rctx, id, "map", jsonBytes)
+					rcancel()
+				}
 			} else {
-				b.recordDeposits(ctx, tx.Instructions)
-				b.watchRefunds(tx.Instructions)
+				b.mapped(ctx, tx)
 			}
 		}
 	}
 	b.sendHomeRefunds(context.Background())
+	return looked
 }
 
 func txIDFromRawTxHex(rawTxHex string) string {

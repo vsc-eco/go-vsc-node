@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"math/big"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -334,11 +335,18 @@ type Member = BlsDID
 // helper struct that allows you to gen a BLS circuit
 type BlsCircuitGenerator struct {
 	members []Member
+	votes   VoteKeys
 }
 
 // create a new BLS circuit generator
 func NewBlsCircuitGenerator(members []Member) *BlsCircuitGenerator {
-	return &BlsCircuitGenerator{members}
+	return &BlsCircuitGenerator{members: members}
+}
+
+// WithVoteKeys makes the circuit carry the members' secp256k1 signatures too.
+func (bcg *BlsCircuitGenerator) WithVoteKeys(votes VoteKeys) *BlsCircuitGenerator {
+	bcg.votes = votes
+	return bcg
 }
 
 // gen a partial BLS circuit
@@ -347,6 +355,7 @@ func (bcg BlsCircuitGenerator) Generate(msg cid.Cid) (PartialBlsCircuit, error) 
 	if err != nil {
 		return nil, err
 	}
+	circuit.votes = bcg.votes
 
 	return &partialBlsCircuit{
 		circuit: circuit,
@@ -523,6 +532,10 @@ type BlsCircuit struct {
 
 	//External input variable
 	keyset []BlsDID
+	votes  VoteKeys
+
+	// secp256k1 signatures by seat (vote.go)
+	secpSigs map[int][]byte
 
 	//Construction variable
 	mutex     sync.Mutex
@@ -547,13 +560,15 @@ func newBlsCircuit(msg *cid.Cid, keyset []BlsDID) (*BlsCircuit, error) {
 		msg:    msg,
 		keyset: keyset,
 		// pre-alloc based on size we know it must be
-		sigs: make(map[BlsDID]*BlsSig, len(keyset)),
+		sigs:     make(map[BlsDID]*BlsSig, len(keyset)),
+		secpSigs: make(map[int][]byte),
 	}, nil
 }
 
 // internally adds a new sig and pub key to the circuit after verification
 func (b *BlsCircuit) add(member Member, sig string) (bool, error) {
-	sigBytes, err := base64.RawURLEncoding.DecodeString(sig)
+	// Some senders pad. A 96 byte signature needs no padding, a vote with both does.
+	sigBytes, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(sig, "="))
 	if err != nil {
 		return false, fmt.Errorf("failed to decode signature: %w", err)
 	}
@@ -562,31 +577,17 @@ func (b *BlsCircuit) add(member Member, sig string) (bool, error) {
 }
 
 func (b *BlsCircuit) addRaw(DID BlsDID, sigBytes []byte) (bool, error) {
-	pubKey := DID.Identifier()
-	// review2 MEDIUM #101: reject a malformed DID instead of nil→bls.Verify.
-	if pubKey == nil {
-		return false, fmt.Errorf("invalid DID: %s", DID.String())
-	}
-
-	if len(sigBytes) != 96 {
-		return false, fmt.Errorf("invalid signature length for DID %s: got %d, want 96", DID.String(), len(sigBytes))
-	}
-	// decompress the sig
-	signature := new(BlsSig)
-	if signature.Deserialize((*[96]byte)(sigBytes)) != nil {
-		return false, fmt.Errorf("failed to uncompress signature for DID: %s", DID.String())
-	}
-
-	// verify the sig using the pub key and the CID bytes (message)
-	verified := bls.Verify(pubKey, b.msg.Bytes(), signature)
-	if !verified {
-		return false, nil
+	seat := slices.Index(b.keyset, DID)
+	signature, err := VerifyVote(DID, seat, b.votes, *b.msg, sigBytes)
+	if err != nil || signature == nil {
+		return false, err
 	}
 
 	// store the sig — check finalized under the lock to close the TOCTOU window
 	b.mutex.Lock()
 	if !b.finalized.Load() {
 		b.sigs[DID] = signature
+		b.secpSigs[seat] = slices.Clone(sigBytes[blsSigSize:])
 	}
 	b.mutex.Unlock()
 
@@ -621,7 +622,7 @@ func (b *BlsCircuit) aggregateSignaturesFrom(sigs map[BlsDID]*BlsSig) error {
 	b.bitVector = big.NewInt(0)
 
 	for idx, did := range b.keyset {
-		if sig, ok := sigs[did]; ok {
+		if sig, ok := sigs[did]; ok && (len(b.votes) == 0 || len(b.secpSigs[idx]) > 0) {
 			sigSlice = append(sigSlice, sig)
 			b.bitVector.SetBit(b.bitVector, idx, 1)
 		}
@@ -643,7 +644,15 @@ func (b *BlsCircuit) AggregatedSignature() (string, error) {
 		return "", fmt.Errorf("aggregated signature not generated")
 	}
 	aggSigBytes := b.aggSigs.Serialize()
-	aggSigEncoded := base64.RawURLEncoding.EncodeToString(aggSigBytes[:])
+	out := aggSigBytes[:]
+	if len(b.votes) > 0 {
+		for idx := range b.keyset {
+			if b.bitVector.Bit(idx) == 1 {
+				out = append(out, b.secpSigs[idx]...)
+			}
+		}
+	}
+	aggSigEncoded := base64.RawURLEncoding.EncodeToString(out)
 	return aggSigEncoded, nil
 }
 
@@ -712,7 +721,10 @@ func (b *BlsCircuit) Serialize() (*SerializedCircuit, error) {
 }
 
 // reconstructs the aggregate DID from serialized data and keyset
-func DeserializeBlsCircuit(serialized SerializedCircuit, keyset []BlsDID, msg cid.Cid) (*BlsCircuit, error) {
+//
+// votes are the committee's secp256k1 keys: with them the signature carries one
+// secp256k1 signature per signer behind the aggregate, without them none.
+func DeserializeBlsCircuit(serialized SerializedCircuit, keyset []BlsDID, msg cid.Cid, votes ...VoteKeys) (*BlsCircuit, error) {
 	// unmarshal the JSON data
 
 	// decode the bit vector
@@ -731,22 +743,33 @@ func DeserializeBlsCircuit(serialized SerializedCircuit, keyset []BlsDID, msg ci
 		return nil, err
 	}
 
-	if len(sigBytes) != 96 {
-		return nil, fmt.Errorf("invalid signature length: got %d, want 96", len(sigBytes))
+	circuit := &BlsCircuit{bitVector: bitset, keyset: keyset, msg: &msg, secpSigs: make(map[int][]byte)}
+	if len(votes) > 0 {
+		circuit.votes = votes[0]
+	}
+	want := blsSigSize
+	if len(circuit.votes) > 0 {
+		for idx := range keyset {
+			if bitset.Bit(idx) == 1 {
+				if len(sigBytes) >= want+gatewayPoPSigSize {
+					circuit.secpSigs[idx] = sigBytes[want : want+gatewayPoPSigSize]
+				}
+				want += gatewayPoPSigSize
+			}
+		}
+	}
+	if len(sigBytes) != want {
+		return nil, fmt.Errorf("invalid signature length: got %d, want %d", len(sigBytes), want)
 	}
 	signature := new(BlsSig)
-	err = signature.Deserialize((*[96]byte)(sigBytes))
+	err = signature.Deserialize((*[blsSigSize]byte)(sigBytes[:blsSigSize]))
 	if err != nil {
 		return nil, fmt.Errorf("failed to uncompress signatures")
 	}
+	circuit.aggSigs = signature
 
 	// return the aggregate DID
-	return &BlsCircuit{
-		aggSigs:   signature,
-		bitVector: bitset,
-		keyset:    keyset,
-		msg:       &msg,
-	}, nil
+	return circuit, nil
 }
 
 // verifies the correctness of the BLS circuit by comparing the aggregate signature with the dynamically aggregated pub keys
@@ -843,6 +866,14 @@ func (b *BlsCircuit) Verify() (bool, []BlsDID, error) {
 	// verify the aggregated sig
 	verified := bls.Verify(pubKey, b.msg.Bytes(), b.aggSigs)
 	// verified := b.aggSigs.FastAggregateVerify(true, includedPubKeys, b.msg.Bytes(), nil)
+
+	if verified && len(b.votes) > 0 {
+		for idx := range b.keyset {
+			if b.bitVector.Bit(idx) == 1 && !secpVoteValid(b.votes.key(idx), *b.msg, b.secpSigs[idx]) {
+				return false, nil, fmt.Errorf("no valid secp256k1 signature of member %d", idx)
+			}
+		}
+	}
 
 	return verified, includedDIDs, nil
 }

@@ -84,6 +84,7 @@ func capProducer(t *testing.T, consensus uint64, pool int) *BlockProducer {
 		TxDb:        txDb,
 		rcSystem:    rcSystem.New(rcs, ledgerSystem.New(balanceDb, ledgerRecs, claims, actions, sconf), 10_000),
 		nonceDb:     nonceDb,
+		electionsDb: electionDb,
 	}
 	bp.bh.Store(capSlot)
 	return bp

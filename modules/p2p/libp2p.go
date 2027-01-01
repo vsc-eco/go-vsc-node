@@ -33,6 +33,8 @@ import (
 	"github.com/libp2p/go-libp2p/p2p/host/autorelay"
 	rhost "github.com/libp2p/go-libp2p/p2p/host/routed"
 	"github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/relay"
+	quic "github.com/libp2p/go-libp2p/p2p/transport/quic"
+	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
 	multiaddr "github.com/multiformats/go-multiaddr"
 	"github.com/robfig/cron/v3"
 
@@ -280,6 +282,10 @@ func (p2pServer *P2PServer) Init() error {
 			fmt.Sprint("/ip6/::/udp/", port, "/quic-v1"),
 			fmt.Sprint("/ip6/::/tcp/", port),
 		),
+		// Only what this node listens on. Without these the library also dials WebRTC,
+		// WebTransport and WebSocket addresses, which have no use here.
+		libp2p.Transport(tcp.NewTCPTransport),
+		libp2p.Transport(quic.NewTransport),
 		libp2p.Identity(key),
 		libp2p.EnableNATService(),
 		// Pentest finding N-M3: relay.WithInfiniteLimits() removed.

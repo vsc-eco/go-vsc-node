@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -441,6 +443,98 @@ func (b *Bot) reportNotOwner(contractId, action string) {
 		"a rotation stalls half-drained and the committee's consensus bond stays locked.")
 }
 
+// reserveForSweeps (sats) is what a key change needs of the fee reserve, which has no income
+// of its own: on 13 November 43 coins took 11,822 sats, at 2 to 3 sat/vB.
+const reserveForSweeps = 25_000
+
+// redriveStuck has the contract raise the fee of a sweep or withdrawal that Bitcoin has
+// not mined yet. The contract's own
+// staleness gate is the final arbiter, so an early call is simply refused, and it pays the
+// higher fee only from what its reserve does not need for sweeps in flight. Those of the
+// next key change come out of the same reserve, so for withdrawals reserveForSweeps stays.
+func (b *Bot) redriveStuck(ctx context.Context, contractId string) {
+	spends, err := b.gql().FetchTxSpends(ctx)
+	if err != nil {
+		b.L.Debug("vault rotation: cannot read pending spends for stuck-payment detection", "error", err)
+		return
+	}
+	pending := make([]string, 0, len(spends))
+	for txId := range spends {
+		pending = append(pending, txId)
+	}
+	if len(pending) == 0 {
+		noteSweepsInFlight(nil, 0)
+		return
+	}
+	h, err := b.FetchContractHeight(ctx)
+	var signed, sweeps []string
+	if err == nil {
+		signed, err = b.signedSweeps(ctx, pending)
+	}
+	if err == nil {
+		sweeps, err = b.InFlightSweepTxIds(ctx, pending)
+	}
+	if err != nil {
+		b.L.Debug("vault rotation: cannot read the contract height or signed payments for stuck-payment detection", "error", err)
+		return
+	}
+	stale := noteSweepsInFlight(signed, h)
+	// Sweeps first: they hold up everybody, a withdrawal one person.
+	sort.SliceStable(stale, func(i, j int) bool {
+		return slices.Contains(sweeps, stale[i]) && !slices.Contains(sweeps, stale[j])
+	})
+	for _, txId := range stale {
+		if b.redriveHeldBack(ctx, txId) {
+			continue
+		}
+		// Only the group's newest member may be re-driven. The contract accepts a
+		// re-drive of any member whose own build is stale and out-bids the group's
+		// highest fee every time, so re-driving the replaced original again each
+		// cycle would escalate the fee up to the member cap (BOT-REDRIVE-2).
+		if superseded, gerr := b.sweepSuperseded(ctx, txId); gerr != nil || superseded {
+			if gerr != nil {
+				b.L.Debug("vault rotation: cannot read the payment's spend group; not re-driving this cycle", "txId", txId, "error", gerr)
+			}
+			continue
+		}
+		// One Bitcoin already confirmed only waits for its confirmSpend; a
+		// re-drive can never confirm (its inputs are spent) and only burns TSS
+		// signatures and RC. A txid Bitcoin does not know reads as unconfirmed.
+		if mined, cerr := b.Chain.Client.GetTxStatus(txId); cerr != nil || mined {
+			if cerr != nil {
+				b.L.Debug("vault rotation: cannot read the payment's Bitcoin status; not re-driving this cycle", "txId", txId, "error", cerr)
+			}
+			continue
+		}
+		// Withdrawals have their own clock, so that many of them never hold up a key change.
+		op := contractId
+		if !slices.Contains(sweeps, txId) {
+			op += "/withdrawal"
+		}
+		if !mayIssueVaultOp(op) {
+			continue
+		}
+		if op != contractId {
+			left, rate, _, ferr := b.FetchFeeSupply(ctx)
+			// What the raise costs at most (HandleRedriveUnmap): the rate, or 2 sat/vB above the last
+			// fee, and a change output too small to keep. A signed input adds about 60 vB.
+			left -= max(rate, 2)*int64(len(spends[txId].Tx)+100*len(spends[txId].UnsignedSigHashes)) + 546
+			if ferr != nil || left < reserveForSweeps {
+				b.L.Warn("vault rotation: a withdrawal is stuck and its fee is not raised, the fee reserve is kept for the next key change: topUpFeeReserve", "txId", txId, "reserveAfterIt", left, "keep", reserveForSweeps, "error", ferr)
+				continue
+			}
+		}
+		b.L.Warn("vault rotation: a payment is stuck (unconfirmed past the stale window), re-driving at a higher fee", "txId", txId, "sweep", op == contractId)
+		if _, rerr := b.callWithRetry(ctx, json.RawMessage(txId), "redriveSpend", broadcastRetryAttempts); rerr != nil {
+			if isNotOwner(rerr) {
+				b.reportNotOwner(contractId, "redriveSpend")
+				return
+			}
+			b.L.Warn("vault rotation: redriveSpend of a stuck payment failed (will retry next cycle)", "txId", txId, "error", rerr)
+		}
+	}
+}
+
 // HandleVaultRotation drives one step of the BTC vault-rotation lifecycle. It is
 // a no-op on any contract without a vault registry (dash/ltc/... and a
 // pre-rotation BTC deploy), so it is safe to call unconditionally from the block
@@ -480,6 +574,12 @@ func (b *Bot) HandleVaultRotation() {
 		return // not a vault contract, or no rotation has ever happened
 	}
 
+	// Before a new tranche is built, and without a key change too.
+	b.redriveStuck(ctx, contractId)
+	cancel() // it can take all of its time: the steps below get their own
+	ctx, cancel = context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
 	if len(supersededFundHolding(vaults)) == 0 {
 		return // single active generation — nothing to drain
 	}
@@ -503,7 +603,7 @@ func (b *Bot) HandleVaultRotation() {
 	// A warning, not a refusal: the contract is the authority on whether a specific
 	// sweep is affordable, and blocking the cycle here would add a second, weaker
 	// gate that could wrongly stall a rotation the contract would have allowed.
-	if feeSupply, known, feeErr := b.FetchFeeSupply(ctx); feeErr != nil {
+	if feeSupply, _, known, feeErr := b.FetchFeeSupply(ctx); feeErr != nil {
 		b.L.Warn("vault rotation: cannot read the fee reserve", "error", feeErr)
 	} else if known && feeSupply <= 0 {
 		b.L.Warn("vault rotation: the fee reserve is EMPTY — migrateVault will refuse "+
@@ -530,57 +630,6 @@ func (b *Bot) HandleVaultRotation() {
 	}
 	inFlight := len(inFlightSweeps) > 0
 
-	// A sweep that was broadcast but never confirms (built at too low a fee) would keep
-	// inFlight true forever and wedge the drain. Re-drive any that have gone stale — the
-	// contract's own staleness gate is the final arbiter, so an early call is simply
-	// refused. Do this BEFORE building a new tranche.
-	if inFlight {
-		h, herr := b.FetchContractHeight(ctx)
-		var signed []string
-		if herr == nil {
-			signed, herr = b.signedSweeps(ctx, inFlightSweeps)
-		}
-		if herr == nil {
-			for _, txId := range noteSweepsInFlight(signed, h) {
-				if b.redriveHeldBack(ctx, txId) {
-					continue
-				}
-				// Only the group's newest member may be re-driven. The contract accepts a
-				// re-drive of any member whose own build is stale and out-bids the group's
-				// highest fee every time, so re-driving the replaced original again each
-				// cycle would escalate the fee up to the member cap (BOT-REDRIVE-2).
-				if superseded, gerr := b.sweepSuperseded(ctx, txId); gerr != nil || superseded {
-					if gerr != nil {
-						b.L.Debug("vault rotation: cannot read the sweep's spend group; not re-driving this cycle", "txId", txId, "error", gerr)
-					}
-					continue
-				}
-				// A sweep Bitcoin already confirmed only waits for its confirmSpend; a
-				// re-drive can never confirm (its inputs are spent) and only burns TSS
-				// signatures and RC. A txid Bitcoin does not know reads as unconfirmed.
-				if mined, cerr := b.Chain.Client.GetTxStatus(txId); cerr != nil || mined {
-					if cerr != nil {
-						b.L.Debug("vault rotation: cannot read the sweep's Bitcoin status; not re-driving this cycle", "txId", txId, "error", cerr)
-					}
-					continue
-				}
-				if !mayIssueVaultOp(contractId) {
-					break
-				}
-				b.L.Warn("vault rotation: a migration sweep is stuck (unconfirmed past the stale window) — re-driving at a higher fee", "txId", txId)
-				if _, rerr := b.callWithRetry(ctx, json.RawMessage(txId), "redriveSpend", broadcastRetryAttempts); rerr != nil {
-					if isNotOwner(rerr) {
-						b.reportNotOwner(contractId, "redriveSpend")
-					} else {
-						b.L.Warn("vault rotation: redriveSpend of a stuck sweep failed (will retry next cycle)", "txId", txId, "error", rerr)
-					}
-				}
-			}
-		} else {
-			b.L.Debug("vault rotation: cannot read the contract height or signed sweeps for stuck-sweep detection", "error", herr)
-		}
-	}
-
 	action, stillFunded := decideVaultAction(vaults, counts, inFlight)
 
 	switch action {
@@ -591,7 +640,7 @@ func (b *Bot) HandleVaultRotation() {
 		return
 
 	case vaultRetire:
-		if why := b.retireWait(ctx, vaults); why != "" {
+		if why := b.retireWait(ctx, vaults, counts); why != "" {
 			b.L.Info("vault rotation: retireVault waits", "reason", why)
 			return
 		}
@@ -699,7 +748,10 @@ func (b *Bot) HandleVaultRotation() {
 // mappable block. A deposit in the last confirmations' blocks before the purge
 // height is not covered here; that is the contract's purge margin. An
 // unreadable height waits.
-func (b *Bot) retireWait(ctx context.Context, vaults []btcvault.Vault) string {
+func (b *Bot) retireWait(ctx context.Context, vaults []btcvault.Vault, counts map[uint32]int) string {
+	// One that holds coins again is not closed by this call but opened for the next sweep:
+	// nothing waits for that, least of all the deposit that sweep is for.
+	vaults = slices.DeleteFunc(slices.Clone(vaults), func(v btcvault.Vault) bool { return counts[v.Generation] > 0 })
 	inactive := false
 	for _, v := range vaults {
 		inactive = inactive || v.Status == btcvault.VaultStatusInactive
@@ -721,6 +773,47 @@ func (b *Bot) retireWait(ctx context.Context, vaults []btcvault.Vault) string {
 	}
 	if h >= b.contractHeightNeededFor(next) {
 		return fmt.Sprintf("block %d is mappable at contract height %d but not mapped yet", next, h)
+	}
+	return b.failedDepositWait(ctx, vaults, h)
+}
+
+// failedDepositWait: a failed deposit to a vault that would close is still on record
+// (closed, it can never be credited). It waits from the end of the
+// grace (a few blocks early, the contract may be further when the call runs) and for
+// purgeAlertBlocks at most; before that end the call is still needed for the other old
+// vaults.
+func (b *Bot) failedDepositWait(ctx context.Context, vaults []btcvault.Vault, height uint64) string {
+	closing := map[uint32]bool{}
+	for _, v := range vaults {
+		closes := uint64(v.InactiveHeight) + b.purgeGraceBlocks()
+		if v.Status == btcvault.VaultStatusInactive && height+6 >= closes && height < closes+b.purgeAlertBlocks() {
+			closing[v.Generation] = true
+		}
+	}
+	if len(closing) == 0 {
+		return ""
+	}
+	if err := b.refreshDepositIndex(ctx); err != nil { // right after a start it is empty
+		return "the deposit addresses are unreadable: " + err.Error()
+	}
+	recs, err := b.failedTxDB().GetAll(ctx)
+	if err != nil {
+		return "the failed deposits are unreadable: " + err.Error()
+	}
+	for _, r := range recs {
+		var in MappingInputData
+		if r.Action != "map" || json.Unmarshal(r.Payload, &in) != nil || in.TxData == nil {
+			continue
+		}
+		d, err := b.failedDepositOf(ctx, in.TxData)
+		if err != nil {
+			return "a failed deposit is unreadable: " + err.Error()
+		}
+		for _, gen := range d.gens {
+			if closing[gen] {
+				return fmt.Sprintf("deposit %s to generation %d failed to map and is still on record", d.tx, gen)
+			}
+		}
 	}
 	return ""
 }

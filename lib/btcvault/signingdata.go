@@ -38,6 +38,8 @@ type SigningData struct {
 // break this decoder.
 func DecodeSigningData(raw []byte) (*SigningData, error) {
 	r := msgp.NewReader(bytes.NewReader(raw))
+	r.SetMaxElements(uint32(len(raw))) // nothing in the record is longer than the record
+	r.SetMaxStringLength(uint64(len(raw)))
 	nfields, err := r.ReadMapHeader()
 	if err != nil {
 		return nil, fmt.Errorf("btcvault: signingdata map header: %w", err)
@@ -58,6 +60,9 @@ func DecodeSigningData(raw []byte) (*SigningData, error) {
 			alen, err := r.ReadArrayHeader()
 			if err != nil {
 				return nil, fmt.Errorf("btcvault: signingdata uh header: %w", err)
+			}
+			if uint64(alen) > uint64(len(raw)) { // each entry takes more than a byte
+				return nil, fmt.Errorf("btcvault: signingdata uh count %d exceeds the record", alen)
 			}
 			sd.UnsignedSigHashes = make([]UnsignedSigHash, alen)
 			for j := uint32(0); j < alen; j++ {

@@ -9,7 +9,7 @@ rpcuser=rpcuser
 rpcpassword=rpcpassword
 rpcallowip=0.0.0.0/0
 rpcbind=0.0.0.0
-prune=550  # Keep only 550MB of blocks
+prune=5000  # Keep 5 GB of blocks (about 2 weeks)
 txindex=0  # Disable transaction indexing
 ```
 

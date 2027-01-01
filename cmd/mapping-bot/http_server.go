@@ -161,6 +161,7 @@ func healthHandler(bot *mapper.Bot) http.HandlerFunc {
 		issues = append(issues, bot.CachedKeyExpiryIssues()...)
 		// BOT-DEADLETTER-PURGE-STUCK-1: failed maps near or past their purge.
 		issues = append(issues, bot.PurgeAlarms()...)
+		issues = append(issues, bot.HeldDeposits()...)
 
 		if len(issues) > 0 {
 			resp.Status = "unhealthy"
@@ -271,6 +272,13 @@ func requestHandler(
 		ctx, cancel := context.WithTimeout(globalCtx, 15*time.Second)
 		defer cancel()
 
+		// A deposit made while the bridge is stopped waits until it runs again, so no
+		// address is given out. THORChain gives out none for a halted chain either.
+		if bot.BridgeStopped(ctx) {
+			writeResponse(w, http.StatusServiceUnavailable, "The "+strings.ToUpper(bot.Chain.Name)+" bridge is stopped right now, so no deposit address is given out. Please try again later; do not pay to an older address meanwhile.")
+			return
+		}
+
 		// primaryKeyHex := bot.BotConfig.PrimaryKey()
 		// primaryKey, err := hex.DecodeString(primaryKeyHex)
 		// if err != nil {
@@ -341,7 +349,7 @@ func requestHandler(
 
 		// handle this error, also allows test scripts witout bot
 		if bot != nil {
-			go bot.HandleExistingDeposits(requestBody.Instruction, btcAddr)
+			bot.QueueExistingDeposits(requestBody.Instruction, btcAddr)
 		} else {
 			fmt.Fprintf(os.Stderr, "no mapper state passed to http server, skipping check for previous txs")
 		}
@@ -488,6 +496,11 @@ func signHandler(
 				return
 			}
 			slot := tx.Signatures[entry.Index]
+			if _, fits := slot.Fit(sigBytes, true); !fits {
+				writeResponse(w, http.StatusBadRequest,
+					fmt.Sprintf("signature at index %d is not the backup key's for this input", entry.Index))
+				return
+			}
 			sigMap[hex.EncodeToString(slot.SigHash)] = database.SignatureUpdate{Bytes: sigBytes, IsBackup: true}
 		}
 

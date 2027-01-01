@@ -5,6 +5,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
+	"strings"
 	"time"
 	"vsc-node/lib/dids"
 	"vsc-node/lib/hive"
@@ -15,10 +17,10 @@ import (
 	"vsc-node/modules/common/common_types"
 	"vsc-node/modules/common/consensusversion"
 	systemconfig "vsc-node/modules/common/system-config"
+	"vsc-node/modules/db/vsc/elections"
 	p2p "vsc-node/modules/p2p"
 
 	"github.com/libp2p/go-libp2p/core/network"
-	"github.com/minio/sha256-simd"
 	"github.com/multiformats/go-multiaddr"
 	"github.com/robfig/cron/v3"
 	"github.com/vsc-eco/hivego"
@@ -42,6 +44,37 @@ type AnnouncementsManager struct {
 	hiveCreator  hive.HiveTransactionCreator
 	cronDuration time.Duration
 	peerInfo     common_types.PeerInfoGetter
+	electionDb   elections.Elections
+}
+
+// SetElections tells the manager where to read the chain's active version.
+func (a *AnnouncementsManager) SetElections(db elections.Elections) { a.electionDb = db }
+
+// gatewayKey is the gateway key to announce: from 0.22.0 active on, the new one.
+// Not before: a gateway leader below 0.22.0 counts only signatures made with the
+// old one. The wallet takes the announced key at its
+// next rotation, and the node signs with both (gateway signResponse). announced is
+// the account's metadata on Hive: a node that announced the new key keeps it, also
+// when its own database is behind (a reindex) or cannot be read.
+func (a *AnnouncementsManager) gatewayKey(announced string) (*hivego.KeyPair, error) {
+	old, next, err := a.conf.GatewayKeys()
+	if err != nil || a.electionDb == nil {
+		return old, err
+	}
+	if strings.Contains(announced, *next.GetPublicKeyString()) {
+		return next, nil
+	}
+	latest, err := a.electionDb.GetElectionByHeight(math.MaxInt64 - 1)
+	if err != nil || !consensusversion.ElectionVoteKeysActive(elections.ResultVersion(latest)) {
+		return old, nil
+	}
+	for _, m := range latest.Members {
+		if m.Account == a.conf.Get().HiveUsername && m.GatewayKey != "" && m.GatewayKey != *old.GetPublicKeyString() && m.GatewayKey != *next.GetPublicKeyString() {
+			alog.Warn("the committee lists a gateway key this node does not have, its votes do not count: "+
+				"put the old identityConfig.json back, or wait for the election after this announcement", "listed", m.GatewayKey)
+		}
+	}
+	return next, nil
 }
 
 type HiveRpcClient interface {
@@ -311,10 +344,10 @@ func (a *AnnouncementsManager) announce(ctx context.Context) error {
 		return fmt.Errorf("failed to generate bls proof-of-possession: %w", err)
 	}
 
-	salt := []byte("gateway_key")
-	gatewayKey := sha256.Sum256(append(blsPrivSeed, salt...))
-
-	gatewayKP := hivego.KeyPairFromBytes(gatewayKey[:])
+	gatewayKP, err := a.gatewayKey(accounts[0].JSONMetadata)
+	if err != nil {
+		return fmt.Errorf("failed to derive the gateway key: %w", err)
+	}
 
 	// Proof-of-possession over the gateway secp256k1 key, bound to this Hive
 	// account, so ingesting nodes can confirm we hold the secret behind the

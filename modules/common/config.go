@@ -1,13 +1,17 @@
 package common
 
 import (
+	"crypto/hkdf"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"vsc-node/lib/dids"
 	"vsc-node/modules/common/delegationmode"
 	"vsc-node/modules/config"
 
+	"github.com/ipfs/go-cid"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	blsu "github.com/protolambda/bls12-381-util"
 	"github.com/vsc-eco/hivego"
@@ -197,4 +201,61 @@ func NewIdentityConfig(dataDir ...string) IdentityConfig {
 		},
 		dataDirPtr,
 	)}
+}
+
+// GatewayKeyFromBlsSeed derives the gateway key of the nodes up to 0.22:
+// sha256(seed || "gateway_key").
+func GatewayKeyFromBlsSeed(blsSeed string) (*hivego.KeyPair, error) {
+	seed, err := hex.DecodeString(blsSeed)
+	if err != nil {
+		return nil, err
+	}
+	key := sha256.Sum256(append(seed, "gateway_key"...))
+	return hivego.KeyPairFromBytes(key[:]), nil
+}
+
+// GatewayKeys returns the node's gateway keys: today's, and the one that follows
+// it. The new one is made from the BLS seed and the node's libp2p key.
+func (ac *identityConfigStruct) GatewayKeys() (old, next *hivego.KeyPair, err error) {
+	if old, err = GatewayKeyFromBlsSeed(ac.Get().BlsPrivKeySeed); err != nil {
+		return nil, nil, err
+	}
+	seed, _ := hex.DecodeString(ac.Get().BlsPrivKeySeed)
+	peerKey, err := ac.Libp2pPrivateKey()
+	if err != nil {
+		return nil, nil, fmt.Errorf("gateway key: libp2p key: %w", err)
+	}
+	raw, err := peerKey.Raw()
+	if err != nil {
+		return nil, nil, fmt.Errorf("gateway key: libp2p key: %w", err)
+	}
+	key, err := hkdf.Key(sha256.New, append(seed, raw...), nil, "magi gateway key v2", 32)
+	if err != nil {
+		return nil, nil, err
+	}
+	return old, hivego.KeyPairFromBytes(key), nil
+}
+
+// SignVote signs msg as a member of a committee (dids.VerifyVote): with the BLS
+// key and, when the committee lists one of this node's gateway keys, with that.
+func (ac *identityConfigStruct) SignVote(msg cid.Cid, committee dids.VoteKeys) ([]byte, error) {
+	provider, err := ac.BlsProvider()
+	if err != nil {
+		return nil, err
+	}
+	sig, err := provider.SignRaw(msg)
+	if err != nil || len(committee) == 0 {
+		return sig[:], err
+	}
+	old, next, err := ac.GatewayKeys()
+	if err != nil {
+		return nil, err
+	}
+	for _, kp := range []*hivego.KeyPair{next, old} {
+		if slices.Contains(committee, *kp.GetPublicKeyString()) {
+			secp, err := dids.SignVoteSecp(kp, msg)
+			return append(sig[:], secp...), err
+		}
+	}
+	return sig[:], nil
 }

@@ -313,10 +313,10 @@ func TestFetchVaultKeySets_LegacyKeysWithoutARegistry(t *testing.T) {
 	assert.True(t, ks.Sets[0].Creditable)
 }
 
-func TestFetchVaultKeySets_EmptyContract(t *testing.T) {
-	ks, err := keyNode(t, map[string]string{}).FetchVaultKeySets(context.Background())
-	require.NoError(t, err)
-	assert.Empty(t, ks.Sets)
+// An answer without any key empties no watch list and passes no block over.
+func TestFetchVaultKeySets_NoKeyAtAllIsNoAnswer(t *testing.T) {
+	_, err := keyNode(t, map[string]string{}).FetchVaultKeySets(context.Background())
+	require.Error(t, err)
 }
 
 // The pre-fold state every v2 contract passes through: SaveToState writes "v" (empty)

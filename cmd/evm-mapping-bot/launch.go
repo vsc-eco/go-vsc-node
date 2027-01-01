@@ -256,7 +256,7 @@ func creditable(deps []detectedDeposit, tokenMins map[string]*big.Int) []detecte
 		if d.TokenAddress != "" {
 			min = tokenMins[strings.ToLower(d.TokenAddress)]
 		}
-		if d.Amount != nil && min != nil && d.Amount.Cmp(min) < 0 {
+		if !d.Held && d.Amount != nil && min != nil && d.Amount.Cmp(min) < 0 {
 			slog.Info("DUST-1: deposit below the bridge's minimum, not credited and not mapped",
 				"block", d.BlockHeight, "tx", d.TxHash, "type", d.DepositType, "token", d.TokenAddress, "amount", d.Amount, "min", min)
 			continue

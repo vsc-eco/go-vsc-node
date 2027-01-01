@@ -2,6 +2,7 @@ package mapper
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"encoding/hex"
@@ -11,6 +12,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -41,10 +43,14 @@ var gqlHTTPClient = utils.NewHTTPClient(30 * time.Second) // I-35: HTTP/2 health
 // min while the others moved on, caught up 20 s after the heal), so the
 // endpoints are ranked by it every gqlRankEvery: one more than gqlStaleBlocks
 // behind the best is walked last (still a last resort); one whose head query
-// fails keeps its place (the walk's failover handles a down endpoint).
+// fails is walked after those that answer.
 const gqlStaleBlocks = 10 // Hive blocks, ~30 s
 
 var gqlRankEvery = 30 * time.Second
+
+// gqlStandsStill: a head that has not moved for this long stands still. Good nodes
+// stop for a look or two on mainnet (30.12), so one look without a new block is not it.
+const gqlStandsStill = 5 * time.Minute
 
 // gqlOrder is the walk order over n endpoints: ranked, or as configured (and
 // always as configured for a single-endpoint override).
@@ -85,32 +91,149 @@ func (b *Bot) RankGqlByHead(ctx context.Context) {
 		}(i, u)
 	}
 	wg.Wait()
-	var best uint64
-	for i := range heads {
-		if known[i] && heads[i] > best {
-			best = heads[i]
-		}
+	b.gqlRankMu.Lock()
+	if len(b.gqlHeads) != len(heads) {
+		b.gqlHeads, b.gqlMovedAt = make([]uint64, len(heads)), make([]time.Time, len(heads))
 	}
-	var fresh, stale []int
-	var staleURLs []string
-	for i := range b.gqlURLs {
-		if known[i] && heads[i]+gqlStaleBlocks < best {
-			stale = append(stale, i)
-			staleURLs = append(staleURLs, b.gqlURLs[i])
+	runs := make([]bool, len(heads))
+	for i, h := range heads {
+		if h == 0 {
 			continue
 		}
-		fresh = append(fresh, i)
+		if h > b.gqlHeads[i] {
+			b.gqlMovedAt[i] = time.Now()
+		}
+		b.gqlHeads[i] = h
+		runs[i] = time.Since(b.gqlMovedAt[i]) < gqlStandsStill
 	}
-	out := append(fresh, stale...)
+	b.gqlRankMu.Unlock()
+	best := believedHead(heads, runs)
+	var fresh, silent, stale []int
+	var staleURLs []string
+	for i := range b.gqlURLs {
+		switch {
+		case !known[i]:
+			silent = append(silent, i)
+		case heads[i]+gqlStaleBlocks < best || heads[i] > best+gqlStaleBlocks:
+			stale = append(stale, i)
+			staleURLs = append(staleURLs, b.gqlURLs[i])
+		default:
+			fresh = append(fresh, i)
+		}
+	}
+	out := append(append(append([]int{}, fresh...), silent...), stale...)
 	prev := b.gqlOrder(len(b.gqlURLs))
 	b.gqlRank.Store(&out)
+	b.gqlCurrent.Store(int64(len(fresh)))
+	b.gqlBehind.Store(int64(len(stale)))
 	if fmt.Sprint(prev) != fmt.Sprint(out) && b.L != nil {
 		if len(stale) > 0 {
-			b.L.Warn("I-39: a GraphQL endpoint is behind the others; it is read last until it catches up", "behind", staleURLs, "best_block", best)
+			b.L.Warn("I-39: a GraphQL endpoint is behind the others, or far ahead of them; it is read last until they agree", "endpoints", staleURLs, "best_block", best)
 		} else {
 			b.L.Info("I-39: every GraphQL endpoint is current again", "best_block", best)
 		}
 	}
+}
+
+// believedHead is the head the endpoints are measured by: the highest one told
+// (0 = not told), or the one two others agree on while they still run (I-39).
+func believedHead(heads []uint64, runs []bool) uint64 {
+	by := make([]int, len(heads))
+	for i := range by {
+		by[i] = i
+	}
+	slices.SortFunc(by, func(x, y int) int { return cmp.Compare(heads[y], heads[x]) })
+	if len(by) >= 3 && heads[by[0]] > heads[by[1]]+gqlStaleBlocks &&
+		heads[by[1]] <= heads[by[2]]+gqlStaleBlocks && runs[by[1]] && runs[by[2]] {
+		return heads[by[1]]
+	}
+	return heads[by[0]]
+}
+
+var errNodesDisagree = errors.New("the nodes do not agree")
+
+// oneNode in a context: only this endpoint of the list is asked.
+type oneNode struct{}
+
+// gqlWalk is the order over n endpoints for one question.
+func (b *Bot) gqlWalk(ctx context.Context, n int) []int {
+	if i, ok := ctx.Value(oneNode{}).(int); ok && i < n {
+		return []int{i}
+	}
+	return b.gqlOrder(n)
+}
+
+// twoAgree asks every current endpoint and takes what two of them say alike, as Altera
+// does before it shows a deposit address. id names an answer. Current nodes that all say
+// something different are an error. When only one answers, its answer counts.
+//
+// behindToo: those behind are asked as well, and one of them may be the second to say
+// what a current one says.
+func twoAgree[T any](ctx context.Context, b *Bot, behindToo bool, read func(context.Context) (v T, id string, err error)) (T, error) {
+	nodes := b.gqlOrder(len(b.gqlURLs))
+	current := len(nodes)
+	if n, late := int(b.gqlCurrent.Load()), int(b.gqlBehind.Load()); n > 0 && n+late <= len(nodes) {
+		current = n
+		if !behindToo {
+			late = 0
+		}
+		nodes = append(slices.Clone(nodes[:n]), nodes[len(nodes)-late:]...)
+	}
+	type answer struct {
+		v       T
+		id      string
+		err     error
+		current bool
+	}
+	said, inFront := map[string]int{}, map[string]bool{}
+	var one answer
+	if b.GqlURL == "" && b.GqlClient == nil && len(nodes) > 1 {
+		ch := make(chan answer, len(nodes))
+		for at, i := range nodes {
+			go func() {
+				c, cancel := context.WithTimeout(context.WithValue(ctx, oneNode{}, i), 10*time.Second)
+				defer cancel()
+				a := answer{current: at < current}
+				a.v, a.id, a.err = read(c)
+				ch <- a
+			}()
+		}
+		for range nodes {
+			a := <-ch
+			if a.err != nil {
+				continue
+			}
+			said[a.id]++
+			inFront[a.id] = inFront[a.id] || a.current
+			if said[a.id] >= 2 && inFront[a.id] {
+				return a.v, nil
+			}
+			one = a
+		}
+	}
+	switch len(said) {
+	case 0: // one endpoint, or none of the current ones answered: the walk decides
+		v, _, err := read(ctx)
+		return v, err
+	case 1:
+		return one.v, nil
+	}
+	var none T
+	return none, fmt.Errorf("%w: %d different answers", errNodesDisagree, len(said))
+}
+
+// agreedOrFirst is twoAgree for what must not wait: when no two nodes say the same (they
+// can be a block apart) the first in the walk decides.
+func agreedOrFirst[T any](ctx context.Context, b *Bot, what string, id func(T) string, read func(context.Context) (T, error)) (T, error) {
+	v, err := twoAgree(ctx, b, false, func(ctx context.Context) (T, string, error) {
+		v, err := read(ctx)
+		return v, id(v), err
+	})
+	if errors.Is(err, errNodesDisagree) {
+		b.L.Warn("the nodes do not agree; going by the first one", "on", what, "err", err)
+		return read(ctx)
+	}
+	return v, err
 }
 
 // gqlHeadOf is an endpoint's last processed Hive block (localNodeInfo).
@@ -144,17 +267,18 @@ func gqlHeadOf(ctx context.Context, url string) (uint64, error) {
 }
 
 // gqlHTTPPost sends bodyBytes as a JSON POST to each configured URL in order,
-// stopping at the first URL that responds with a 2xx status. The decode func
-// is called with the successful response and its result is returned directly
-// (application-level errors such as GraphQL errors are NOT retried).
-// Network errors and non-2xx HTTP responses trigger fallback to the next URL.
+// stopping at the first URL that answers the question. The decode func is called
+// with that response and its result is returned directly. Network errors, non-2xx
+// HTTP responses, unreadable answers and GraphQL errors trigger fallback to the
+// next URL.
 func (b *Bot) gqlHTTPPost(ctx context.Context, bodyBytes []byte, decode func(*http.Response) error) error {
 	urls := b.gqlURLs
 	if b.GqlURL != "" {
 		urls = []string{b.GqlURL}
 	}
 	var lastErr error
-	for i, idx := range b.gqlOrder(len(urls)) { // I-39: freshest endpoints first
+	var refused []string
+	for i, idx := range b.gqlWalk(ctx, len(urls)) { // I-39: freshest endpoints first
 		url := urls[idx]
 		if i > 0 {
 			select {
@@ -180,9 +304,31 @@ func (b *Bot) gqlHTTPPost(ctx context.Context, bodyBytes []byte, decode func(*ht
 			lastErr = fmt.Errorf("HTTP %d from %s", resp.StatusCode, url)
 			continue // server error — try next URL
 		}
-		decErr := decode(resp)
+		// A node that cannot read its store, or an error page in front of it,
+		// answers with status 200 too. The next one is asked. When all refuse, all their
+		// reasons are returned: the callers look for the node's words in them.
+		body, err := io.ReadAll(resp.Body)
 		resp.Body.Close()
-		return decErr // success or application error — don't retry
+		var told struct {
+			Errors []struct {
+				Message string `json:"message"`
+			} `json:"errors"`
+		}
+		if err == nil {
+			err = json.Unmarshal(body, &told)
+		}
+		if err == nil && len(told.Errors) == 0 {
+			resp.Body = io.NopCloser(bytes.NewReader(body))
+			return decode(resp)
+		}
+		if err == nil {
+			refused = append(refused, "graphql error: "+told.Errors[0].Message)
+			continue
+		}
+		lastErr = fmt.Errorf("unreadable answer from %s: %w", url, err)
+	}
+	if len(refused) > 0 {
+		return errors.New(strings.Join(refused, "; "))
 	}
 	if lastErr != nil {
 		return lastErr
@@ -201,7 +347,7 @@ func (b *Bot) gqlClientDo(ctx context.Context, fn func(*graphql.Client) error) e
 		clients = []*graphql.Client{b.GqlClient}
 	}
 	var lastErr error
-	for i, idx := range b.gqlOrder(len(clients)) { // I-39: freshest endpoints first
+	for i, idx := range b.gqlWalk(ctx, len(clients)) { // I-39: freshest endpoints first
 		client := clients[idx]
 		if i > 0 {
 			select {
@@ -242,50 +388,22 @@ func (b *Bot) fetchMultipleTxSpendKeys(
 		keys[i] = contractinterface.TxSpendsPrefix + txId
 	}
 
-	vars := map[string]interface{}{
-		"contractId": b.BotConfig.ContractId(),
-		"keys":       keys,
-		"encoding":   "hex",
-	}
-
-	var result json.RawMessage
-	err := b.gqlClientDo(ctx, func(client *graphql.Client) error {
-		var q GetContractStateQuery
-		if err := client.Query(ctx, &q, vars, graphql.OperationName("GetContractState")); err != nil {
-			return err
-		}
-		result = q.GetStateByKeys
-		return nil
-	})
+	// Paged (fetchStateHex): the node takes 100 keys at a time.
+	st, err := b.fetchStateHex(ctx, keys)
 	if err != nil {
-		return nil, err
-	}
-
-	var stateMap map[string]json.RawMessage
-	if err := json.Unmarshal(result, &stateMap); err != nil {
 		return nil, err
 	}
 
 	txSpends := make(map[string]*contractinterface.SigningData, len(registry))
 	for i, txId := range registry {
-		spendJson, ok := stateMap[keys[i]]
-		if !ok {
-			log.Printf("tx spend registry data does not match listed spends")
-		} else {
-			var tmp string
-			if err := json.Unmarshal(spendJson, &tmp); err != nil {
-				return nil, err
-			}
-			decoded, err := hex.DecodeString(tmp)
-			if err != nil {
-				return nil, fmt.Errorf("error decoding tx spend hex for tx id %s: %w", txId, err)
-			}
-			var spend contractinterface.SigningData
-			if _, err := spend.UnmarshalMsg(decoded); err != nil {
-				return nil, fmt.Errorf("error unmarshalling tx spend for tx id %s: %w", txId, err)
-			}
-			txSpends[txId] = &spend
+		// A payout whose row is left out or unreadable stays on the list,
+		// with nothing to sign: it is still open, and the others go on.
+		var spend contractinterface.SigningData
+		if _, err := spend.UnmarshalMsg(st[keys[i]]); err != nil {
+			log.Printf("tx spend %s is listed, but its row is missing or cannot be read: %v", txId, err)
+			spend = contractinterface.SigningData{}
 		}
+		txSpends[txId] = &spend
 	}
 
 	return txSpends, nil
@@ -368,7 +486,14 @@ func (o ObservedSet) Has(txId string, vout int) bool {
 // An absent or empty key returns an empty set with no error. Note that blocks
 // older than MaxBlockRetention (1080 blocks) are pruned — a missing key for an
 // old height means "pruned," not "never observed."
+//
+// Read from two nodes (agreedOrFirst).
 func (b *Bot) FetchObservedAtHeight(ctx context.Context, blockHeight uint64) (ObservedSet, error) {
+	return agreedOrFirst(ctx, b, "credited deposits", func(s ObservedSet) string { return fmt.Sprint(s) },
+		func(ctx context.Context) (ObservedSet, error) { return b.observedAtHeightOf(ctx, blockHeight) })
+}
+
+func (b *Bot) observedAtHeightOf(ctx context.Context, blockHeight uint64) (ObservedSet, error) {
 	key := contractinterface.ObservedPrefix + strconv.FormatUint(blockHeight, 10)
 
 	vars := map[string]interface{}{
@@ -694,7 +819,17 @@ func (b *Bot) SubmitTransactionV1(ctx context.Context, txB64, sigB64 string) (st
 // bot still handed users gen 0's (DRAINING) address. Deposits there must be swept
 // again, sit under the key the rotation retires, and are refused once that
 // generation is purged.
+//
+// Read from two nodes (twoAgree).
 func (b *Bot) FetchPublicKeys(ctx context.Context) (primaryKeyHex []byte, backupKeyHex []byte, err error) {
+	pair, err := twoAgree(ctx, b, true, func(ctx context.Context) ([2][]byte, string, error) {
+		p, k, err := b.publicKeysOf(ctx)
+		return [2][]byte{p, k}, hex.EncodeToString(p) + ":" + hex.EncodeToString(k), err
+	})
+	return pair[0], pair[1], err
+}
+
+func (b *Bot) publicKeysOf(ctx context.Context) (primaryKeyHex []byte, backupKeyHex []byte, err error) {
 	st, err := b.fetchStateHex(ctx, []string{contractinterface.VaultRegistryKey, contractinterface.VaultActiveGenKey})
 	if err != nil {
 		return nil, nil, err
@@ -780,7 +915,13 @@ func unmarshalRawBytes(raw json.RawMessage) ([]byte, error) {
 }
 
 // gets last height recorded in contract state
+//
+// Read from two nodes (agreedOrFirst).
 func (b *Bot) FetchLastHeight(ctx context.Context) (string, error) {
+	return agreedOrFirst(ctx, b, "the contract's height", func(h string) string { return h }, b.lastHeightOf)
+}
+
+func (b *Bot) lastHeightOf(ctx context.Context) (string, error) {
 	vars := map[string]interface{}{
 		"contractId": b.BotConfig.ContractId(),
 		"keys":       []string{contractinterface.LastHeightKey},

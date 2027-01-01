@@ -5,8 +5,10 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"math/big"
+	"strings"
 	"testing"
 	"time"
 
@@ -448,7 +450,7 @@ func TestPoa8_StatementCollectsPastQuorum(t *testing.T) {
 	fill := func() chan sigMsg {
 		ch := make(chan sigMsg, len(names))
 		for _, n := range names[:17] {
-			sig, ok := net.nodes[n].blsSignCommitment(stmt)
+			sig, ok := net.nodes[n].signCommitment(stmt)
 			require.True(t, ok)
 			ch <- sigMsg{Account: n, Sig: sig}
 		}
@@ -475,8 +477,33 @@ func TestPoa8_StatementCollectsPastQuorum(t *testing.T) {
 
 	// Below quorum at the settle point: give up, like a timeout.
 	short := make(chan sigMsg, 1)
-	sig, _ := net.nodes[names[0]].blsSignCommitment(stmt)
+	sig, _ := net.nodes[names[0]].signCommitment(stmt)
 	short <- sigMsg{Account: names[0], Sig: sig}
 	c3, _ := dids.NewBlsCircuitGenerator(members).Generate(stmtCid)
 	assert.False(t, collectSigs(ctx, short, c3, net.election, 190, time.After(100*time.Millisecond)))
+}
+
+// An entry with a secp256k1 signature per signer is about 1.7 KB: what does not
+// fit into one Hive operation goes into the next one, nothing is lost.
+func TestCommitmentOpsStayUnderTheHiveLimit(t *testing.T) {
+	entry := func(i, signers int) map[string]any {
+		return map[string]any{"i": i, "signature": strings.Repeat("A", (96+65*signers)*4/3+1)}
+	}
+	for _, signers := range []int{0, 12, 18, 27} {
+		var sessions, acc []map[string]any
+		for i := 0; i < 12; i++ {
+			sessions = append(sessions, entry(i, signers))
+			acc = append(acc, entry(100+i, signers))
+		}
+		got := 0
+		ops := commitmentOpPackets(sessions, acc)
+		for _, op := range ops {
+			b, err := json.Marshal(op)
+			require.NoError(t, err)
+			assert.Less(t, len(b), 8192)
+			got += len(op)
+		}
+		assert.Equal(t, 12+min(12, accusePerOp), got)
+		t.Logf("RESULT %d signers: 12 sessions and %d accusations in %d operations", signers, min(12, accusePerOp), len(ops))
+	}
 }

@@ -30,6 +30,7 @@ import (
 	"vsc-node/modules/db/vsc/witnesses"
 	blockconsumer "vsc-node/modules/hive/block-consumer"
 	libp2p "vsc-node/modules/p2p"
+	"vsc-node/modules/p2p/admission"
 	tss_helpers "vsc-node/modules/tss/helpers"
 
 	stateEngine "vsc-node/modules/state-processing"
@@ -43,7 +44,7 @@ import (
 
 	"github.com/chebyrash/promise"
 	gorpc "github.com/libp2p/go-libp2p-gorpc"
-	blsu "github.com/protolambda/bls12-381-util"
+	"github.com/libp2p/go-libp2p/core/peer"
 
 	flatfs "github.com/ipfs/go-ds-flatfs"
 	"go.mongodb.org/mongo-driver/mongo"
@@ -279,7 +280,7 @@ func (tssMgr *TssManager) legacyKeygenBlamed(keyId string, bh uint64, currentEle
 	return blamed
 }
 
-func (tssMgr *TssManager) signReadyAttestation(targetBlock uint64) (*ReadyAttestation, error) {
+func (tssMgr *TssManager) signReadyAttestation(targetBlock uint64, committee dids.VoteKeys) (*ReadyAttestation, error) {
 	account := tssMgr.config.Get().HiveUsername
 	ver := consensusversion.RunningVersion()
 
@@ -288,22 +289,10 @@ func (tssMgr *TssManager) signReadyAttestation(targetBlock uint64) (*ReadyAttest
 		return nil, err
 	}
 
-	blsPrivKey := blsu.SecretKey{}
-	var arr [32]byte
-	blsPrivSeed, err := hex.DecodeString(tssMgr.config.Get().BlsPrivKeySeed)
+	vote, err := tssMgr.config.SignVote(c, committee)
 	if err != nil {
-		return nil, fmt.Errorf("decode bls seed: %w", err)
+		return nil, err
 	}
-	if len(blsPrivSeed) != 32 {
-		return nil, fmt.Errorf("bls seed must be 32 bytes")
-	}
-	copy(arr[:], blsPrivSeed)
-	if err = blsPrivKey.Deserialize(&arr); err != nil {
-		return nil, fmt.Errorf("deserialize bls key: %w", err)
-	}
-
-	sig := blsu.Sign(&blsPrivKey, c.Bytes())
-	sigBytes := sig.Serialize()
 
 	return &ReadyAttestation{
 		Account:             account,
@@ -311,7 +300,7 @@ func (tssMgr *TssManager) signReadyAttestation(targetBlock uint64) (*ReadyAttest
 		VersionMajor:        ver.Major,
 		VersionConsensus:    ver.Consensus,
 		VersionNonConsensus: ver.NonConsensus,
-		Sig:                 base64.URLEncoding.EncodeToString(sigBytes[:]),
+		Sig:                 base64.URLEncoding.EncodeToString(vote),
 	}, nil
 }
 
@@ -319,41 +308,20 @@ func (tssMgr *TssManager) signReadyAttestation(targetBlock uint64) (*ReadyAttest
 // signature from the claimed account, using the account's consensus key
 // from the given election.
 func (tssMgr *TssManager) verifyAttestation(att ReadyAttestation, election elections.ElectionResult) bool {
-	// Find the member's BLS public key
-	var blsDID dids.BlsDID
-	found := false
-	for _, m := range election.Members {
-		if m.Account == att.Account {
-			blsDID = dids.BlsDID(m.Key)
-			found = true
-			break
-		}
-	}
-	if !found {
+	i := slices.IndexFunc(election.Members, func(m elections.ElectionMember) bool { return m.Account == att.Account })
+	if i < 0 {
 		return false
 	}
-
-	pubKey := blsDID.Identifier()
-	if pubKey == nil {
-		return false
-	}
-
 	c, err := attestationCID(att.Account, att.TargetBlock, att.Version())
 	if err != nil {
 		return false
 	}
-
-	sigBytes, err := base64.URLEncoding.DecodeString(att.Sig)
+	vote, err := base64.URLEncoding.DecodeString(att.Sig)
 	if err != nil {
 		return false
 	}
-	if len(sigBytes) != 96 {
-		return false
-	}
-
-	sig := new(blsu.Signature)
-	sig.Deserialize((*[96]byte)(sigBytes))
-	return blsu.Verify(pubKey, c.Bytes(), sig)
+	sig, err := dids.VerifyVote(dids.BlsDID(election.Members[i].Key), i, election.VoteKeys(), c, vote)
+	return err == nil && sig != nil
 }
 
 // broadcastGossipBundle sends all known attestations for a given targetBlock
@@ -438,6 +406,8 @@ type TssManager struct {
 	client *gorpc.Client
 
 	sigChannels map[string]chan sigMsg
+	// memberPeers: the nodes whose answers a collection takes (waitForSigs).
+	memberPeers admission.PeerAccounts
 
 	tssRequests    tss_db.TssRequests
 	tssKeys        tss_db.TssKeys
@@ -1152,7 +1122,13 @@ func (tssMgr *TssManager) BlockTick(bh uint64, headHeight *uint64) {
 		// pre-activation reshare cannot strand the signers that must still produce
 		// its BRK-2 check-signature after an election churn. HasReadiness (not Has)
 		// keeps this out of the bond-lock predicate.
-		retiringEligible := tssMgr.retiringGenSignerSet(bh).HasReadiness(selfAccount)
+		retiringSet := tssMgr.retiringGenSignerSet(bh)
+		retiringEligible := retiringSet.HasReadiness(selfAccount)
+		// The election its readiness is checked against (handleReadyGossip).
+		readyElection := electionData
+		if !isMember {
+			readyElection, _ = retiringSet.ReadinessElection(selfAccount)
+		}
 
 		if isMember || retiringEligible {
 			for targetBlock := range gossipTargets {
@@ -1219,7 +1195,7 @@ func (tssMgr *TssManager) BlockTick(bh uint64, headHeight *uint64) {
 				}
 
 				if !effectiveBelowFloor && !inSettlePeriod && !alreadySent && !withhold {
-					att, err := tssMgr.signReadyAttestation(targetBlock)
+					att, err := tssMgr.signReadyAttestation(targetBlock, readyElection.VoteKeys())
 					if err != nil {
 						log.Warn("failed to sign readiness attestation",
 							"targetBlock", targetBlock, "err", err)
@@ -3266,7 +3242,10 @@ func (tssMgr *TssManager) RunActions(actions []QueuedAction, leader string, isLe
 					// transaction is all or nothing, so an accusation op that
 					// Hive refuses (for example the account's custom_json limit
 					// per block) can never take the session commitments with it.
-					for _, packet := range commitmentOpPackets(sigPacket, accusePacket) {
+					for i, packet := range commitmentOpPackets(sigPacket, accusePacket) {
+						if i > 1 {
+							time.Sleep(hiveBlockInterval) // N1-1: 5 ops per account and block
+						}
 						rawJson, _ := json.Marshal(packet)
 						hiveTx := tssMgr.hiveClient.MakeTransaction([]hivego.HiveOperation{
 							hivego.CustomJsonOperation{
@@ -3415,6 +3394,22 @@ func (tssMgr *TssManager) setToCommitment(participants []Participant, epoch uint
 	return base64.RawURLEncoding.EncodeToString(bitset.Bytes()), nil
 }
 
+// peersOf maps the peer id of each member's node to its account, nil when a
+// member cannot be read.
+func (tssMgr *TssManager) peersOf(members []elections.ElectionMember) map[peer.ID]string {
+	out := make(map[peer.ID]string, len(members))
+	for _, m := range members {
+		w, err := tssMgr.witnessDb.GetWitnessAtHeight(m.Account, nil)
+		if err != nil {
+			return nil
+		}
+		if id, err := peer.Decode(w.PeerId); err == nil {
+			out[id] = m.Account
+		}
+	}
+	return out
+}
+
 func (tssMgr *TssManager) waitForSigs(
 	ctx context.Context,
 	cid cid.Cid,
@@ -3435,7 +3430,8 @@ func (tssMgr *TssManager) waitForSigs(
 		members = append(members, dids.BlsDID(member.Key))
 	}
 	log.Trace("waitForSigs members", "members", members)
-	blsCircuit := dids.NewBlsCircuitGenerator(members)
+	blsCircuit := dids.NewBlsCircuitGenerator(members).WithVoteKeys(election.VoteKeys())
+	tssMgr.memberPeers.Replace(tssMgr.peersOf(election.Members))
 
 	tssMgr.bufferLock.Lock()
 	tssMgr.sigChannels[sigKey] = make(chan sigMsg, len(election.Members))
@@ -3449,6 +3445,7 @@ func (tssMgr *TssManager) waitForSigs(
 		tssMgr.bufferLock.Lock()
 		delete(tssMgr.sigChannels, sigKey)
 		tssMgr.bufferLock.Unlock()
+		sigSeen.Forget(sigKey)
 	}()
 
 	askData := map[string]interface{}{

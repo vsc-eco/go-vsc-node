@@ -27,6 +27,10 @@ func ValidateInstruction(instruction string, mainnet bool, chainParams *chaincfg
 	return ValidateInstructionFor(instruction, mainnet, chainParams, false)
 }
 
+// maxInstruction bounds an instruction: it is stored, watched
+// and sent with every map, which has room for 8 KB in all. A swap's is about 400.
+const maxInstruction = 1024
+
 // ValidateInstructionFor is ValidateInstruction for a contract that does or does
 // not prove deposit senders. SENDER-REFUND-1 (the BTC mapping contract): a swap
 // that does not complete goes back to the address that sent it, which the
@@ -34,6 +38,9 @@ func ValidateInstruction(instruction string, mainnet bool, chainParams *chaincfg
 // refund_to is optional, and a payout on Ethereum needs no hive: refund_to (one
 // that comes back is swapped back to BTC and paid to the sender on Bitcoin).
 func ValidateInstructionFor(instruction string, mainnet bool, chainParams *chaincfg.Params, senderRefunds bool) error {
+	if len(instruction) > maxInstruction {
+		return fmt.Errorf("instruction is longer than %d characters", maxInstruction)
+	}
 	params, err := url.ParseQuery(instruction)
 	if err != nil {
 		return fmt.Errorf("instruction is not valid URL search params: %w", err)
@@ -61,6 +68,10 @@ func ValidateInstructionFor(instruction string, mainnet bool, chainParams *chain
 
 	if dids.VerifyAddress(addr, mainnet) == "unknown" {
 		return fmt.Errorf("invalid VSC address %q", addr)
+	}
+	// An Ethereum account is written with its 0x.
+	if strings.HasPrefix(addr, "did:pkh:eip155:") && !strings.HasPrefix(addr[strings.LastIndex(addr, ":")+1:], "0x") {
+		return fmt.Errorf("%q lacks the 0x of its address", addr)
 	}
 	// The contract pays a swap only to a user account and holds a deposit for any
 	// other swap_to (a contract, a system account) for a manual refund.

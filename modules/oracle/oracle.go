@@ -19,6 +19,7 @@ import (
 	"vsc-node/modules/oracle/chain"
 	"vsc-node/modules/oracle/p2p"
 	libp2p "vsc-node/modules/p2p"
+	"vsc-node/modules/p2p/admission"
 	stateEngine "vsc-node/modules/state-processing"
 	transactionpool "vsc-node/modules/transaction-pool"
 
@@ -74,6 +75,11 @@ type Oracle struct {
 	// keeps one solvency check running at a time.
 	hiveCreator     hive.HiveTransactionCreator
 	solvencyRunning atomic.Bool
+
+	// The election members' peer ids, as the block topic keeps them
+	// (blockProducer.refreshMemberPeers). Rebuilt on blockTick.
+	memberPeers     admission.PeerAccounts
+	memberPeersMark atomic.Uint64
 }
 
 // ChainRelaysInFlight is how many chain-relay rounds are running. Read-only;
@@ -224,6 +230,11 @@ func (o *Oracle) Broadcast(msgCode p2p.MsgCode, data any) error {
 
 // Handle implements p2p.MessageHandler
 func (o *Oracle) Handle(peerID peer.ID, msg p2p.Msg) (p2p.Msg, error) {
+	// Only members ask and answer. No map yet: as before.
+	if _, member, known := o.memberPeers.Lookup(peerID); known && !member {
+		return nil, nil
+	}
+
 	var handler p2p.MessageHandler
 
 	switch msg.Code {

@@ -2,14 +2,22 @@ package chain
 
 import (
 	"bytes"
+	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync/atomic"
+	"time"
+
+	"github.com/btcsuite/btcd/blockchain"
+	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/wire"
 )
 
 // MempoolSpaceClient implements BlockchainClient using the mempool.space REST API.
@@ -20,13 +28,15 @@ import (
 // and then banned the testnet bot's IP on 10-17, and the single source stalled
 // deposits and withdrawals alike): the client takes several Esplora-compatible
 // base URLs. A request goes to the endpoint that answered last; one that does
-// not answer (network error, HTTP 5xx or 429) fails over to the next. Any
-// other answer, 404 included, stands, as the EVM bot fails over only when an
-// endpoint does not answer.
+// not answer (network error, HTTP 5xx or 429) or shuts the bot out (401, 403:
+// no answer for us) fails over to the next. Any other answer, 404 included,
+// stands, as the EVM bot fails over only when an endpoint does not answer;
+// for the next block see GetBlockHashAtHeight.
 type MempoolSpaceClient struct {
 	baseURLs []string
 	start    atomic.Int64
 	client   *http.Client
+	x11      bool // a block's hash is not the double SHA-256 of its header (DASH)
 }
 
 func NewMempoolSpaceClient(httpClient *http.Client, baseURL string) *MempoolSpaceClient {
@@ -64,7 +74,8 @@ func (m *MempoolSpaceClient) do(build func(base string) (*http.Request, error)) 
 			return nil, err
 		}
 		resp, err := m.client.Do(req)
-		if err == nil && resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
+		if err == nil && resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests &&
+			resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusUnauthorized {
 			if i != first {
 				m.start.Store(int64(i))
 			}
@@ -129,32 +140,96 @@ func (m *MempoolSpaceClient) GetTipHeight() (uint64, error) {
 
 func (m *MempoolSpaceClient) GetBlockHashAtHeight(height uint64) (string, int, error) {
 	slog.Info("getting hash for block", "height", height)
-	resp, err := m.get(fmt.Sprintf("/block-height/%d", height))
+	path := fmt.Sprintf("/block-height/%d", height)
+	resp, err := m.get(path)
 	if err != nil {
 		return "", 0, err
 	}
+	hash, status, err := readBlockHash(resp)
+	// An endpoint that is behind says "no such block" for every
+	// new one, as a healthy one does at the tip. There is none only when none has it.
+	// Asked briefly: one that hangs must not slow down every look at the tip.
+	for i, asked := 0, int(m.start.Load()); err != nil && i < len(m.baseURLs); i++ {
+		if i == asked {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, m.baseURLs[i]+path, nil); rerr == nil {
+			if other, derr := m.client.Do(req); derr == nil {
+				if h, s, herr := readBlockHash(other); herr == nil {
+					slog.Warn("a chain API endpoint is behind another one, changing over", "behind", asked, "endpoint", i)
+					m.start.Store(int64(i))
+					hash, status, err = h, s, nil
+				}
+			}
+		}
+		cancel()
+	}
+	return hash, status, err
+}
+
+// readBlockHash reads the answer to a /block-height question and closes it. An error
+// page sent with status 200 is no hash.
+func readBlockHash(resp *http.Response) (string, int, error) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return "", resp.StatusCode, fmt.Errorf("API returned status %d", resp.StatusCode)
 	}
-	blockHash, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<10))
 	if err != nil {
 		return "", resp.StatusCode, err
 	}
-	return string(blockHash), resp.StatusCode, nil
+	hash := strings.TrimSpace(string(body))
+	if raw, err := hex.DecodeString(hash); err != nil || len(raw) != 32 {
+		return "", resp.StatusCode, fmt.Errorf("API answered %.60q, which is no block hash", hash)
+	}
+	return hash, resp.StatusCode, nil
 }
 
+// GetRawBlock fetches a block that is whole and fits its header (checkBlock).
+//
+// An endpoint that sends anything else, or does not have the block, is left for the next.
 func (m *MempoolSpaceClient) GetRawBlock(hash string) ([]byte, error) {
 	slog.Info("getting raw data for block", "hash", hash)
-	resp, err := m.get(fmt.Sprintf("/block/%s/raw", hash))
-	if err != nil {
-		return nil, err
+	var lastErr error
+	for range m.baseURLs {
+		resp, err := m.get(fmt.Sprintf("/block/%s/raw", hash))
+		if err != nil {
+			return nil, err // none answered
+		}
+		asked := m.start.Load()
+		raw, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err == nil && resp.StatusCode != http.StatusOK {
+			err = fmt.Errorf("API returned status %d", resp.StatusCode)
+		}
+		if err == nil {
+			err = m.checkBlock(raw, hash)
+		}
+		if err == nil {
+			return raw, nil
+		}
+		lastErr = err
+		slog.Warn("a chain API endpoint sent no whole block, trying the next", "endpoint", asked, "hash", hash, "err", err)
+		m.start.CompareAndSwap(asked, (asked+1)%int64(len(m.baseURLs)))
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("API returned status %d", resp.StatusCode)
+	return nil, lastErr
+}
+
+// checkBlock reads a raw block and compares its transactions with its header, and that
+// with the hash asked for.
+func (m *MempoolSpaceClient) checkBlock(raw []byte, hash string) error {
+	var block wire.MsgBlock
+	if err := block.Deserialize(bytes.NewReader(raw)); err != nil {
+		return fmt.Errorf("not a whole block: %w", err)
 	}
-	return io.ReadAll(resp.Body)
+	if len(block.Transactions) == 0 || blockchain.CalcMerkleRoot(btcutil.NewBlock(&block).Transactions(), false) != block.Header.MerkleRoot {
+		return errors.New("the block does not hold the transactions its header stands for")
+	}
+	if got := block.BlockHash().String(); !m.x11 && !strings.EqualFold(got, hash) {
+		return fmt.Errorf("that is block %s", got)
+	}
+	return nil
 }
 
 func (m *MempoolSpaceClient) GetAddressTxs(address string) ([]TxHistoryEntry, error) {
@@ -236,13 +311,11 @@ func (m *MempoolSpaceClient) GetTxDetails(txid string) (TxConfirmationDetails, e
 	if err := json.NewDecoder(txidsResp.Body).Decode(&txids); err != nil {
 		return TxConfirmationDetails{}, fmt.Errorf("error decoding block txids: %w", err)
 	}
-	txIndex := uint32(0)
-	for i, id := range txids {
-		if id == txid {
-			txIndex = uint32(i)
-			break
-		}
+	at := slices.Index(txids, txid)
+	if at < 0 {
+		return TxConfirmationDetails{}, fmt.Errorf("tx %s is not in the id list of its block %s", txid, status.BlockHash)
 	}
+	txIndex := uint32(at)
 
 	return TxConfirmationDetails{
 		Confirmed:   true,

@@ -8,12 +8,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"net/url"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	contractinterface "vsc-node/cmd/mapping-bot/contract-interface"
+	"vsc-node/cmd/mapping-bot/database"
 	"vsc-node/modules/common/params"
 
 	"github.com/btcsuite/btcd/txscript"
@@ -32,10 +37,34 @@ import (
 // still goes, and the deposit is held for the owner's manual refund.
 
 // senderProofs queues deposits that were mapped without a sender proof.
+//
+// A proof can fail for a reason that passes: the Bitcoin
+// source or the node did not answer, the contract is paused, or the deposit was paid to a
+// replaced vault and its coin is not swept yet. A deposit stays until the
+// contract holds nothing of it any more, and is asked about more and more seldom.
 type senderProofs struct {
-	mu  sync.Mutex
-	txs map[string]*wire.MsgTx
+	mu   sync.Mutex
+	txs  map[string]*wire.MsgTx
+	late map[string]lateProof
 }
+
+// lateProof is what is known of a queued deposit, by its txid.
+type lateProof struct {
+	plain bool // no swap: it is only looked at whether it is held
+	tries int  // proofs that failed
+	waits int  // times its coin was not swept yet
+	due   time.Time
+	why   string
+	in    *MappingInputData // the map that credited or held it
+}
+
+const (
+	// maxSenderProofs bounds the queue.
+	maxSenderProofs = 10_000
+	// heldAlarmTries: from this many failed proofs on (more than an hour) a held deposit is
+	// a /health issue.
+	heldAlarmTries = 3
+)
 
 func (s *senderProofs) add(tx *wire.MsgTx) {
 	s.mu.Lock()
@@ -43,9 +72,85 @@ func (s *senderProofs) add(tx *wire.MsgTx) {
 	if s.txs == nil {
 		s.txs = map[string]*wire.MsgTx{}
 	}
-	if len(s.txs) < 256 {
+	if len(s.txs) < maxSenderProofs {
 		s.txs[tx.TxID()] = tx
+	} else {
+		delete(s.late, tx.TxID())
+		slog.Error("too many deposits wait for a sender proof; this one is not kept, look at it by hand", "btcTxId", tx.TxID())
 	}
+}
+
+// addMapped queues a deposit just mapped, to see whether the contract holds it.
+func (s *senderProofs) addMapped(tx *wire.MsgTx, in *MappingInputData, swap bool) {
+	s.mu.Lock()
+	id := tx.TxID()
+	l := lateProof{plain: !swap}
+	if _, there := s.txs[id]; there {
+		l = s.late[id]
+	}
+	if l.in != nil && in != nil { // one payment, two deposits mapped apart: the second map is for both
+		both := *in
+		both.Instructions = slices.Compact(slices.Sorted(slices.Values(slices.Concat(l.in.Instructions, in.Instructions))))
+		in = &both
+	}
+	l.in = in
+	note(&s.late, id, l)
+	s.mu.Unlock()
+	s.add(tx)
+}
+
+func (s *senderProofs) lateOf(id string) lateProof {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.late[id]
+}
+
+func (s *senderProofs) forget(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.late, id)
+}
+
+// failed puts a deposit whose proof failed back for a later try.
+func (s *senderProofs) failed(tx *wire.MsgTx, err error) {
+	id := tx.TxID()
+	l := s.lateOf(id)
+	l.why = err.Error()
+	switch {
+	case strings.Contains(l.why, "not swept yet"): // only a matter of time
+		l.waits++ // each try asks the Bitcoin source for a whole block, so not every hour
+		l.due = time.Now().Add(mapRetryBackoff(l.waits))
+	case errors.Is(err, errSenderProofTooLarge): // never: until somebody releases it
+		l.tries, l.due = heldAlarmTries, time.Now().Add(24*time.Hour)
+	default:
+		if l.tries++; l.tries > 1 { // the second try is the next block's
+			l.due = time.Now().Add(mapRetryBackoff(l.tries - 1))
+		}
+	}
+	s.mu.Lock()
+	note(&s.late, id, l)
+	s.mu.Unlock()
+	s.add(tx)
+}
+
+// HeldDeposits lists, for /health, the held deposits whose sender could not be proven
+// (a coin older than the headers the contract keeps, or a too large payment). Only
+// a person can release those.
+func (b *Bot) HeldDeposits() []string {
+	s := &b.pendingSenders
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []string
+	for id, l := range s.late {
+		if l.tries >= heldAlarmTries {
+			out = append(out, fmt.Sprintf("deposit %s is held and its sender could not be proven (%s): release it by hand (releaseHold)", id, l.why))
+		}
+	}
+	sort.Strings(out)
+	if n := len(out); n > 20 {
+		out = append(out[:20:20], fmt.Sprintf("and %d more held deposits", n-20))
+	}
+	return out
 }
 
 func (s *senderProofs) take() []*wire.MsgTx {
@@ -61,7 +166,8 @@ func (s *senderProofs) take() []*wire.MsgTx {
 
 // isSwapInstruction reports whether an instruction is a deposit swap.
 func isSwapInstruction(instruction string) bool {
-	return strings.Contains(instruction, "swap_to=")
+	q, err := url.ParseQuery(instruction) // as the contract reads it: swap%5Fto is one too
+	return err == nil && q.Has("swap_to")
 }
 
 type proveSenderPayload struct {
@@ -169,54 +275,94 @@ func (b *Bot) proveSender(ctx context.Context, deposit *wire.MsgTx) error {
 	return nil
 }
 
-// heldWithoutSender reports whether any output of deposit is held waiting for a
-// sender proof ("sph-<txid>:<vout>").
-func (b *Bot) heldWithoutSender(ctx context.Context, deposit *wire.MsgTx) (bool, error) {
-	keys := make([]string, len(deposit.TxOut))
-	for i := range deposit.TxOut {
-		keys[i] = contractinterface.SenderPendingPrefix + deposit.TxID() + ":" + strconv.Itoa(i)
+// heldFor reports what the contract holds outputs of a deposit for: its sender's proof
+// ("sph-<txid>:<vout>"), or, paid to a replaced vault, the sweep of its coin ("rh-" alone,
+// no "sph-"): after that the same map again credits it.
+func (b *Bot) heldFor(ctx context.Context, txid string, outs int) (sender, sweep bool, err error) {
+	keys := make([]string, 0, 2*outs)
+	for i := range outs {
+		op := txid + ":" + strconv.Itoa(i)
+		keys = append(keys, contractinterface.SenderPendingPrefix+op, contractinterface.RefundHoldPrefix+op)
 	}
 	st, err := b.fetchStateHex(ctx, keys)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
-	for _, k := range keys {
-		if len(st[k]) > 0 {
-			return true, nil
+	for i := 0; i < len(keys); i += 2 {
+		if len(st[keys[i]]) > 0 {
+			sender = true
+		} else if len(st[keys[i+1]]) > 0 {
+			sweep = true
 		}
 	}
-	return false, nil
+	return sender, sweep, nil
 }
 
 // proveHeldSenders proves the senders of swap deposits mapped (by anyone)
 // without one, whose refunds are held until then.
-func (b *Bot) proveHeldSenders(ctx context.Context) {
+//
+// On a time budget, like sendHomeRefunds: a call the node loses
+// has no final status, and the block loop waits for this pass.
+// What is left waits for the next block.
+func (b *Bot) proveHeldSenders(parent context.Context) {
+	ctx, cancel := context.WithTimeout(parent, sendHomePassBudget)
+	defer cancel()
 	if !b.provesSenders() {
-		b.pendingSenders.take()
 		return
 	}
-	for _, tx := range b.pendingSenders.take() {
-		if ctx.Err() != nil {
-			return
-		}
-		held, err := b.heldWithoutSender(ctx, tx)
-		if err != nil {
-			b.L.Warn("could not read a deposit's held state; its sender proof waits for the next block", "btcTxId", tx.TxID(), "err", err)
+	txs := b.pendingSenders.take()
+	late := make(map[*wire.MsgTx]lateProof, len(txs))
+	for _, tx := range txs {
+		late[tx] = b.pendingSenders.lateOf(tx.TxID())
+	}
+	sort.Slice(txs, func(i, j int) bool { return late[txs[i]].tries < late[txs[j]].tries }) // hopeless ones last
+	for _, tx := range txs {
+		if ctx.Err() != nil || time.Now().Before(late[tx].due) {
 			b.pendingSenders.add(tx)
 			continue
 		}
-		if !held {
+		held, sweep, err := b.heldFor(ctx, tx.TxID(), len(tx.TxOut))
+		if in := late[tx].in; err == nil && sweep && in != nil { // RetryFailedMaps maps it again
+			id := database.MapWaits + tx.TxID()
+			if _, gerr := b.failedTxDB().GetOne(ctx, id); gerr != nil { // on record already: its hour goes on, also across restarts
+				var payload json.RawMessage
+				if payload, err = json.Marshal(in); err == nil {
+					err = b.recordFailedTx(ctx, id, "map", payload)
+				}
+			}
+		}
+		if err != nil {
+			b.L.Warn("could not look after a deposit the contract may hold; tried again at the next block", "btcTxId", tx.TxID(), "err", err)
+			b.pendingSenders.add(tx)
+			continue
+		}
+		if !held { // proven already: a refund goes to the sender
+			if l := late[tx]; !l.plain || l.why != "" { // a plain one was never held
+				_, sender, err := b.buildProveSenderPayload(tx)
+				if err != nil && !errors.Is(err, errSenderProofTooLarge) {
+					b.L.Warn("the sender of a credited deposit cannot be read; tried again at the next block", "btcTxId", tx.TxID(), "err", err)
+					b.pendingSenders.add(tx)
+					continue
+				}
+				if sender != "" {
+					b.watchRefundAddress(sender)
+				}
+			}
+			b.pendingSenders.forget(tx.TxID())
 			continue
 		}
 		if err := b.proveSender(ctx, tx); err != nil {
-			if errors.Is(err, errProveSenderRcReserve) {
-				b.L.Warn("a held deposit's sender proof waits: the bot's RC is below its reserve", "btcTxId", tx.TxID(), "err", err)
+			if errors.Is(err, errProveSenderRcReserve) || ctx.Err() != nil {
+				b.L.Warn("a held deposit's sender proof waits for a later block: the bot's RC is below its reserve, or this pass ran out of time", "btcTxId", tx.TxID(), "err", err)
 				b.pendingSenders.add(tx)
 				continue
 			}
-			b.L.Error("a held deposit's sender could not be proven; it stays held for a manual refund",
+			b.L.Error("a held deposit's sender could not be proven; tried again later, or release it by hand",
 				"btcTxId", tx.TxID(), "err", err)
+			b.pendingSenders.failed(tx, err)
+			continue
 		}
+		b.pendingSenders.forget(tx.TxID())
 	}
 }
 
@@ -246,6 +392,20 @@ func (b *Bot) proveSenderBeforeMap(ctx context.Context, in *MappingInputData) {
 		b.L.Warn("deposit sender not proven; a refund of it is held until it is (or for a manual refund)",
 			"btcTxId", tx.TxID(), "err", err)
 		b.pendingSenders.add(tx)
+	}
+}
+
+// mapped notes what may still be to do for a deposit that was just credited: its address
+// was used, a failed swap's refund goes home, and what the contract held (a swap without a
+// proven sender, a payment to a replaced vault) needs its sender proven.
+func (b *Bot) mapped(ctx context.Context, in *MappingInputData) {
+	b.recordDeposits(ctx, in.Instructions)
+	b.watchRefunds(in.Instructions)
+	if in.TxData == nil || AddressRefundParams(b.Chain) == nil {
+		return
+	}
+	if tx, err := decodeMapTx(in.TxData); err == nil {
+		b.pendingSenders.addMapped(tx, in, false)
 	}
 }
 

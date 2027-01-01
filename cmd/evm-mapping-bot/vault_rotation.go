@@ -1379,6 +1379,12 @@ func retireWait(ctx context.Context, gql *vscGraphQL, cp *Checkpoint, cfg EVMBot
 			why = fmt.Sprintf("map %s of deposit %s (block %d) to an Inactive generation has no result yet", id, pm.DepositTx, pm.Block)
 		}
 	}
+	// A deposit the bridge holds needs one more map before its generation closes.
+	for _, l := range cp.LateDeposits {
+		if why == "" && toInactive(l.Dep.Vault) && scanned < l.Dep.BlockHeight+alertBlocks {
+			why = fmt.Sprintf("deposit %s (block %d) to an Inactive generation is mapped again after its sweep", l.Dep.TxHash, l.Dep.BlockHeight)
+		}
+	}
 	// BOT-DEADLETTER-PURGE-STUCK-1: a dead letter no longer holds the purge
 	// (NEW-BOT-6 row 113 made every live one hold it until the operator acted,
 	// so one stuck deposit stalled the rotation). As THORChain retires a vault

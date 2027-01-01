@@ -4,6 +4,7 @@ import (
 	"vsc-node/lib/datalayer"
 	a "vsc-node/modules/aggregate"
 	"vsc-node/modules/common"
+	"vsc-node/modules/db/vsc/elections"
 	libp2p "vsc-node/modules/p2p"
 	start_status "vsc-node/modules/start-status"
 
@@ -15,16 +16,18 @@ type DataAvailability struct {
 	service     libp2p.PubSubService[p2pMessage]
 	conf        common.IdentityConfig
 	dl          *datalayer.DataLayer
+	elections   elections.Elections
 	startStatus start_status.StartStatus
 }
 
 var _ a.Plugin = (*DataAvailability)(nil)
 
-func New(p2p *libp2p.P2PServer, conf common.IdentityConfig, dl *datalayer.DataLayer) *DataAvailability {
+func New(p2p *libp2p.P2PServer, conf common.IdentityConfig, dl *datalayer.DataLayer, electionDb elections.Elections) *DataAvailability {
 	return &DataAvailability{
 		p2p:         p2p,
 		conf:        conf,
 		dl:          dl,
+		elections:   electionDb,
 		startStatus: start_status.New(),
 	}
 }

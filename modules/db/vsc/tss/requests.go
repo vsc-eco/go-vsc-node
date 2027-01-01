@@ -74,7 +74,8 @@ func (tssReqs *tssRequests) SetSignedRequest(req TssRequest) error {
 		"key_id": req.KeyId,
 		"msg":    req.Msg,
 	}, bson.M{
-		"$set": bson.M{
+		// only a new row: after a failed read above, a finished one must not reopen
+		"$setOnInsert": bson.M{
 			"status": "unsigned",
 		},
 	}, updateOptions)
@@ -141,15 +142,21 @@ func (tssReqs *tssRequests) UpdateRequest(req TssRequest) error {
 		return nil
 	}
 
-	res := tssReqs.FindOneAndUpdate(context.Background(), bson.M{
-		"key_id": req.KeyId,
-		"msg":    req.Msg,
-	}, bson.M{
+	filter := bson.M{"key_id": req.KeyId, "msg": req.Msg}
+	if req.Status != SignComplete {
+		// A refusal never replaces a finished signature: the other nodes hold the
+		// request as done, so nobody would sign it again for this one.
+		filter["status"] = bson.M{"$ne": SignComplete}
+	}
+	res := tssReqs.FindOneAndUpdate(context.Background(), filter, bson.M{
 		"$set": bson.M{
 			"sig":    req.Sig,
 			"status": req.Status,
 		},
 	})
+	if res.Err() == mongo.ErrNoDocuments {
+		return nil
+	}
 
 	return res.Err()
 }

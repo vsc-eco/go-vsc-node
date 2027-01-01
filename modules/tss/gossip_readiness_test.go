@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strconv"
 	"testing"
+	"vsc-node/lib/dids"
+	"vsc-node/modules/common"
 
 	"vsc-node/modules/common/consensusversion"
 	"vsc-node/modules/db/vsc/elections"
@@ -326,5 +328,49 @@ func TestPerHeightGossipSharedAcrossKeys(t *testing.T) {
 	}
 	if len(readyAccounts) != 2 {
 		t.Fatalf("expected 2 ready accounts, got %d", len(readyAccounts))
+	}
+}
+
+// A member signs its readiness with the key its committee lists. Without that
+// signature it does not count.
+func TestReadyAttestationWithBothSignatures(t *testing.T) {
+	mgr := newTestTssManager(t, "alice")
+	id := common.NewIdentityConfig(t.TempDir())
+	if err := id.Init(); err != nil {
+		t.Fatal(err)
+	}
+	if err := id.SetUsername("alice"); err != nil {
+		t.Fatal(err)
+	}
+	mgr.config = id
+	did, err := mgr.config.BlsDID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, next, err := mgr.config.GatewayKeys()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"", *old.GetPublicKeyString(), *next.GetPublicKeyString()} {
+		el := elections.ElectionResult{ElectionDataInfo: elections.ElectionDataInfo{Members: []elections.ElectionMember{
+			{Account: "bob", Key: did.String(), GatewayKey: *old.GetPublicKeyString()}, {Account: "alice", Key: did.String(), GatewayKey: key}}}}
+		for _, committee := range []dids.VoteKeys{nil, el.VoteKeys()} {
+			att, err := mgr.signReadyAttestation(500, committee)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, want := mgr.verifyAttestation(*att, el), key != "" && committee != nil; got != want {
+				t.Errorf("key %q, signed for %v: accepted=%v", key, committee, got)
+			}
+			before := elections.ElectionResult{ElectionDataInfo: elections.ElectionDataInfo{Members: []elections.ElectionMember{
+				{Account: "alice", Key: did.String()}}}}
+			if !mgr.verifyAttestation(*att, before) {
+				t.Error("refused for a committee elected without keys")
+			}
+			att.TargetBlock++
+			if mgr.verifyAttestation(*att, el) || mgr.verifyAttestation(*att, before) {
+				t.Error("another target block is accepted")
+			}
+		}
 	}
 }

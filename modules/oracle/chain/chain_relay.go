@@ -154,7 +154,10 @@ type ChainOracle struct {
 	// lastSubmittedEnd tracks the end height of the last submitted block range
 	// per chain symbol. Any new submission whose start height <= this value
 	// is skipped until the contract state catches up, preventing overlapping
-	// batches when the previous tx is still in the mempool.
+	// batches when the previous tx is still in the mempool. Under submittedMu: a
+	// round that takes longer than the relay interval runs beside the next one, and
+	// both use this map (as GV-H6 below).
+	submittedMu      sync.Mutex
 	lastSubmittedEnd map[string]uint64    // symbol -> endHeight
 	lastSubmittedAt  map[string]time.Time // symbol -> when submitted
 	// recentlyWitnessed tracks block ranges this node recently signed as a
@@ -271,9 +274,17 @@ func (c *ChainOracle) Init() error {
 	return nil
 }
 
-// Start implements aggregate.Plugin.
+// Start implements aggregate.Plugin. The heights are read for the log only, and beside the
+// start: a Bitcoin node that does not answer takes longer than a start may last (30 s), and
+// one part that fails to start ends the whole node.
 func (c *ChainOracle) Start() *promise.Promise[any] {
+	go c.logStartHeights()
+	return promise.New(func(resolve func(any), _ func(error)) {
+		resolve(nil)
+	})
+}
 
+func (c *ChainOracle) logStartHeights() {
 	startSymbols := make(map[string]string)
 	for symbol, chainRelayer := range c.chainRelayers {
 		// Only attempt RPC connection for chains that are fully configured
@@ -302,9 +313,6 @@ func (c *ChainOracle) Start() *promise.Promise[any] {
 		c.logger.Warn("oracle starting DEGRADED — chain RPC unreachable at startup; relaying will retry per tick",
 			"unreachable", strings.Join(degraded, ","), "configured", len(startSymbols))
 	}
-	return promise.New(func(resolve func(any), _ func(error)) {
-		resolve(nil)
-	})
 }
 
 // degradedStartSymbols returns the chain symbols whose startup height probe

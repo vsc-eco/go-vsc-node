@@ -197,6 +197,15 @@ func (pa *PeerAccounts) Store(m map[peer.ID]string) {
 	pa.m.Store(&m)
 }
 
+// Replace is Store for a map made for one round; a nil or empty map clears it.
+func (pa *PeerAccounts) Replace(m map[peer.ID]string) {
+	if len(m) == 0 {
+		pa.m.Store(nil)
+		return
+	}
+	pa.m.Store(&m)
+}
+
 // Lookup returns the member account for id. known=false means no map yet.
 func (pa *PeerAccounts) Lookup(id peer.ID) (account string, member bool, known bool) {
 	p := pa.m.Load()

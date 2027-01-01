@@ -89,8 +89,12 @@ type Bot struct {
 	// gqlRank is the I-39 walk order (indices into gqlURLs / gqlClients, ranked
 	// by freshness in RankGqlByHead); nil = as configured.
 	gqlRank     atomic.Pointer[[]int]
+	gqlCurrent  atomic.Int64 // how many of gqlRank, from the front, are current; 0 = not ranked
 	gqlRankMu   sync.Mutex
 	gqlRankedAt time.Time
+	gqlBehind   atomic.Int64 // how many of gqlRank, from the back, are behind
+	gqlHeads    []uint64     // the last head each told, and when it last moved
+	gqlMovedAt  []time.Time
 
 	lastBlockHeight atomic.Uint64
 	lastBlockAt     atomic.Int64 // Unix nanoseconds; 0 means not yet set
@@ -116,12 +120,24 @@ type Bot struct {
 	// Bitcoin refund addresses to check for a refund to send home (send_home.go).
 	refundWatchMu sync.Mutex
 	refundWatch   map[string]*refundWatchEntry
+	refundLate    map[string]lateRefund // off the watch, looked at now and then
 	// pendingSenders: swap deposits mapped without a sender proof
 	// (prove_sender.go), proven after the block.
 	pendingSenders senderProofs
 	// senderProbe: whether the deployed contract takes proveSender.
 	senderProbe senderProofProbe
-	sendHomeMu  sync.Mutex // one keeper pass at a time
+	// mapDone: maps (payload, so with their proof) of the block in work that were
+	// refused for good (HandleMap only).
+	mapDone    map[string]bool
+	sendHomeMu sync.Mutex // one keeper pass at a time
+
+	// HandleConfirmations only, by payout: missing from the contract's list on the last
+	// pass, refused on chain at, offered to the network again at; and its last look.
+	goneOnce       map[string]bool
+	confirmRefused map[string]time.Time
+	postedAgain    map[string]time.Time
+	confirmLook    string
+	confirmLookAt  time.Time
 
 	// Recorded maps the bot maps again, and their purge alarms
 	// (failed_map_retry.go, BOT-DEADLETTER-PURGE-STUCK-1).
@@ -141,10 +157,15 @@ func (b *Bot) failedTxDB() FailedTxStore {
 }
 
 // recordFailedTx persists a failed VSC tx to MongoDB.
-func (b *Bot) recordFailedTx(ctx context.Context, txId, action string, payload json.RawMessage) {
-	if err := b.failedTxDB().RecordFailed(ctx, txId, action, payload); err != nil {
+func (b *Bot) recordFailedTx(ctx context.Context, txId, action string, payload json.RawMessage) error {
+	if !json.Valid(payload) { // redriveSpend's bare txid: /health prints the record as JSON
+		payload, _ = json.Marshal(string(payload))
+	}
+	err := b.failedTxDB().RecordFailed(ctx, txId, action, payload)
+	if err != nil {
 		b.L.Error("failed to persist failed tx", "txId", txId, "error", err)
 	}
+	return err
 }
 
 // clearFailedTxs removes persisted failure records once a retry succeeds.
@@ -152,6 +173,17 @@ func (b *Bot) clearFailedTxs(ctx context.Context, txIds []string) {
 	for _, id := range txIds {
 		if err := b.failedTxDB().Delete(ctx, id); err != nil && !errors.Is(err, database.ErrFailedTxNotFound) {
 			b.L.Error("failed to delete failed tx record", "txId", id, "error", err)
+		}
+	}
+}
+
+// clearFailed removes the failure records of a call that went through later, so that
+// /health does not go on naming it.
+func (b *Bot) clearFailed(ctx context.Context, action string, payload json.RawMessage) {
+	recs, _ := b.failedTxDB().GetAll(ctx)
+	for _, r := range recs {
+		if r.Action == action && string(r.Payload) == string(payload) {
+			b.clearFailedTxs(ctx, []string{r.TxId})
 		}
 	}
 }
@@ -216,6 +248,11 @@ func (b *Bot) RetryFailedTx(ctx context.Context, txId string) error {
 	}
 
 	b.L.Info("retrying failed VSC tx", "txId", txId, "action", rec.Action)
+	var in MappingInputData
+	isMap := rec.Action == "map" && json.Unmarshal(rec.Payload, &in) == nil && in.TxData != nil
+	if isMap {
+		b.proveSenderBeforeMap(ctx, &in)
+	}
 	newTxId, retryErr := b.callWithRetry(ctx, refitStoredPayload(rec.Action, rec.Payload), rec.Action, broadcastRetryAttempts)
 	// Delete the old record ONLY when the new broadcast reached a terminal
 	// on-chain status (CONFIRMED/PROCESSED → nil, or FAILED → ErrTxFailed with
@@ -225,6 +262,9 @@ func (b *Bot) RetryFailedTx(ctx context.Context, txId string) error {
 	terminal := retryErr == nil || errors.Is(retryErr, ErrTxFailed)
 	if terminal && newTxId != "" && newTxId != txId {
 		b.clearFailedTxs(ctx, []string{txId})
+	}
+	if isMap && retryErr == nil {
+		b.mapped(ctx, &in)
 	}
 	return retryErr
 }
@@ -385,7 +425,10 @@ func (b *Bot) callWithRetry(ctx context.Context, payload json.RawMessage, action
 				}
 			}
 			b.L.Warn("VSC transaction failed on-chain", "action", action, "txId", txId)
-			b.recordFailedTx(ctx, txId, action, payload)
+			if rerr := b.recordFailedTx(ctx, txId, action, payload); rerr != nil && action == "map" {
+				// Not on record, nobody would try it again: its block is kept.
+				return txId, fmt.Errorf("%w (%s): the failure is not on record: %v", errMapRetryLater, txId, rerr)
+			}
 			return txId, fmt.Errorf("%w: action=%s txId=%s", ErrTxFailed, action, txId)
 		default:
 			// awaitTxStatus only returns CONFIRMED/PROCESSED/FAILED or a ctx
@@ -465,6 +508,7 @@ func isAlreadyBroadcast(err error) bool {
 		"already in utxo set",
 		"already in block chain",
 		"txn-already-in-mempool",
+		"txn-same-nonwitness-data-in-mempool",
 		"txn-already-known",
 	} {
 		if strings.Contains(msg, s) {
